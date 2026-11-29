@@ -11,7 +11,6 @@
 
 use crate::ble::connection::BLE_PERIPHERAL_LINK_STATE;
 use crate::ble::flash_config::SYS_CHN_LISTEN;
-use crate::ble::pair::PAIR_AC;
 use crate::ble::status::app_bridge_cmd_handle;
 use crate::coex::RadioCoexistence;
 use crate::mesh_ll::node_status::{
@@ -99,13 +98,13 @@ pub fn mesh_node_report_status(params: &mut [u8], len: usize) -> usize {
 /// - **Access Code**: Uses pairing access code for mesh packet identification
 /// - **CRC**: Uses advertisement CRC for mesh compatibility
 /// - **Channel**: Rotates through SYS_CHN_LISTEN channels for mesh discovery
-pub fn configure_rf_for_mesh_listening() {
+pub fn configure_rf_for_mesh_listening<C: RadioCoexistence>() {
     // Stop any ongoing transmission or reception
     rf_stop_trx();
 
     // Set the BLE access code to the pairing access code
     // This allows the device to receive mesh pairing and discovery packets
-    rf_set_ble_access_code(PAIR_AC.get());
+    rf_set_ble_access_code(C::access_code());
 
     // Configure CRC for advertisement-style packets
     // Mesh packets use the same CRC format as BLE advertisements
@@ -157,7 +156,7 @@ pub fn handle_mesh_listening_state<C: RadioCoexistence>() {
     app_bridge_cmd_handle::<C>(read_reg_system_tick());
 
     // Configure the radio to listen for mesh packets
-    configure_rf_for_mesh_listening();
+    configure_rf_for_mesh_listening::<C>();
 
     // Schedule the next listening interval
     write_reg_system_tick_irq(read_reg_system_tick() + MESH_LISTEN_INTERVAL_US.get());
@@ -214,6 +213,7 @@ pub fn handle_mesh_listening_state<C: RadioCoexistence>() {
 mod tests {
     use super::*;
     use crate::ble::flash_config::SYS_CHN_LISTEN;
+    use crate::coex::STUB_ACCESS_CODE;
     use crate::types::{
         BlePeripheralLinkState, RfOperationState, ADV_INTERVAL2LISTEN_INTERVAL,
         ONLINE_STATUS_INTERVAL2LISTEN_INTERVAL,
@@ -336,7 +336,7 @@ mod tests {
         MESH_NODE_REPORT_ENABLE.set(false);
         MESH_LISTEN_CYCLE_COUNT.set(0);
         MESH_LISTEN_INTERVAL_US.set(100000); // 100ms default
-        PAIR_AC.set(0x12345678);
+        STUB_ACCESS_CODE.set(0x12345678);
         // No bridge command may be pending: `app_bridge_cmd_handle` runs for
         // real here and its own behaviour is covered in status_management.
         SLAVE_DATA_VALID.set(0);
@@ -651,11 +651,11 @@ mod tests {
         reset_global_state();
 
         // Setup: Set specific pairing access code and listen cycle count
-        PAIR_AC.set(0x12345678);
+        STUB_ACCESS_CODE.set(0x12345678);
         MESH_LISTEN_CYCLE_COUNT.set(1); // Should select SYS_CHN_LISTEN[1]
 
         // Execute function
-        configure_rf_for_mesh_listening();
+        configure_rf_for_mesh_listening::<crate::coex::TestRadioCoexistence>();
 
         // Verify the RF hardware was configured in the documented order: the
         // radio stopped, the access code/CRC applied, the round-robin channel
@@ -691,7 +691,7 @@ mod tests {
             MESH_LISTEN_CYCLE_COUNT.set(i as u32);
             let expected_channel = SYS_CHN_LISTEN[i % SYS_CHN_LISTEN.len()];
 
-            configure_rf_for_mesh_listening();
+            configure_rf_for_mesh_listening::<crate::coex::TestRadioCoexistence>();
 
             assert_eq!(
                 FakeMmio::reg8(REG_RF_CHANNEL | REG_BASE_ADDR),

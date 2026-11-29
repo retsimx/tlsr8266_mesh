@@ -1078,7 +1078,7 @@ mod tests {
     fn provisioning_address_command_reaches_typed_mesh_rx_packet() {
         crate::facade::reset_radio_state_for_test();
         crate::queues::reset_for_test();
-        crate::ble::pair::PAIR_LOGIN_OK.set(true);
+        crate::coex::STUB_LOGGED_IN.set(true);
 
         let payload = [
             0x01, 0x02, 0x03, // header id

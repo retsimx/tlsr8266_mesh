@@ -7,7 +7,7 @@
 //!
 //! Everything in this file is a function of the machine's own state and an
 //! injected `now` tick. No clock is read, no register is touched, no global is
-//! named: `mod.rs` samples the tick and executes the [`MeshPairAction`]s
+//! named: the parent module samples the tick and executes the [`MeshPairAction`]s
 //! this machine returns. That is what lets the whole protocol be tested with
 //! zero mocks — every test below drives states, chunks and tick values directly.
 //!
@@ -15,13 +15,17 @@
 //! predicate uses, reproduced in [`exceeded`] because calling that predicate
 //! would put a clock read back inside the machine.
 
-use mesh_protocol::mesh_types::{LGT_CMD_MESH_PAIR, PAR_READ_MESH_PAIR_CONFIRM};
+use mesh_protocol::mesh_types::PAR_READ_MESH_PAIR_CONFIRM;
 use tlsr8266_hal::mcu::clock::CLOCK_SYS_CLOCK_1US;
 
-/// The pairing flag is a plain SDK enum with no hardware behind it, so the
-/// machine mirrors that type directly instead of inventing a second one plus
-/// two conversions. `mod.rs` keeps the SDK static in sync with it.
-pub use tlsr8266_radio::types::PairAuthState as PairSetState;
+/// The pairing flag is a plain enum with no hardware behind it, so the machine
+/// mirrors that type directly instead of inventing a second one plus two
+/// conversions. The parent module keeps the security static in sync with it.
+pub use crate::mesh::security::PairAuthState as PairSetState;
+
+/// Wire opcode of the re-pair command (`0x09`), carried in `op_para[0]` of every
+/// credential chunk and of the switch command.
+pub const OP_MESH_PAIR: u8 = 0x09;
 
 /// How often the re-pairing machine broadcasts one chunk, in milliseconds.
 pub const MESH_PAIR_CMD_INTERVAL: u32 = 500;
@@ -88,7 +92,7 @@ pub enum MeshPairAction {
     SwitchToDefaultMesh { delay_s: u8 },
     /// Re-read the persisted key (`pair_load_key`).
     ReloadSavedKey,
-    /// Transmit these 16 bytes as `LGT_CMD_MESH_PAIR` parameters.
+    /// Transmit these 16 bytes as `OP_MESH_PAIR` parameters.
     Broadcast([u8; 16]),
     /// The pairing window expired: settle the flag and fire the timeout event.
     TimedOut,
@@ -105,29 +109,28 @@ fn exceeded(reference: u32, span_us: u32, now: u32) -> bool {
 
 /// Sole owner of the pairing state machine.
 ///
-/// The fields are readable inside this module's parent so the moved integration
-/// tests can assert them individually, exactly as they did when the state lived
-/// on the old mesh manager; production code only ever mutates them through the
-/// methods below.
+/// The fields are crate-visible so the parent module and the moved tests can
+/// assert them individually; production code only ever mutates them through
+/// the methods below.
 pub struct MeshPairFsm {
-    pub(super) mesh_pair_start_time: u32,
-    pub(super) default_mesh_time: u32,
-    pub(super) default_mesh_effect_delay_ref: u32,
-    pub(super) new_mesh_name: [u8; 16],
-    pub(super) new_mesh_pwd: [u8; 16],
-    pub(super) new_mesh_ltk: [u8; 16],
-    pub(super) default_mesh_time_ref: u32,
-    pub(super) effect_new_mesh: u8,
-    pub(super) effect_new_mesh_delay_time: u32,
-    pub(super) mesh_pair_cmd_interval: u32,
-    pub(super) mesh_pair_timeout: u32,
-    pub(super) mesh_pair_time: u32,
-    pub(super) mesh_pair_state: MeshPairState,
+    pub(crate) mesh_pair_start_time: u32,
+    pub(crate) default_mesh_time: u32,
+    pub(crate) default_mesh_effect_delay_ref: u32,
+    pub(crate) new_mesh_name: [u8; 16],
+    pub(crate) new_mesh_pwd: [u8; 16],
+    pub(crate) new_mesh_ltk: [u8; 16],
+    pub(crate) default_mesh_time_ref: u32,
+    pub(crate) effect_new_mesh: u8,
+    pub(crate) effect_new_mesh_delay_time: u32,
+    pub(crate) mesh_pair_cmd_interval: u32,
+    pub(crate) mesh_pair_timeout: u32,
+    pub(crate) mesh_pair_time: u32,
+    pub(crate) mesh_pair_state: MeshPairState,
     /// The credentials this node broadcasts: the configured network the machine
     /// was seeded with (see [`MeshPairFsm::set_credentials`]).
-    pub(super) mesh_name: [u8; 16],
-    pub(super) mesh_pwd: [u8; 16],
-    pub(super) mesh_ltk: [u8; 16],
+    pub(crate) mesh_name: [u8; 16],
+    pub(crate) mesh_pwd: [u8; 16],
+    pub(crate) mesh_ltk: [u8; 16],
     /// Local mirror of the SDK's pairing flag, refreshed by [`MeshPairFsm::sync_flag`].
     pair_setting_flag: PairSetState,
 }
@@ -250,7 +253,7 @@ impl MeshPairFsm {
 
         self.mesh_pair_time = now;
         if flag == PairSetState::PairSetMeshTxStart {
-            op_para[0] = LGT_CMD_MESH_PAIR;
+            op_para[0] = OP_MESH_PAIR;
             op_para[3] = self.mesh_pair_state as u8;
             match self.mesh_pair_state {
                 MeshPairState::MeshPairName1 => {
@@ -299,7 +302,7 @@ impl MeshPairFsm {
             self.pair_setting_flag = PairSetState::PairSetMeshRxDone;
         } else if flag == PairSetState::PairSetMeshRxDone {
             //send cmd to switch to new mesh
-            op_para[0] = LGT_CMD_MESH_PAIR;
+            op_para[0] = OP_MESH_PAIR;
             op_para[3] = MeshPairState::MeshPairEffectDelay as u8;
             self.mesh_pair_state = MeshPairState::MeshPairName1;
             self.mesh_pair_start_time = 0;
@@ -415,9 +418,9 @@ impl Default for MeshPairFsm {
 }
 
 #[cfg(test)]
-#[coverage(off)]
 mod tests {
     use super::*;
+    use mesh_protocol::mesh_types::LGT_CMD_MESH_PAIR;
 
     /// Ticks per broadcast interval at the HAL's 32 ticks/us.
     const INTERVAL_TICKS: u32 = MESH_PAIR_CMD_INTERVAL * 1000 * CLOCK_SYS_CLOCK_1US;

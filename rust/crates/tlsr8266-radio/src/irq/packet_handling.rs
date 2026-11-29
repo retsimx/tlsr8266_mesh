@@ -20,8 +20,7 @@ use crate::ble::connection::{
     LIGHT_CONN_SN_MASTER, SLAVE_CONNECTED_TICK, SLAVE_LINK_INTERVAL, SLAVE_NEXT_CONNECT_TICK,
     SLAVE_WINDOW_SIZE,
 };
-use crate::ble::pair::pair_dec_packet_mesh;
-use crate::coex::RadioCoexistence;
+use crate::coex::{FrameAuth, RadioCoexistence};
 use crate::mesh_ll::packet_processing::{
     is_exist_in_rc_pkt_buf, parse_ble_packet_op_params, rf_link_slave_data,
 };
@@ -213,7 +212,7 @@ fn process_received_packet_slow_path<C: RadioCoexistence>(
 
             // Command 5: BLE Connection Request - Initiate connection establishment
             if cmd == 5 {
-                handle_connection_request(entry, packet, rx_time);
+                handle_connection_request::<C>(entry, packet, rx_time);
                 return;
             }
         }
@@ -224,7 +223,7 @@ fn process_received_packet_slow_path<C: RadioCoexistence>(
         if C::allow_aux_rx()
             && BLE_PERIPHERAL_LINK_STATE.get() != crate::types::BlePeripheralLinkState::Receiving
         {
-            handle_mesh_packet(packet, rx_time);
+            handle_mesh_packet::<C>(packet, rx_time);
             return;
         }
 
@@ -294,12 +293,16 @@ fn handle_scan_request(entry: &LightRxBuff, rx_time: u32) {
 ///
 /// This function processes connection requests addressed to this device and
 /// initiates the BLE connection establishment procedure.
-fn handle_connection_request(entry: &LightRxBuff, packet: &Packet, rx_time: u32) {
+fn handle_connection_request<C: RadioCoexistence>(
+    entry: &LightRxBuff,
+    packet: &Packet,
+    rx_time: u32,
+) {
     // Verify the connection request is addressed to this device
     if entry.mac == MAC_ID.lock()[0..4] {
         // Process the connection request and establish BLE connection
         // This handles connection parameter negotiation and state setup
-        rf_link_slave_connect(packet, rx_time);
+        rf_link_slave_connect::<C>(packet, rx_time);
     }
 }
 
@@ -307,7 +310,7 @@ fn handle_connection_request(entry: &LightRxBuff, packet: &Packet, rx_time: u32)
 ///
 /// This function validates and processes mesh network packets, including
 /// decryption, duplicate detection, and forwarding to the mesh manager.
-fn handle_mesh_packet(packet: &Packet, _rx_time: u32) {
+fn handle_mesh_packet<C: RadioCoexistence>(packet: &Packet, _rx_time: u32) {
     // Create a mutable copy of the packet for decryption and processing
     let mut packet = *packet;
 
@@ -342,7 +345,7 @@ fn handle_mesh_packet(packet: &Packet, _rx_time: u32) {
             || packet.head().l2cap_len != 0x21
             || packet.head()._type & 3 != 2
             || packet.head().chan_id == 0xeeff
-            || pair_dec_packet_mesh(&mut packet).is_err()
+            || C::auth_aux_frame(&mut packet) != FrameAuth::Accepted
         {
             return false;
         }
@@ -452,7 +455,7 @@ mod tests {
         BLE_PERIPHERAL_TIMING_UPDATE_TIMESTAMP2_OK_TIME, BRIDGE_RECEIVE_TIMING_TICK,
         CONN_UPDATE_CNT, SLAVE_WINDOW_SIZE_UPDATE,
     };
-    use crate::ble::pair::SECURITY_ENABLE;
+    use crate::coex::STUB_SECURITY_ON;
     use crate::mesh_ll::node_status::RC_PKT_BUF;
     use crate::queues::MESH_RX_CHANNEL;
     use crate::types::BlePeripheralLinkState;
@@ -502,7 +505,7 @@ mod tests {
         BLE_PERIPHERAL_CONNECTION_ACTIVE.set(false);
         crate::ble::connection::rf_link_slave_pairing_enable(false);
         crate::coex::TestRadioCoexistence::reset();
-        SECURITY_ENABLE.set(false);
+        STUB_SECURITY_ON.set(false);
         LAST_PACKET_RECEIVED_TIMESTAMP.set(0);
         LIGHT_CONN_SN_MASTER.set(0);
         SLAVE_CONNECTED_TICK.set(0);
@@ -1229,7 +1232,7 @@ mod tests {
         CONN_UPDATE_CNT.set(7);
 
         // Execute function
-        handle_connection_request(&entry, &packet, rx_time);
+        handle_connection_request::<crate::coex::TestRadioCoexistence>(&entry, &packet, rx_time);
 
         // Verify connection establishment is initiated
         assert_eq!(
@@ -1260,7 +1263,7 @@ mod tests {
         CONN_UPDATE_CNT.set(7);
 
         // Execute function
-        handle_connection_request(&entry, &packet, 25000);
+        handle_connection_request::<crate::coex::TestRadioCoexistence>(&entry, &packet, 25000);
 
         // Verify no connection operations are performed
         assert_eq!(
@@ -1291,7 +1294,7 @@ mod tests {
         let packet = create_mesh_packet();
 
         // Execute function
-        handle_mesh_packet(&packet, 35000);
+        handle_mesh_packet::<crate::coex::TestRadioCoexistence>(&packet, 35000);
 
         // The valid packet reaches the mesh RX queue.
         assert_eq!(
@@ -1322,7 +1325,7 @@ mod tests {
         let packet = create_mesh_packet();
 
         // Execute function
-        handle_mesh_packet(&packet, 35000);
+        handle_mesh_packet::<crate::coex::TestRadioCoexistence>(&packet, 35000);
 
         // The timing gate rejects the packet before it can reach the queue.
         assert_eq!(
@@ -1332,27 +1335,33 @@ mod tests {
         );
     }
 
-    /// Tests mesh packet handling with decryption failure.
+    /// Tests mesh packet handling with an authentication failure.
     ///
-    /// When packet decryption fails, the packet should be rejected.
+    /// When the coexistence implementation rejects or defers the frame, the
+    /// packet must not be queued.
     #[test]
     fn test_handle_mesh_packet_decryption_failure() {
-        reset_global_state();
+        use crate::coex::{FrameAuth, TestRadioCoexistence, TestSecurityCall};
 
-        // Enable security and leave the encrypted flag clear: the real
-        // decryption path rejects the frame.
-        SECURITY_ENABLE.set(true);
-        let packet = create_mesh_packet();
+        for verdict in [FrameAuth::Rejected, FrameAuth::Deferred] {
+            reset_global_state();
+            TestRadioCoexistence::reset();
+            TestRadioCoexistence::set_auth_aux_for_test(verdict);
+            let packet = create_mesh_packet();
 
-        // Execute function
-        handle_mesh_packet(&packet, 35000);
+            handle_mesh_packet::<TestRadioCoexistence>(&packet, 35000);
 
-        // Verify the packet was rejected
-        assert_eq!(
-            MESH_RX_CHANNEL.len(),
-            0,
-            "an undecryptable packet must not be queued"
-        );
+            assert_eq!(
+                TestRadioCoexistence::security_calls(TestSecurityCall::AuthAux),
+                1,
+                "the radio must ask the coexistence implementation about the frame"
+            );
+            assert_eq!(
+                MESH_RX_CHANNEL.len(),
+                0,
+                "{verdict:?}: an unauthenticated packet must not be queued"
+            );
+        }
     }
 
     /// Tests mesh packet handling with duplicate packet detection.
@@ -1373,7 +1382,7 @@ mod tests {
         });
 
         // Execute function
-        handle_mesh_packet(&packet, 35000);
+        handle_mesh_packet::<crate::coex::TestRadioCoexistence>(&packet, 35000);
 
         // Verify the duplicate was rejected
         assert_eq!(
@@ -2192,7 +2201,7 @@ mod tests {
         let rx_time = 75000u32;
 
         // Execute the function - should hit the node-status early accept
-        handle_mesh_packet(&packet, rx_time);
+        handle_mesh_packet::<crate::coex::TestRadioCoexistence>(&packet, rx_time);
 
         // For node status packets (0xffff) the packet is queued for the mesh RX
         // task without opcode parsing.
@@ -2218,7 +2227,7 @@ mod tests {
         let rx_time = 80000u32;
 
         // Execute the function
-        handle_mesh_packet(&packet, rx_time);
+        handle_mesh_packet::<crate::coex::TestRadioCoexistence>(&packet, rx_time);
 
         // Since validation returns false at the parse step, nothing is queued.
         assert_eq!(

@@ -44,9 +44,8 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, AtomicUsize
 
 use crate::ble::channel_selection::ble_ll_build_available_channel_table;
 use crate::ble::flash_config::{update_ble_parameter_cb, SYS_CHN_LISTEN};
-use crate::ble::pair::{pair_init, PAIR_AC, SECURITY_ENABLE};
 use crate::ble::status::DEVICE_STATUS_TICK_COUNTER;
-use crate::callbacks;
+use crate::coex::RadioCoexistence;
 use crate::mesh_ll::node_status::{MESH_NODE_MASK, MESH_NODE_REPORT_ENABLE};
 use crate::rf::drv_8266::*;
 use crate::rf::drv_8266::{
@@ -338,7 +337,7 @@ fn check_par_con(packet: &Packet) -> bool {
 /// - Security and pairing state
 /// - Mesh network state
 /// - System interrupts and timers
-pub fn rf_link_slave_connect(packet: &Packet, time: u32) {
+pub fn rf_link_slave_connect<C: RadioCoexistence>(packet: &Packet, time: u32) {
     // Initialize connection update tracking variables
     CONN_UPDATE_SUCCESSED.set(false);
     CONN_UPDATE_CNT.set(0);
@@ -393,7 +392,7 @@ pub fn rf_link_slave_connect(packet: &Packet, time: u32) {
             SLAVE_CONNECTED_TICK.set(read_reg_system_tick());
 
             // Store first connection time for security timeout calculations
-            if SECURITY_ENABLE.get() {
+            if C::security_enabled() {
                 BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(SLAVE_CONNECTED_TICK.get());
             }
 
@@ -453,7 +452,7 @@ pub fn rf_link_slave_connect(packet: &Packet, time: u32) {
             SLAVE_WINDOW_SIZE_UPDATE.set(0); // Reset window size update
 
             // Initialize pairing and security subsystem for the new connection
-            pair_init();
+            C::on_connection_init();
 
             // Disable mesh status reporting during connection establishment
             // This prevents interference between BLE and mesh operations
@@ -684,9 +683,9 @@ fn update_connect_para() {
 /// # Call Frequency
 /// This function should be called regularly (typically from the main loop)
 /// to ensure timely processing of time-sensitive operations.
-pub fn rf_link_slave_proc() {
+pub fn rf_link_slave_proc<C: RadioCoexistence>() {
     // Process mesh network pairing operations
-    callbacks::on_mesh_pair_proc();
+    C::service_pairing();
 
     // Handle any pending connection parameter updates
     update_connect_para();
@@ -749,12 +748,12 @@ pub fn light_check_tick_per_us(ticks: u32) {
 /// * Modifies RF hardware registers for mesh operation
 /// * Changes radio from BLE to mesh protocol configuration
 /// * Enables receive mode for incoming mesh packets
-pub fn back_to_rxmode_bridge() {
+pub fn back_to_rxmode_bridge<C: RadioCoexistence>() {
     // Disable any active RF transmit/receive operations
     rf_set_tx_rx_off();
 
     // Configure mesh-specific access code for packet filtering
-    rf_set_ble_access_code(PAIR_AC.get());
+    rf_set_ble_access_code(C::access_code());
 
     // Set CRC mode appropriate for mesh advertising packets
     rf_set_ble_crc_adv();
@@ -771,7 +770,8 @@ pub fn back_to_rxmode_bridge() {
 #[coverage(off)]
 mod tests {
     use super::*;
-    use crate::ble::pair::pair_iv_for_test;
+    use crate::coex::STUB_ACCESS_CODE;
+    use crate::coex::STUB_SECURITY_ON;
     use mesh_protocol::packet_types::{Packet, PacketLlInit};
     use tlsr8266_hal::mcu::clock::{fake_clock, CLOCK_SYS_CLOCK_1US};
     use tlsr8266_pac::fake_mmio::FakeMmio;
@@ -838,7 +838,7 @@ mod tests {
         BLE_PERIPHERAL_WINDOW_OFFSET.set(0);
         LIGHT_CONN_SN_MASTER.set(0);
         SLAVE_CONNECTED_TICK.set(0);
-        SECURITY_ENABLE.set(false);
+        STUB_SECURITY_ON.set(false);
         BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(0);
         DEVICE_STATUS_TICK_COUNTER.set(0);
         SLAVE_LINK_INTERVAL.set(0);
@@ -859,7 +859,7 @@ mod tests {
         UPDATE_INTERVAL_USER_MIN.set(0);
         BLE_SCAN_RESPONSE_INTERVAL_US.set(0);
         BRIDGE_SEQUENCE_NUMBER.set(0);
-        PAIR_AC.set(0);
+        STUB_ACCESS_CODE.set(0);
 
         // Reset complex state
         *CURRENT_RF_STATE.lock() = RfOperationState::Advertising;
@@ -1058,7 +1058,7 @@ mod tests {
         // Disable peripheral connections
         BLE_PERIPHERAL_CONNECTION_ENABLED.set(false);
 
-        rf_link_slave_connect(&packet, time);
+        rf_link_slave_connect::<crate::coex::TestRadioCoexistence>(&packet, time);
         assert!(
             !NEED_UPDATE_CONNECT_PARA.get(),
             "Connection should be rejected"
@@ -1085,7 +1085,7 @@ mod tests {
         // Different advertiser address than MAC_ID
         packet.ll_init.adv_a = [0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c];
 
-        rf_link_slave_connect(&packet, time);
+        rf_link_slave_connect::<crate::coex::TestRadioCoexistence>(&packet, time);
         assert!(
             !NEED_UPDATE_CONNECT_PARA.get(),
             "Connection should be rejected"
@@ -1115,7 +1115,7 @@ mod tests {
         // Set invalid parameters (zero window size makes check_par_con return false)
         packet.ll_init.wsize = 0;
 
-        rf_link_slave_connect(&packet, time);
+        rf_link_slave_connect::<crate::coex::TestRadioCoexistence>(&packet, time);
         assert!(
             !NEED_UPDATE_CONNECT_PARA.get(),
             "Connection should be rejected"
@@ -1153,25 +1153,21 @@ mod tests {
 
         // Use valid parameters (create_test_packet already has valid params)
 
-        rf_link_slave_connect(&packet, time);
+        crate::coex::TestRadioCoexistence::reset();
+        rf_link_slave_connect::<crate::coex::TestRadioCoexistence>(&packet, time);
         assert!(
             NEED_UPDATE_CONNECT_PARA.get(),
             "Connection should be established"
         );
 
-        // The bring-up must run `pair_init`, which re-seeds both initialization
-        // vectors from the device address; nothing else in the connect path
-        // touches their first four bytes.
-        let (ivm, ivs) = pair_iv_for_test();
+        // The bring-up must ask the security owner to initialise the new
+        // connection exactly once; the IV seeding itself is tested with it.
         assert_eq!(
-            ivm[0..4],
-            mac[0..4],
-            "pair_init must seed the master IV from MAC_ID"
-        );
-        assert_eq!(
-            ivs[0..4],
-            mac[0..4],
-            "pair_init must seed the slave IV from MAC_ID"
+            crate::coex::TestRadioCoexistence::security_calls(
+                crate::coex::TestSecurityCall::ConnectionInit
+            ),
+            1,
+            "connect must run the connection-init security hook"
         );
 
         // Verify connection state was initialized
@@ -1255,7 +1251,7 @@ mod tests {
         packet.ll_init.woffset = 5; // 5 * 1.25ms = 6.25ms
         packet.ll_init.interval = 20; // 20 * 1.25ms = 25ms
 
-        rf_link_slave_connect(&packet, time);
+        rf_link_slave_connect::<crate::coex::TestRadioCoexistence>(&packet, time);
         assert!(
             NEED_UPDATE_CONNECT_PARA.get(),
             "Connection should be established"
@@ -1291,14 +1287,14 @@ mod tests {
         let time = 25000;
 
         // Enable security
-        SECURITY_ENABLE.set(true);
+        STUB_SECURITY_ON.set(true);
         BLE_PERIPHERAL_CONNECTION_ENABLED.set(true);
         unsafe {
             packet.ll_init.scan_a = packet.ll_init.adv_a;
         }
         // Use valid parameters for successful connection
 
-        rf_link_slave_connect(&packet, time);
+        rf_link_slave_connect::<crate::coex::TestRadioCoexistence>(&packet, time);
         assert!(
             NEED_UPDATE_CONNECT_PARA.get(),
             "Connection should be established"
@@ -1744,14 +1740,18 @@ mod tests {
         NEED_UPDATE_CONNECT_PARA.set(false);
         GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP.set(0);
 
-        // Note: This function primarily calls other functions (mesh_pair_proc, update_connect_para)
-        // Since we don't have mocks for these internal calls, we test that the function
-        // executes without panicking and maintains state consistency
+        crate::coex::TestRadioCoexistence::reset();
+        rf_link_slave_proc::<crate::coex::TestRadioCoexistence>();
 
-        rf_link_slave_proc();
-
-        // The function should complete without error
-        // More detailed testing would require mocking the internal function calls
+        // The pairing service is a typed coexistence call, made exactly once
+        // per pass of the slave loop (it replaced the `on_mesh_pair_proc`
+        // function-pointer hook).
+        assert_eq!(
+            crate::coex::TestRadioCoexistence::security_calls(
+                crate::coex::TestSecurityCall::ServicePairing
+            ),
+            1
+        );
     }
 
     // ================================================================================
@@ -1914,10 +1914,10 @@ mod tests {
         reset_global_state();
 
         // Set test values
-        PAIR_AC.set(0x12345678);
+        STUB_ACCESS_CODE.set(0x12345678);
         BRIDGE_SEQUENCE_NUMBER.set(5);
 
-        back_to_rxmode_bridge();
+        back_to_rxmode_bridge::<crate::coex::TestRadioCoexistence>();
 
         // The radio is switched off and then re-enabled for mesh reception.
         // `rf_set_ble_channel` also resets the tx/rx state machine while tuning,
@@ -1966,7 +1966,7 @@ mod tests {
     #[test]
     fn test_back_to_rxmode_bridge_channel_hopping() {
         reset_global_state();
-        PAIR_AC.set(0x11111111);
+        STUB_ACCESS_CODE.set(0x11111111);
 
         // Test specific sequence numbers to verify channel selection
         let test_cases = [(0, 0), (1, 0), (2, 1), (3, 1), (4, 0)];
@@ -1975,7 +1975,7 @@ mod tests {
             BRIDGE_SEQUENCE_NUMBER.set(*seq_num);
             FakeMmio::clear_writes();
 
-            back_to_rxmode_bridge();
+            back_to_rxmode_bridge::<crate::coex::TestRadioCoexistence>();
 
             // Calculate expected channel - verify the algorithm works
             let calculated_channel_index = (*seq_num as usize % SYS_CHN_LISTEN.len()) >> 1;
@@ -2005,13 +2005,13 @@ mod tests {
         BRIDGE_SEQUENCE_NUMBER.set(0);
 
         // Test different access codes
-        let test_access_codes = [0x00000000, 0x12345678];
+        let test_access_codes: [u32; 2] = [0x00000000, 0x12345678];
 
         for &access_code in test_access_codes.iter() {
-            PAIR_AC.set(access_code);
+            STUB_ACCESS_CODE.set(access_code);
             FakeMmio::clear_writes();
 
-            back_to_rxmode_bridge();
+            back_to_rxmode_bridge::<crate::coex::TestRadioCoexistence>();
 
             // `rf_set_ble_access_code` byte-swaps the code for the hardware.
             assert_eq!(
@@ -2028,12 +2028,12 @@ mod tests {
     #[test]
     fn test_back_to_rxmode_bridge_boundary_cases() {
         reset_global_state();
-        PAIR_AC.set(0x99999999);
+        STUB_ACCESS_CODE.set(0x99999999);
 
         // Test with sequence number 0 (minimum)
         BRIDGE_SEQUENCE_NUMBER.set(0);
         FakeMmio::clear_writes();
-        back_to_rxmode_bridge();
+        back_to_rxmode_bridge::<crate::coex::TestRadioCoexistence>();
 
         let channel_index_0 = (0 % SYS_CHN_LISTEN.len()) >> 1;
         assert_eq!(
@@ -2050,7 +2050,7 @@ mod tests {
         let boundary_seq = SYS_CHN_LISTEN.len() as u32;
         BRIDGE_SEQUENCE_NUMBER.set(boundary_seq);
         FakeMmio::clear_writes();
-        back_to_rxmode_bridge();
+        back_to_rxmode_bridge::<crate::coex::TestRadioCoexistence>();
 
         let channel_index_boundary = (boundary_seq as usize % SYS_CHN_LISTEN.len()) >> 1;
         assert_eq!(
@@ -2066,7 +2066,7 @@ mod tests {
         // Test with large sequence number (overflow handling)
         BRIDGE_SEQUENCE_NUMBER.set(0xffffffff);
         FakeMmio::clear_writes();
-        back_to_rxmode_bridge();
+        back_to_rxmode_bridge::<crate::coex::TestRadioCoexistence>();
 
         let channel_index_max = (0xffffffff_usize % SYS_CHN_LISTEN.len()) >> 1;
         assert_eq!(

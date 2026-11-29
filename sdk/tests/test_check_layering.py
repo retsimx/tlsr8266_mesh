@@ -2181,8 +2181,8 @@ class TestUnsafeRatchet(unittest.TestCase):
                 "tlsr8266_mesh": 14,
                 "tlsr8266-pac": 6,
                 "tlsr8266-hal": 16,
-                "tlsr8266-radio": 22,
-                "tlsr8266-platform": 2,
+                "tlsr8266-radio": 6,
+                "tlsr8266-platform": 18,
                 "mesh-protocol": 45,
             },
         )

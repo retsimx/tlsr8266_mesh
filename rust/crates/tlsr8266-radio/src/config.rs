@@ -13,7 +13,6 @@
 
 use tlsr8266_hal::common::sync::CriticalSectionMutex;
 
-use crate::ble::pair::seed_pair_config;
 use crate::rf::drv_8266::apply_vendor_id;
 
 /// Board and product configuration read by the BLE application layer.
@@ -85,24 +84,19 @@ pub fn radio_config() -> RadioConfig {
 
 /// Install `cfg` as the active configuration.
 ///
-/// Also pushes the parts of the configuration that live in module-owned state:
-/// the vendor id into both private advertising payloads, and the mesh
-/// credentials into the pairing configuration buffers. Call this before the
-/// radio starts advertising.
+/// Also pushes the vendor id into both private advertising payloads. Call this
+/// before the radio starts advertising. The firmware installs a configuration
+/// through `tlsr8266_platform::set_radio_config`, which also seeds the default
+/// mesh credentials the platform owns.
 pub fn set_radio_config(cfg: RadioConfig) {
     *RADIO_CONFIG.lock() = cfg;
     apply_vendor_id(cfg.vendor_id);
-    seed_pair_config(&cfg);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use crate::ble::pair::{
-        PAIR_CONFIG_MESH_LTK, PAIR_CONFIG_MESH_NAME, PAIR_CONFIG_MESH_PWD,
-        PAIR_CONFIG_PWD_ENCODE_SK,
-    };
     use crate::rf::drv_8266::{ADV_PRI_DATA, ADV_RSP_PRI_DATA};
 
     /// Restore the factory configuration after a test that injected its own.
@@ -180,34 +174,6 @@ mod tests {
         assert_eq!(factory_vendor_id, 0x0211);
         assert_eq!(pri_id, 0x0211);
         assert_eq!(rsp_id, 0x0211);
-    }
-
-    #[test]
-    fn set_radio_config_seeds_all_four_pair_credential_buffers() {
-        let mut cfg = radio_config();
-        cfg.default_mesh_name = "mesh";
-        cfg.default_mesh_pwd = "pw";
-        cfg.default_mesh_pwd_encode_sk = "0123456789ABCDEFGHIJ";
-        cfg.default_mesh_ltk = [0x5A; 16];
-        set_radio_config(cfg);
-
-        let name = *PAIR_CONFIG_MESH_NAME.lock();
-        let pwd = *PAIR_CONFIG_MESH_PWD.lock();
-        let sk = *PAIR_CONFIG_PWD_ENCODE_SK.lock();
-        let ltk = *PAIR_CONFIG_MESH_LTK.lock();
-        restore_default();
-
-        let mut expected_name = [0u8; 16];
-        expected_name[..4].copy_from_slice(b"mesh");
-        let mut expected_pwd = [0u8; 16];
-        expected_pwd[..2].copy_from_slice(b"pw");
-        // The key is clamped to the 16-byte buffer, then zero-padded.
-        let expected_sk = *b"0123456789ABCDEF";
-
-        assert_eq!(name, expected_name, "mesh name must be zero padded");
-        assert_eq!(pwd, expected_pwd, "mesh password must be zero padded");
-        assert_eq!(sk, expected_sk, "pwd encode sk must be clamped and padded");
-        assert_eq!(ltk, [0x5A; 16], "mesh ltk must be copied verbatim");
     }
 
     #[test]

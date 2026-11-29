@@ -1,9 +1,9 @@
-//! The four non-queue seams by which the SDK asks the application to act.
+//! The three non-queue seams by which the SDK asks the application to act.
 //!
 //! Mesh RX, mesh TX and UART TX are handed to the application through the
 //! module-level queues in [`super::queues`], because those paths are reachable
 //! from the interrupt handler where a direct call edge must stay visible to
-//! `sdk/stack_analysis.py`. The four callbacks here are different: they are
+//! `sdk/stack_analysis.py`. The three callbacks here are different: they are
 //! called from long-lived BLE/mesh processing, are registered exactly once at
 //! boot, and are always installed for the same `App`. They therefore live in one
 //! `Copy` struct behind one lock: [`BleAppHooks`] carries the mesh/light
@@ -41,8 +41,6 @@ use mesh_protocol::packet_types::{Packet, PacketAttValue};
 /// read out of the critical section in one go.
 #[derive(Copy, Clone)]
 pub struct BleAppHooks {
-    /// Advance the mesh pairing state machine (called from the BLE slave loop).
-    pub on_mesh_pair_proc: fn(),
     /// Deliver a mesh packet addressed to this device.
     pub on_light_data: fn(&Packet),
     /// Fill in an application response for a status request.
@@ -77,8 +75,8 @@ pub fn set_ble_app_hooks(hooks: BleAppHooks) {
 
 /// Reads the registered hooks, or panics if registration never happened.
 ///
-/// Shared by all four dispatchers and kept out of line so the ELF carries a
-/// single copy of the lock-read instead of four.
+/// Shared by all three dispatchers and kept out of line so the ELF carries a
+/// single copy of the lock-read instead of three.
 #[inline(never)]
 fn hooks_or_panic() -> BleAppHooks {
     match critical_section::with(|cs| BLE_APP_HOOKS.borrow(cs).get()) {
@@ -87,22 +85,9 @@ fn hooks_or_panic() -> BleAppHooks {
     }
 }
 
-/// Runs the mesh pairing state machine hook.
-///
-/// `#[inline(never)]` on every dispatcher in this module is load-bearing, not
-/// cosmetic: `OPT_INLINE_THRESHOLD=50` would otherwise fold a one-instruction
-/// dispatcher into its caller and erase the symbol from the ELF, and
-/// `sdk/stack_analysis.py`'s `INDIRECT_EDGES` matches the call edge on that
-/// symbol.
-#[inline(never)]
-pub fn on_mesh_pair_proc() {
-    let hooks = hooks_or_panic();
-    (hooks.on_mesh_pair_proc)();
-}
-
 /// Delivers a received mesh packet to the application hook.
 ///
-/// `#[inline(never)]`: see [`on_mesh_pair_proc`].
+/// `#[inline(never)]`: see [`on_light_data`].
 #[inline(never)]
 pub fn on_light_data(pkt: &Packet) {
     let hooks = hooks_or_panic();
@@ -111,7 +96,7 @@ pub fn on_light_data(pkt: &Packet) {
 
 /// Fills an application response for a status request through the hook.
 ///
-/// `#[inline(never)]`: see [`on_mesh_pair_proc`].
+/// `#[inline(never)]`: see [`on_light_data`].
 #[inline(never)]
 pub fn on_light_response(rsp: &mut PacketAttValue, src: &PacketAttValue) -> Result<(), ()> {
     let hooks = hooks_or_panic();
@@ -120,15 +105,12 @@ pub fn on_light_response(rsp: &mut PacketAttValue, src: &PacketAttValue) -> Resu
 
 /// Forwards a received mesh packet to the host UART bridge through the hook.
 ///
-/// `#[inline(never)]`: see [`on_mesh_pair_proc`].
+/// `#[inline(never)]`: see [`on_light_data`].
 #[inline(never)]
 pub fn on_uart_mesh_rx(pkt: &Packet) {
     let hooks = hooks_or_panic();
     (hooks.on_uart_mesh_rx)(pkt);
 }
-
-#[cfg(not(target_os = "none"))]
-fn noop_mesh_pair_proc() {}
 
 #[cfg(not(target_os = "none"))]
 fn noop_light_data(_: &Packet) {}
@@ -146,7 +128,6 @@ fn noop_uart_mesh_rx(_: &Packet) {}
 /// Host-build default: every seam is installed but does nothing.
 #[cfg(not(target_os = "none"))]
 pub(crate) const TEST_NOOP_HOOKS: BleAppHooks = BleAppHooks {
-    on_mesh_pair_proc: noop_mesh_pair_proc,
     on_light_data: noop_light_data,
     on_light_response: noop_light_response,
     on_uart_mesh_rx: noop_uart_mesh_rx,
@@ -167,14 +148,9 @@ mod tests {
     use super::*;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    static PAIR_CALLS: AtomicUsize = AtomicUsize::new(0);
     static DATA_CALLS: AtomicUsize = AtomicUsize::new(0);
     static RESPONSE_CALLS: AtomicUsize = AtomicUsize::new(0);
     static UART_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-    fn record_pair() {
-        PAIR_CALLS.fetch_add(1, Ordering::Relaxed);
-    }
 
     fn record_data(_: &Packet) {
         DATA_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -209,12 +185,11 @@ mod tests {
         }
     }
 
-    /// The four dispatchers must reach the function pointers that
+    /// The three dispatchers must reach the function pointers that
     /// `set_ble_app_hooks` stored, and must report the hook's own result.
     #[test]
     fn test_set_ble_app_hooks_dispatches_to_registered_functions() {
         set_ble_app_hooks(BleAppHooks {
-            on_mesh_pair_proc: record_pair,
             on_light_data: record_data,
             on_light_response: record_response,
             on_uart_mesh_rx: record_uart,
@@ -224,7 +199,6 @@ mod tests {
         let mut rsp = PacketAttValue::default();
         let src = PacketAttValue::default();
 
-        on_mesh_pair_proc();
         on_light_data(&packet);
         on_uart_mesh_rx(&packet);
         assert_eq!(
@@ -233,7 +207,6 @@ mod tests {
             "the dispatcher must return the hook's result"
         );
 
-        assert_eq!(PAIR_CALLS.load(Ordering::Relaxed), 1);
         assert_eq!(DATA_CALLS.load(Ordering::Relaxed), 1);
         assert_eq!(RESPONSE_CALLS.load(Ordering::Relaxed), 1);
         assert_eq!(UART_CALLS.load(Ordering::Relaxed), 1);
@@ -251,7 +224,6 @@ mod tests {
         let mut rsp = PacketAttValue::default();
         let src = PacketAttValue::default();
 
-        on_mesh_pair_proc();
         on_light_data(&packet);
         on_uart_mesh_rx(&packet);
         assert_eq!(on_light_response(&mut rsp, &src), Err(()));

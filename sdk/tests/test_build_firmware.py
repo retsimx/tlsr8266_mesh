@@ -95,9 +95,7 @@ PRESERVE_ROOTS_LITERAL = (
     "memmove",
     "memset",
     "memcmp",
-    "tlsr8266_rf_link_slave_data_write",
     "tlsr8266_ota_boot_copy",
-    "tlsr8266_pair_write",
     "tlsr8266_enqueue_mesh_rx",
     "tlsr8266_enqueue_mesh_tx",
     "tlsr8266_handle_system_interrupts",
@@ -802,9 +800,11 @@ class TestManifestAndCache(_RepoCase):
         self.assertIn("rust_eh_personality", resolved)
         self.assertIn("_Unwind_Resume", resolved)
         self.assertIn("memcmp", resolved)
-        self.assertIn("tlsr8266_rf_link_slave_data_write", resolved)
         self.assertIn("tlsr8266_ota_boot_copy", resolved)
-        self.assertIn("tlsr8266_pair_write", resolved)
+        # F-8 (#119) retired `tlsr8266_pair_write` and the SPP write gate
+        # `tlsr8266_rf_link_slave_data_write` as well: both are generic.
+        self.assertNotIn("tlsr8266_pair_write", resolved)
+        self.assertNotIn("tlsr8266_rf_link_slave_data_write", resolved)
         # F-7 (#118) retired both: they are no longer roots, so a stale IR symbol
         # of that name must not be kept alive by the preserve list.
         self.assertNotIn("tlsr8266_dispatch_ota_write", resolved)

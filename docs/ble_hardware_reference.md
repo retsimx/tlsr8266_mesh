@@ -1083,7 +1083,7 @@ loop {
 ```
 
 `rf_link_slave_proc()` calls:
-1. `mesh_pair_proc()` — mesh pairing state machine.
+1. `C::service_pairing()` — the typed coexistence call that runs the mesh re-pair state machine (`tlsr8266-platform` `mesh::repair::mesh_pair_proc`); it replaced the `on_mesh_pair_proc` hook.
 2. `update_connect_para()` — delayed connection parameter update after service discovery.
 
 ---
@@ -1595,7 +1595,7 @@ SK[i] = pair_nn[i] XOR pair_pass[i]    (i = 0..15)
 6. pair_sk     = AES_Encrypt(work, pair_sk)
 ```
 
-The device then encrypts a credential proof with `pair_sk` and sends it to the client via `pair_proc()`. The client verifies it by performing the same derivation independently.
+The device then encrypts a credential proof with `pair_sk` and sends it to the client via `pair_proc()` (`tlsr8266-platform` `mesh/pairing.rs`). The client verifies it by performing the same derivation independently.
 
 ### 13.6 `AwaitingRandom` Response
 
@@ -1911,8 +1911,8 @@ All mesh nodes are peers. There is no designated coordinator, router, or gateway
 | `MESH_LISTEN_INTERVAL_US` | `100_000` (100 ms) | `rust/crates/tlsr8266-radio/src/mesh_ll/node_status.rs` | Duration of one listen cycle |
 | `BRIDGE_MAX_CNT` | `8` | `rust/crates/tlsr8266-radio/src/types.rs` | Maximum relay hops per packet |
 | `ONLINE_STATUS_TIMEOUT` | `3000` ms | `rust/crates/mesh-protocol/src/mesh_types.rs` | **Floor** for the cadence-derived offline deadline; the deadline is `max(floor, ceil((M-1)/5) × 250 ms × 4)` (`mesh_status_timeout_ms`, e.g. 8 s at M=40, 13 s at M=64) |
-| `MESH_PAIR_CMD_INTERVAL` | `500` ms | `rust/src/mesh/fsm.rs` | Interval between mesh-pair credential frames |
-| `MESH_PAIR_TIMEOUT` | `10` s | `rust/src/mesh/fsm.rs` | Total time allowed to complete re-pairing |
+| `MESH_PAIR_CMD_INTERVAL` | `500` ms | `rust/crates/tlsr8266-platform/src/mesh/repair/fsm.rs` | Interval between mesh-pair credential frames |
+| `MESH_PAIR_TIMEOUT` | `10` s | `rust/crates/tlsr8266-platform/src/mesh/repair/fsm.rs` | Total time allowed to complete re-pairing |
 | `MESH_NODE_MAX_NUM` | `64` | `rust/crates/mesh-protocol/src/mesh_types.rs` (status table in `rust/crates/tlsr8266-radio/src/mesh_ll/node_status.rs`) | Maximum nodes tracked in status table |
 
 ### 19.3 Channel Strategy
@@ -1989,7 +1989,7 @@ This adds up to 8 ms of random jitter between retransmissions, preventing synchr
 
 ### 20.4 Access Code Derivation
 
-`access_code(name, pass)` (`flash_config.rs`):
+`access_code(name, pass)` (`tlsr8266-radio` `ble/flash_config.rs`, a stateless RF derivation; the platform `mesh::security` owns the current value and calls it):
 
 ```
 Stage 1 — AES encryption:

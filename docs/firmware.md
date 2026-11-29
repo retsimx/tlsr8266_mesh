@@ -116,7 +116,7 @@ their own implementations through the same functions.
 
 | Seam | Path | Purpose |
 |---|---|---|
-| `set_ble_app_hooks` / `set_ota_hooks` | `tlsr8266_radio::callbacks` | Replace the mesh/light and OTA entry points with recording or scripted hooks; `reset_for_test()` restores the host-build defaults. |
+| `set_ble_app_hooks` / `set_ota_hooks` | `tlsr8266_radio::callbacks` | Replace the remaining light/mesh-RX and OTA entry points (pairing is no longer a hook: it is the `RadioCoexistence` trait, implemented by `tlsr8266-platform`) with recording or scripted hooks; `reset_for_test()` restores the host-build defaults. |
 | `reset_for_test` | `tlsr8266_radio::queues` | Clear the mesh RX/TX and UART TX queues, flags and drop counters. |
 
 All of these fakes are process-global singletons (one array or map per test

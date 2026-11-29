@@ -29,7 +29,7 @@ pub fn on_write<P: Product>(l2cap_len: u16, payload: &[u8]) {
     }
 
     if !engine::is_gatt_ota_in_progress() {
-        if !tlsr8266_radio::is_paired_login() {
+        if !crate::mesh::security::is_paired_login() {
             return;
         }
 
@@ -153,7 +153,7 @@ mod tests {
         FakeFlash::reset();
         engine::reset_for_test();
         fake_clock::reset();
-        tlsr8266_radio::set_paired_login(false);
+        crate::mesh::security::set_paired_login(false);
     }
 
     /// Build one bridge frame: index, 16 payload bytes, CRC over the first 18.
@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn write_stages_and_drain_persists_verified_chunks() {
         reset();
-        tlsr8266_radio::set_paired_login(true);
+        crate::mesh::security::set_paired_login(true);
 
         on_write::<TestProduct>(23, &bridge_frame(0, 0xA5));
         on_write::<TestProduct>(23, &bridge_frame(1, 0x5A));
@@ -191,7 +191,7 @@ mod tests {
     #[test]
     fn unpaired_write_is_refused_and_claims_nothing() {
         reset();
-        tlsr8266_radio::set_paired_login(false);
+        crate::mesh::security::set_paired_login(false);
 
         on_write::<TestProduct>(23, &bridge_frame(0, 1));
 
@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn bad_crc_aborts_the_transfer_and_zeroes_the_cursor() {
         reset();
-        tlsr8266_radio::set_paired_login(true);
+        crate::mesh::security::set_paired_login(true);
         engine::set_current_flash_address(16);
 
         let mut frame = bridge_frame(0, 0x11);
@@ -228,7 +228,7 @@ mod tests {
     #[test]
     fn short_frame_head_is_malformed() {
         reset();
-        tlsr8266_radio::set_paired_login(true);
+        crate::mesh::security::set_paired_login(true);
 
         // L2CAP length below the 7-byte fixed head.
         on_write::<TestProduct>(6, &[0; 8]);
@@ -243,7 +243,7 @@ mod tests {
     #[test]
     fn oversized_payload_is_malformed() {
         reset();
-        tlsr8266_radio::set_paired_login(true);
+        crate::mesh::security::set_paired_login(true);
 
         // n_data_len = 20, so the CRC pair would start past the 23-byte buffer.
         on_write::<TestProduct>(23 + 4, &[0; 20]);
@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn full_window_stops_at_the_owned_depth() {
         reset();
-        tlsr8266_radio::set_paired_login(true);
+        crate::mesh::security::set_paired_login(true);
         let before = window::ota_dropped_count();
 
         for index in 0..(PACKET_WINDOW_SLOTS as u16 + 1) {

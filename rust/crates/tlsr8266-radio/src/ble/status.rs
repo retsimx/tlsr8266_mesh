@@ -73,7 +73,6 @@ use core::cmp::min;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use crate::ble::connection::{BRIDGE_COMMAND_TIMESTAMP, SLAVE_DATA_VALID};
-use crate::ble::pair::PAIR_AC;
 use crate::coex::RadioCoexistence;
 use crate::rf::drv_8266::*;
 use crate::types::*;
@@ -325,7 +324,7 @@ pub fn tx_packet_bridge<C: RadioCoexistence>() {
     sleep_us(100);
 
     // Configure RF hardware for mesh network operation
-    rf_set_ble_access_code(PAIR_AC.get()); // Set mesh network access code
+    rf_set_ble_access_code(C::access_code()); // Set mesh network access code
     rf_set_ble_crc_adv(); // Configure CRC for advertising packets
 
     // Check if periodic status broadcast is due
@@ -348,6 +347,7 @@ pub fn tx_packet_bridge<C: RadioCoexistence>() {
 #[coverage(off)]
 mod tests {
     use super::*;
+    use crate::coex::STUB_ACCESS_CODE;
     use tlsr8266_hal::mcu::clock::fake_clock;
     use tlsr8266_pac::fake_mmio::{FakeMmio, RegWrite};
     use tlsr8266_pac::{write_reg_system_tick, REG_BASE_ADDR};
@@ -380,7 +380,7 @@ mod tests {
         DEVICE_STATUS_READ_UNICAST_MODE.set(false);
         SLAVE_DATA_VALID.set(0);
         BRIDGE_COMMAND_TIMESTAMP.set(1000);
-        PAIR_AC.set(0x12345678);
+        STUB_ACCESS_CODE.set(0x12345678);
         MESH_LISTEN_INTERVAL_US.set(100000); // 100ms
 
         // Global queues outlive every test in this process.
@@ -659,7 +659,7 @@ mod tests {
         tx_packet_bridge::<crate::coex::TestRadioCoexistence>();
 
         // Verify the real RF setup sequence through the fake register bank.
-        assert_rf_setup_writes(PAIR_AC.get());
+        assert_rf_setup_writes(STUB_ACCESS_CODE.get());
         // The 100us RF settling delay is observable through the fake clock
         assert_eq!(fake_clock::sleeps(), vec![100]);
 
@@ -754,7 +754,7 @@ mod tests {
         tx_packet_bridge::<crate::coex::TestRadioCoexistence>();
 
         // Every RF setup step ran for real...
-        assert_rf_setup_writes(PAIR_AC.get());
+        assert_rf_setup_writes(STUB_ACCESS_CODE.get());
         // ...the 100us RF settling delay was requested...
         assert_eq!(fake_clock::sleeps(), vec![100]);
 

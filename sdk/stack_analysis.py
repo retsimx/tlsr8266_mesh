@@ -127,6 +127,14 @@ WORD_RE = re.compile(
 # (`logging`), ``UartTxOps`` + the command handler (`uart`). The last block
 # below is those entries, in registration order.
 #
+# F-8 (#119) deleted the pairing seams: the radio asks the platform to service
+# pairing through the static ``RadioCoexistence::service_pairing`` call
+# (``on_mesh_pair_proc`` / ``mesh_pair_proc_hook`` are gone), and the re-pair code
+# reports credential changes to the product as typed ``Product::on_event`` calls
+# (``dispatch_mesh_light_event`` / ``publish_light_status`` are gone). All of
+# those are direct monomorphised calls, so none needs a row here; 10 entries
+# remain.
+#
 # F-7 (#118) deleted the OTA seam entirely: ``OtaHooks`` / ``OtaRadioOps`` are
 # gone, OTA lives in ``tlsr8266-platform`` behind static ``<P>``/``<C>``
 # monomorphisations, and the radio crate keeps no OTA policy, state or hooks. So
@@ -135,13 +143,10 @@ WORD_RE = re.compile(
 # (``_resolve_one``), so leaving them in would fail every build.
 INDIRECT_EDGES: dict[str, tuple[str, ...]] = {
     "emit_light_event": ("rf_link_light_event_callback",),
-    "on_mesh_pair_proc": ("mesh_pair_proc_hook",),
     "on_light_data": ("rf_link_data_callback",),
     "on_light_response": ("rf_link_response_callback",),
     "on_uart_mesh_rx": ("uart_mesh_rx_hook",),
     "notify_status_update": ("ll_device_status_update",),
-    "dispatch_mesh_light_event": ("rf_link_light_event_callback",),
-    "publish_light_status": ("tlsr8266_mesh::light::device_status_update",),
     "dispatch_uart_mesh_rx": ("uart_mesh_rx_hook",),
     "dispatch_uart_cmd": ("uart_command_hook",),
     "uart_tx_ops_push": ("enqueue_uart_tx_hook",),

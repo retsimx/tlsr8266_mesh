@@ -61,7 +61,11 @@ impl Product for LightProduct {
         ProductResult::Reply
     }
 
-    fn on_event(_event: PlatformEvent) {}
+    fn on_event(event: PlatformEvent) {
+        if let PlatformEvent::Pairing(event) = event {
+            crate::app::on_pairing_event(event);
+        }
+    }
 
     /// Runs the bounded synchronous indication, and nothing else.
     ///

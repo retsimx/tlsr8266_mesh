@@ -122,15 +122,19 @@ OPT_PRESERVE_ROOTS = (
     # ATT entry point with `l2cap_att_handler_with::<C>` (a generic
     # monomorphisation reached directly, so it needs no root).
     #
+    # `tlsr8266_pair_write`, `tlsr8266_pair_read` and
+    # `tlsr8266_rf_link_slave_data_write` are retired too: F-8 (#119) moved the
+    # pair protocol into `tlsr8266-platform` and made the SPP write gate generic
+    # over the radio coexistence type, so they are reached through the GATT
+    # backend monomorphisation and have no stable export name.
+    #
     # `tlsr8266_ota_boot_copy` is preserved so the `.ram_code` boot copier keeps a
     # stable external name for the ELF gates. It stays safe only because the
     # copier takes six scalars, not the `OtaBootConfig` aggregate: the aggregate
     # would be passed by pointer and `opt` would then materialise it in `.rodata`,
     # which the copy loop erases. `stack_analysis.check_ram_reachability` fails
     # closed if that ever regresses.
-    "tlsr8266_rf_link_slave_data_write",
     "tlsr8266_ota_boot_copy",
-    "tlsr8266_pair_write",
     "tlsr8266_enqueue_mesh_rx",
     "tlsr8266_enqueue_mesh_tx",
     "tlsr8266_handle_system_interrupts",

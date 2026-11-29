@@ -464,7 +464,7 @@ fn ota_reset() {
     FakeFlash::reset();
     fake_clock::reset();
     ota::engine::reset_for_test();
-    tlsr8266_radio::set_paired_login(true);
+    tlsr8266_platform::set_paired_login(true);
     SWITCH_OTA_STARTED.store(0, Ordering::Relaxed);
     SWITCH_OTA_COMPLETED.store(0, Ordering::Relaxed);
     SWITCH_PRE_REBOOT_SUCCESS.store(0, Ordering::Relaxed);
@@ -554,7 +554,7 @@ fn gatt_ota_success_lifecycle_reaches_the_product() {
     );
 
     ota_reset();
-    tlsr8266_radio::set_paired_login(false);
+    tlsr8266_platform::set_paired_login(false);
 }
 
 /// A corrupt GATT frame reaches the product as `OtaStarted`, `OtaFailed` and
@@ -587,5 +587,5 @@ fn gatt_ota_failure_lifecycle_reaches_the_product() {
     );
 
     ota_reset();
-    tlsr8266_radio::set_paired_login(false);
+    tlsr8266_platform::set_paired_login(false);
 }

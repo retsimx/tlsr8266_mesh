@@ -120,6 +120,55 @@ impl Default for StatusResponse {
     }
 }
 
+/// Where the re-pair protocol stands, as far as a product indication cares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairingPhase {
+    /// A re-pair window opened and expired before the new network was
+    /// switched to; the stored credentials were restored.
+    TimedOut,
+}
+
+/// Why the mesh credentials in force changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialChange {
+    /// A new network was provisioned or switched to and persisted. The node
+    /// table is stale and the device should indicate the change.
+    Provisioned,
+    /// The stored credentials were re-read after an abandoned switch. The
+    /// node table is already rebuilt; the product only republishes its status.
+    Reloaded,
+}
+
+/// An administrative pairing action the device should indicate to the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdminAction {
+    /// A peer deleted the stored pairing.
+    PairingDeleted,
+}
+
+/// How a factory reset or a kick-out finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FactoryResult {
+    /// The configuration sectors were erased by a factory-reset sequence.
+    FactoryReset,
+    /// The device was kicked out of its mesh. `out_of_mesh_written` is `true`
+    /// when the out-of-mesh credentials were committed, `false` when the
+    /// pairing sector was left erased or a write failed.
+    KickedOut { out_of_mesh_written: bool },
+}
+
+/// Pairing and credential events the platform hands to the product.
+///
+/// The product never reads pairing state or calls pairing flash functions: it
+/// reacts to these and nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairingEvent {
+    StateChanged(PairingPhase),
+    CredentialsChanged(CredentialChange),
+    AdminAction(AdminAction),
+    FactoryResult(FactoryResult),
+}
+
 /// Product-visible platform lifecycle events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlatformEvent {
@@ -129,6 +178,7 @@ pub enum PlatformEvent {
     OtaCompleted,
     OtaFailed,
     AuthWindowExpired,
+    Pairing(PairingEvent),
 }
 
 /// Completion indication immediately before reboot.

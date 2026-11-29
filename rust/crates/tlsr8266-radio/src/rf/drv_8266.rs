@@ -22,8 +22,7 @@ use crate::ble::connection::{
     BLE_PERIPHERAL_LINK_COMMAND, BLE_PERIPHERAL_LINK_STATE, SLAVE_CONNECTED_TICK, SLAVE_DATA_VALID,
     SLAVE_LINK_INTERVAL,
 };
-use crate::ble::flash_config::{dev_addr_with_mac_flag, pair_load_key, retrieve_dev_grp_address};
-use crate::ble::pair::{pair_dec_packet, PAIR_AC, PAIR_LOGIN_OK, SECURITY_ENABLE};
+use crate::ble::flash_config::{dev_addr_with_mac_flag, retrieve_dev_grp_address};
 use crate::ble::status::{
     rf_link_slave_read_status_abort, rf_link_slave_read_status_par_init,
     rf_link_slave_read_status_stop, DEVICE_STATUS_READ_BUSY_TIMESTAMP,
@@ -31,7 +30,7 @@ use crate::ble::status::{
     SLAVE_READ_STATUS_BUSY,
 };
 use crate::callbacks::{on_light_data, on_light_response};
-use crate::coex::RadioCoexistence;
+use crate::coex::{FrameAuth, RadioCoexistence};
 use crate::config::radio_config;
 use crate::mesh_ll::node_status::{
     mesh_node_table_init, rf_link_match_group_mac, GENERAL_MESSAGE_SEQUENCE_NUMBER,
@@ -881,9 +880,8 @@ pub fn is_gatt_spp_write_packet(data: &Packet) -> bool {
 /// The callback validates the paired link and the ATT write shape, then copies
 /// one `Packet` into the existing mesh RX channel. Full/invalid/unpaired cases
 /// return normally; decryption and the no-decrypt bridge run only in task context.
-#[export_name = "tlsr8266_rf_link_slave_data_write"]
-pub fn rf_link_slave_data_write(data: &Packet) {
-    if !PAIR_LOGIN_OK.get() || !is_gatt_spp_write_packet(data) {
+pub fn rf_link_slave_data_write<C: RadioCoexistence>(data: &Packet) {
+    if !C::session_authenticated() || !is_gatt_spp_write_packet(data) {
         return;
     }
 
@@ -891,7 +889,11 @@ pub fn rf_link_slave_data_write(data: &Packet) {
 }
 
 /// Direct slice adapter for handle-21 GATT writes.
-pub fn rf_link_slave_data_write_payload(kind: u8, l2cap_len: u16, payload: &[u8]) {
+pub fn rf_link_slave_data_write_payload<C: RadioCoexistence>(
+    kind: u8,
+    l2cap_len: u16,
+    payload: &[u8],
+) {
     let mut value = [0u8; 30];
     let copy_len = payload.len().min(value.len());
     value[..copy_len].copy_from_slice(&payload[..copy_len]);
@@ -910,7 +912,7 @@ pub fn rf_link_slave_data_write_payload(kind: u8, l2cap_len: u16, payload: &[u8]
             value,
         },
     };
-    rf_link_slave_data_write(&packet);
+    rf_link_slave_data_write::<C>(&packet);
 }
 
 /// Task-context SPP seam.
@@ -919,12 +921,12 @@ pub fn rf_link_slave_data_write_payload(kind: u8, l2cap_len: u16, payload: &[u8]
 /// existing paired decryption and no-decrypt bridge path, and never executes
 /// from the GATT callback itself.
 pub fn rf_link_slave_data_write_task<C: RadioCoexistence>(data: &mut Packet) {
-    if !PAIR_LOGIN_OK.get() || !is_gatt_spp_write_packet(data) {
+    if !C::session_authenticated() || !is_gatt_spp_write_packet(data) {
         return;
     }
 
-    let decrypted = if SECURITY_ENABLE.get() {
-        pair_dec_packet(data).is_ok()
+    let decrypted = if C::security_enabled() {
+        C::auth_gatt_frame(data) == FrameAuth::Accepted
     } else {
         true
     };
@@ -973,7 +975,7 @@ fn rf_link_slave_set_adv(adv_data_ptr: &[u8]) {
  *
  * @param interval - Base interval value for BLE timing operations
  */
-pub fn rf_link_slave_init(interval: u32) {
+pub fn rf_link_slave_init<C: RadioCoexistence>(interval: u32) {
     // One snapshot for the whole init path; the struct is `Copy`, so no
     // configuration lock is held while the radio is set up.
     let cfg = radio_config();
@@ -1019,9 +1021,9 @@ pub fn rf_link_slave_init(interval: u32) {
     rf_link_slave_set_adv(&ADV_DATA.lock().clone());
 
     // Load encryption keys for secure communication
-    pair_load_key();
+    C::reload_security();
 
-    let access_code = PAIR_AC.get();
+    let access_code = C::access_code();
 
     // Immediately configure RF hardware with new access code
     // This ensures the hardware is ready for mesh listening before interrupts fire
@@ -1381,11 +1383,11 @@ pub fn rf_set_ble_access_code_adv() {
 #[coverage(off)]
 mod tests {
     use super::*;
+    use crate::coex::{STUB_ACCESS_CODE, STUB_LOGGED_IN, STUB_SECURITY_ON};
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../tests/fixtures/rust_parser.rs"
     ));
-    use crate::ble::pair::{pair_init, PAIR_STATE};
 
     use crate::callbacks::{set_ble_app_hooks, BleAppHooks};
     use crate::config::set_radio_config;
@@ -1400,7 +1402,6 @@ mod tests {
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
     use tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog;
     use tlsr8266_hal::mcu::clock::fake_clock;
-    use tlsr8266_hal::mcu::crypto::aes_att_encryption_packet;
     use tlsr8266_pac::fake_mmio::{FakeMmio, RegWrite};
     use tlsr8266_pac::*;
 
@@ -1424,8 +1425,6 @@ mod tests {
     static RECORDED_DEVICE_ADDRESS: AtomicUsize = AtomicUsize::new(0);
     /// Count of `on_light_response` dispatches recorded by the installed hook.
     static RECORDED_LIGHT_RESPONSE: AtomicUsize = AtomicUsize::new(0);
-
-    fn noop_mesh_pair_proc() {}
     fn noop_light_data(_pkt: &Packet) {}
     fn noop_light_response(_rsp: &mut PacketAttValue, _src: &PacketAttValue) -> Result<(), ()> {
         Err(())
@@ -1461,7 +1460,6 @@ mod tests {
         RECORDED_LIGHT_RESPONSE.store(0, Ordering::Relaxed);
         RECORDED_DEVICE_ADDRESS.store(0, Ordering::Relaxed);
         set_ble_app_hooks(BleAppHooks {
-            on_mesh_pair_proc: noop_mesh_pair_proc,
             on_light_data: record_light_data,
             on_light_response: record_light_response,
             on_uart_mesh_rx: noop_uart_mesh_rx,
@@ -1471,7 +1469,6 @@ mod tests {
     /// Restores the neutral hook set the rest of the suite assumes.
     fn install_noop_hooks() {
         set_ble_app_hooks(BleAppHooks {
-            on_mesh_pair_proc: noop_mesh_pair_proc,
             on_light_data: noop_light_data,
             on_light_response: noop_light_response,
             on_uart_mesh_rx: noop_uart_mesh_rx,
@@ -3184,7 +3181,7 @@ mod tests {
         let _hooks = reset_packet_state();
         let packet = decoded_packet(0x01, &[0x10, 0x11, 0x12, 0x13]);
 
-        rf_link_slave_data_write(&packet);
+        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&packet);
 
         assert_packet_not_processed();
         assert_eq!(RECORDED_LIGHT_DATA.get(), 0);
@@ -3195,19 +3192,19 @@ mod tests {
     #[test]
     fn test_rf_link_slave_data_write_rejects_invalid_spp_shape() {
         let _hooks = reset_packet_state();
-        PAIR_LOGIN_OK.set(true);
+        STUB_LOGGED_IN.set(true);
 
         let mut wrong_handle = decoded_packet(0x01, &[0x10, 0x11]);
         wrong_handle.att_write_mut().handle = 22;
-        rf_link_slave_data_write(&wrong_handle);
+        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&wrong_handle);
 
         let mut wrong_opcode = decoded_packet(0x01, &[0x10, 0x11]);
         wrong_opcode.att_write_mut().opcode = 0x10;
-        rf_link_slave_data_write(&wrong_opcode);
+        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&wrong_opcode);
 
         let mut wrong_channel = decoded_packet(0x01, &[0x10, 0x11]);
         wrong_channel.att_write_mut().head.chan_id = 0xff03;
-        rf_link_slave_data_write(&wrong_channel);
+        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&wrong_channel);
 
         assert_eq!(crate::queues::MESH_RX_CHANNEL.len(), 0);
         assert_eq!(crate::queues::dropped_mesh_rx(), 0);
@@ -3216,13 +3213,13 @@ mod tests {
     #[test]
     fn test_rf_link_slave_data_write_full_queue_drops_without_side_effects() {
         let _hooks = reset_packet_state();
-        PAIR_LOGIN_OK.set(true);
+        STUB_LOGGED_IN.set(true);
         let packet = decoded_packet(0x01, &[0x10, 0x11, 0x12, 0x13]);
 
         for _ in 0..crate::queues::MESH_RX_QUEUE_CAPACITY {
             assert!(crate::queues::enqueue_mesh_rx(&packet));
         }
-        rf_link_slave_data_write(&packet);
+        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&packet);
 
         assert_eq!(
             crate::queues::MESH_RX_CHANNEL.len(),
@@ -3237,10 +3234,10 @@ mod tests {
     #[test]
     fn test_rf_link_slave_data_write_callback_defers_product_and_admin_side_effects() {
         let _hooks = reset_packet_state();
-        PAIR_LOGIN_OK.set(true);
+        STUB_LOGGED_IN.set(true);
         let packet = decoded_packet(0x01, &[0x10, 0x11, 0x12, 0x13]);
 
-        rf_link_slave_data_write(&packet);
+        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&packet);
 
         assert_eq!(crate::queues::MESH_RX_CHANNEL.len(), 1);
         assert_packet_not_processed();
@@ -3253,12 +3250,12 @@ mod tests {
     #[test]
     fn test_typed_provisioning_address_reaches_device_in_simple_mode() {
         let _hooks = reset_packet_state();
-        PAIR_LOGIN_OK.set(true);
-        crate::facade::set_security_enabled(false);
+        STUB_LOGGED_IN.set(true);
+        STUB_SECURITY_ON.set(false);
         crate::facade::set_dev_addr_validation_pending(true);
 
         let packet = decoded_packet(LGT_CMD_CONFIG_DEV_ADDR, &[31, 0]);
-        rf_link_slave_data_write(&packet);
+        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&packet);
 
         let mut queued = crate::queues::MESH_RX_CHANNEL
             .try_receive()
@@ -3273,102 +3270,93 @@ mod tests {
 
     #[test]
     fn test_rf_link_slave_data_write_task_decryption_fails() {
-        // Arrange: pairing is up and security is on, but the MIC is wrong.
+        // Arrange: pairing is up and security is on, but the coexistence
+        // implementation rejects the frame.
         let _hooks = reset_packet_state();
-        PAIR_LOGIN_OK.set(true);
-        crate::facade::set_security_enabled(true);
-        let mut packet = decoded_packet(0x01, &[0x10, 0x11, 0x12, 0x13]);
-        // `src` is the expected MIC, and these bytes cannot be the AES tag for
-        // the all-zero session key.
-        packet.att_write_mut().value.src = [0xAA, 0xBB];
+        STUB_LOGGED_IN.set(true);
+        STUB_SECURITY_ON.set(true);
+        crate::coex::TestRadioCoexistence::set_auth_gatt_for_test(crate::coex::FrameAuth::Rejected);
+        let packet = decoded_packet(0x01, &[0x10, 0x11, 0x12, 0x13]);
 
         // Callback: enqueue only; no decryption or product-side work.
-        rf_link_slave_data_write(&packet);
+        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&packet);
         assert_eq!(crate::queues::MESH_RX_CHANNEL.len(), 1);
         assert_packet_not_processed();
         assert_eq!(RECORDED_LIGHT_DATA.get(), 0);
 
-        // Task context: failed decryption drops the copied packet.
+        // Task context: a rejected frame drops the copied packet.
         let mut queued = crate::queues::MESH_RX_CHANNEL
             .try_receive()
             .expect("paired handle-21 frame must be queued");
         rf_link_slave_data_write_task::<crate::coex::TestRadioCoexistence>(&mut queued);
+
+        assert_eq!(
+            crate::coex::TestRadioCoexistence::security_calls(
+                crate::coex::TestSecurityCall::AuthGatt
+            ),
+            1,
+            "the radio asks the coexistence implementation to authenticate"
+        );
+        assert_packet_not_processed();
+        assert_eq!(RECORDED_LIGHT_DATA.get(), 0);
+    }
+
+    #[test]
+    fn test_rf_link_slave_data_write_task_deferred_frame_is_dropped() {
+        let _hooks = reset_packet_state();
+        STUB_LOGGED_IN.set(true);
+        STUB_SECURITY_ON.set(true);
+        crate::coex::TestRadioCoexistence::set_auth_gatt_for_test(crate::coex::FrameAuth::Deferred);
+        let mut packet = decoded_packet(0x02, &[]);
+        packet.att_write_mut().value.sno = NEW_SNO;
+        packet.att_write_mut().value.val[0..3].copy_from_slice(&[0x80 | 0x40 | 0x02, 0x02, 0x03]);
+
+        rf_link_slave_data_write_task::<crate::coex::TestRadioCoexistence>(&mut packet);
 
         assert_packet_not_processed();
         assert_eq!(RECORDED_LIGHT_DATA.get(), 0);
     }
 
     #[test]
-    fn test_rf_link_slave_data_write_task_consumes_encrypted_frame() {
-        // Arrange: pair the device, then seal a packet with the same session
-        // key and IV that `pair_dec_packet` will use to open it.
+    fn test_rf_link_slave_data_write_task_consumes_accepted_frame() {
+        // Arrange: pair the device. The coexistence stub accepts the frame, so
+        // the packet reaches the no-decrypt bridge as plaintext. The real
+        // AES-CCM open/seal is covered by the platform security tests.
         let _hooks = reset_packet_state();
-        let key = [0x42u8; 16];
-        PAIR_STATE.lock().pair_sk = key;
-
-        crate::facade::set_mac_id([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
-        // `pair_init` seeds PAIR_IVM[0..4] from the MAC and `pair_dec_packet`
-        // overwrites [5..8] with the packet sequence number. Byte 4 production
-        // code never touches, so a sibling test may have left any value there;
-        // seal the same plaintext for each possibility and let the device pick
-        // the one whose IV it holds.
-        pair_init();
-
-        PAIR_LOGIN_OK.set(true);
-        crate::facade::set_security_enabled(true);
+        STUB_LOGGED_IN.set(true);
+        STUB_SECURITY_ON.set(true);
+        crate::coex::TestRadioCoexistence::set_auth_gatt_for_test(crate::coex::FrameAuth::Accepted);
 
         // Plaintext: dst 0 (device match) followed by a 3-byte opcode 0x02.
-        let plaintext = [0x00u8, 0x00, 0x80 | 0x40 | 0x02, 0x02, 0x03];
-        let mut accepted_iv_byte = None;
-        for iv_byte in 0u8..=0xff {
-            let ivm = [
-                0x11, 0x22, 0x33, 0x44, iv_byte, NEW_SNO[0], NEW_SNO[1], NEW_SNO[2],
-            ];
-            let mut wire = plaintext;
-            let mut mic = [0u8; 2];
-            aes_att_encryption_packet(&key, &ivm, &mut mic, &mut wire);
+        let mut packet = decoded_packet(0x02, &[]);
+        packet.att_write_mut().value.sno = NEW_SNO;
+        packet.att_write_mut().value.dst = [0x00, 0x00];
+        packet.att_write_mut().value.val[0..3].copy_from_slice(&[0x80 | 0x40 | 0x02, 0x02, 0x03]);
+        *GENERAL_MESSAGE_SEQUENCE_NUMBER.lock() = OLD_SNO;
+        BLE_PERIPHERAL_LINK_COMMAND.set(0xff);
+        RECORDED_LIGHT_DATA.store(0, Ordering::Relaxed);
 
-            let mut packet = decoded_packet(0x02, &[]);
-            packet.att_write_mut().value.sno = NEW_SNO;
-            packet.att_write_mut().value.src = mic;
-            packet.att_write_mut().value.dst = [wire[0], wire[1]];
-            packet.att_write_mut().value.val[0..3].copy_from_slice(&wire[2..5]);
-
-            // Each attempt starts from no callback/product work.
-            *GENERAL_MESSAGE_SEQUENCE_NUMBER.lock() = OLD_SNO;
-            BLE_PERIPHERAL_LINK_COMMAND.set(0xff);
-            RECORDED_LIGHT_DATA.store(0, Ordering::Relaxed);
-
-            rf_link_slave_data_write(&packet);
-            assert_eq!(
-                crate::queues::MESH_RX_CHANNEL.len(),
-                1,
-                "callback must queue exactly one copied Packet"
-            );
-            assert_packet_not_processed();
-            assert_eq!(RECORDED_LIGHT_DATA.get(), 0);
-
-            let mut queued = crate::queues::MESH_RX_CHANNEL
-                .try_receive()
-                .expect("task context must receive the copied Packet");
-            rf_link_slave_data_write_task::<crate::coex::TestRadioCoexistence>(&mut queued);
-
-            if BLE_PERIPHERAL_LINK_COMMAND.get() == 0x02 {
-                accepted_iv_byte = Some(iv_byte);
-                break;
-            }
-        }
-
-        // Assert: task-context decryption succeeded, so plaintext reached no-dec bridge work.
-        assert!(
-            accepted_iv_byte.is_some(),
-            "a packet sealed with the session key must decrypt in task context"
+        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&packet);
+        assert_eq!(
+            crate::queues::MESH_RX_CHANNEL.len(),
+            1,
+            "callback must queue exactly one copied Packet"
         );
+        assert_packet_not_processed();
+        assert_eq!(RECORDED_LIGHT_DATA.get(), 0);
+
+        let mut queued = crate::queues::MESH_RX_CHANNEL
+            .try_receive()
+            .expect("task context must receive the copied Packet");
+        rf_link_slave_data_write_task::<crate::coex::TestRadioCoexistence>(&mut queued);
+
+        // Assert: the accepted frame reached no-dec bridge work.
+        assert_eq!(BLE_PERIPHERAL_LINK_COMMAND.get(), 0x02);
         assert_eq!(*GENERAL_MESSAGE_SEQUENCE_NUMBER.lock(), NEW_SNO);
         assert_eq!(
             RECORDED_LIGHT_DATA.get(),
             1,
-            "the decrypted packet is device-addressed and reaches on_light_data"
+            "the accepted packet is device-addressed and reaches on_light_data"
         );
         assert_eq!(crate::queues::MESH_RX_CHANNEL.len(), 0);
     }
@@ -3394,7 +3382,7 @@ mod tests {
         let expected_rand = 0x1234u16 ^ (0x1234_5678u32 as u16);
 
         // Act
-        rf_link_slave_init(test_interval);
+        rf_link_slave_init::<crate::coex::TestRadioCoexistence>(test_interval);
 
         // Assert - the generated MAC really landed in flash.
         let expected_mac_bytes = [
@@ -3468,10 +3456,10 @@ mod tests {
             "the mesh node table must be re-initialised with self only"
         );
 
-        // `pair_load_key` regenerated the access code and the radio took it.
+        // the credential reload regenerated the access code and the radio took it.
         assert_eq!(
             FakeMmio::reg32(0x408),
-            PAIR_AC.get().swap_bytes(),
+            STUB_ACCESS_CODE.get().swap_bytes(),
             "the access code must be the one pairing just derived"
         );
 
@@ -3515,7 +3503,7 @@ mod tests {
         let expected_crc = crc16(&crc_data);
 
         // Act
-        rf_link_slave_init(test_interval);
+        rf_link_slave_init::<crate::coex::TestRadioCoexistence>(test_interval);
 
         // Assert - normal initialization path
         // The stored MAC was not replaced.
@@ -3540,7 +3528,7 @@ mod tests {
         // The access code comes from the pairing keys and reached the radio.
         assert_eq!(
             FakeMmio::reg32(0x408),
-            PAIR_AC.get().swap_bytes(),
+            STUB_ACCESS_CODE.get().swap_bytes(),
             "the access code must be the one pairing derived"
         );
 
@@ -3576,7 +3564,7 @@ mod tests {
         crate::facade::set_mac_id(stored_mac);
         write_reg_system_tick(0xAABBCCDD);
 
-        rf_link_slave_init(2000);
+        rf_link_slave_init::<crate::coex::TestRadioCoexistence>(2000);
 
         // Restore before asserting so a failure cannot leak the injected value
         // into the next test of this single-threaded suite.

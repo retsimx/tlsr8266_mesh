@@ -4,7 +4,7 @@
 //! the crate root). The radio statics themselves are `pub(crate)`: visible to
 //! the rest of the radio crate and rejected by rustc everywhere else, so a
 //! module outside the crate that names one of them —
-//! `tlsr8266_radio::ble::pair::PAIR_LOGIN_OK`, say — fails to compile instead of
+//! `tlsr8266_radio::rf::drv_8266::DEVICE_ADDRESS`, say — fails to compile instead of
 //! merely failing review. The crate is the fence; nothing can widen it back by
 //! accident.
 
@@ -14,20 +14,15 @@
 pub use crate::config::radio_config;
 pub use crate::config::{set_radio_config, RadioConfig};
 
-use core::cmp::min;
-
 use crate::ble::connection::{
     BLE_PERIPHERAL_CONNECTION_ACTIVE, BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP,
 };
-use crate::ble::flash_config::access_code;
-use crate::ble::pair::{
-    MESH_PAIR_ENABLE, PAIR_AC, PAIR_CONFIG_MESH_LTK, PAIR_CONFIG_MESH_NAME, PAIR_CONFIG_MESH_PWD,
-    PAIR_CONFIG_PWD_ENCODE_SK, PAIR_LOGIN_OK, PAIR_SETTING_FLAG, PAIR_STATE, SECURITY_ENABLE,
-};
+pub use crate::ble::flash_config::access_code;
 use crate::ble::status::{
     rf_link_slave_read_status_abort, rf_link_slave_read_status_stop, SLAVE_READ_STATUS_BUSY,
 };
 use crate::coex::RadioCoexistence;
+use crate::mesh_ll::adv::{set_advertisement_manufacturer_data, set_advertisement_mesh_name};
 use crate::mesh_ll::packet_processing::{is_add_packet_buf_ready, rf_link_add_tx_packet};
 use crate::rf::drv_8266::{
     ADV_PRI_DATA, ADV_RSP_PRI_DATA, DEVICE_ADDRESS, FLASH_CONFIGURATION_INDEX, GROUP_ADDRESS,
@@ -35,14 +30,10 @@ use crate::rf::drv_8266::{
 };
 use crate::types::MAX_GROUP_COUNT;
 use tlsr8266_hal::common::sync::SimplifyLS;
-use tlsr8266_hal::drivers::flash::flash_write_page;
 use tlsr8266_hal::mcu::clock::clock_time_exceed;
-use tlsr8266_hal::mcu::crypto::encode_password;
 
 /// Types the facade signatures carry, re-exported so callers need no deeper
 /// import path.
-pub use crate::ble::pair::PairStateData;
-pub use crate::types::PairAuthState;
 pub use mesh_protocol::packet_types::{AdvPrivate, AdvRspPrivate};
 
 // Same-purpose free functions already exist in the submodules; re-exporting
@@ -52,15 +43,13 @@ pub use mesh_protocol::packet_types::{AdvPrivate, AdvRspPrivate};
 // as zero-code `pub use` aliases. The firmware reaches most of the radio through
 // them; the remaining direct `app.rs` / `mesh/` call sites name the concrete
 // module because that is where the function is defined.
-pub use crate::ble::flash_config::pair_load_key as load_pair_key;
-pub use crate::ble::pair::pair_save_key as save_pair_key;
-pub use crate::ble::pairing::rf_link_delete_pair as delete_pair_key;
 pub use crate::irq::mesh::configure_rf_for_mesh_listening as rf_switch_to_listen_channel;
 pub use crate::mesh_ll::node_status::mesh_node_table_init;
 pub use crate::mesh_ll::node_status::mesh_report_status_enable as report_mesh_status;
 pub use crate::queues::set_uart_status_reporting_enabled;
 pub use crate::rf::drv_8266::rf_clear_rx_irq;
 pub use crate::rf::drv_8266::rf_set_ble_access_code as rf_set_access_code;
+pub use crate::rf::drv_8266::MAX_MESH_NAME_LEN;
 
 //------------------------------------------------------------------------------
 // Identity
@@ -127,154 +116,29 @@ pub fn set_adv_private_data(pri: AdvPrivate, pri_bytes: &[u8; 8], rsp: AdvRspPri
 }
 
 //------------------------------------------------------------------------------
-// Pairing
+// Advertised identity
 //------------------------------------------------------------------------------
 
-/// Whether the connected host has completed the pairing login.
-pub fn is_paired_login() -> bool {
-    PAIR_LOGIN_OK.get()
-}
-
-/// Whether mesh packet encryption is enabled.
-pub fn is_security_enabled() -> bool {
-    SECURITY_ENABLE.get()
-}
-
-/// Enable or disable mesh packet encryption.
-pub fn set_security_enabled(enabled: bool) {
-    SECURITY_ENABLE.set(enabled)
-}
-
-/// Whether the device accepts mesh pairing commands.
-pub fn is_mesh_pair_enabled() -> bool {
-    MESH_PAIR_ENABLE.get()
-}
-
-/// Enable or disable mesh pairing.
-pub fn set_mesh_pair_enabled(enabled: bool) {
-    MESH_PAIR_ENABLE.set(enabled)
-}
-
-/// Copy the whole pairing credential state out of the lock.
+/// Publish the mesh name and the private manufacturer data in the
+/// advertisement.
 ///
-/// `mesh/` re-arms the pairing FSM from `pair_nn` / `pair_pass` /
-/// `pair_ltk_mesh`, and the effect phases need the rest of the snapshot; the
-/// guard is released before the caller touches flash or the radio.
-pub fn pair_credentials_snapshot() -> PairStateData {
-    let state = PAIR_STATE.lock();
-    PairStateData {
-        pair_ltk: state.pair_ltk,
-        pair_sk: state.pair_sk,
-        pair_work: state.pair_work,
-        pair_nn: state.pair_nn,
-        pair_pass: state.pair_pass,
-        pair_ltk_mesh: state.pair_ltk_mesh,
-        pair_sk_copy: state.pair_sk_copy,
-        pair_rands: state.pair_rands,
-        pair_randm: state.pair_randm,
-    }
-}
-
-/// Current mesh pairing FSM state.
-pub fn pair_setting_flag() -> PairAuthState {
-    *PAIR_SETTING_FLAG.lock()
-}
-
-/// Move the mesh pairing FSM to `flag`.
-pub fn set_pair_setting_flag(flag: PairAuthState) {
-    *PAIR_SETTING_FLAG.lock() = flag;
-}
-
-/// Access code the radio currently filters on.
-pub fn current_access_code() -> u32 {
-    PAIR_AC.get()
-}
-
-/// Install newly paired mesh credentials into the pairing state.
-///
-/// `use_pair_ltk` keeps the immediate-effect command's semantics: the mesh LTK
-/// the device already holds is what gets applied, not the buffered one.
-pub fn apply_new_mesh_credentials(
-    name: &[u8; 16],
-    pwd: &[u8; 16],
-    ltk: &[u8; 16],
-    use_pair_ltk: bool,
-) {
-    let mut state = PAIR_STATE.lock();
-
-    if !use_pair_ltk {
-        state.pair_nn.copy_from_slice(name);
-        state.pair_pass.copy_from_slice(pwd);
-        state.pair_ltk.copy_from_slice(ltk);
-    } else {
-        let pair_ltk_mesh = state.pair_ltk_mesh;
-        state.pair_ltk.copy_from_slice(&pair_ltk_mesh);
-    }
-}
-
-/// Point the pairing state at the configured default mesh: access code and LTK
-/// only, leaving the network name and password untouched.
-pub fn switch_to_default_mesh_credentials() {
-    // Copy the credentials out first: `access_code` runs AES, which masks
-    // interrupts, so no credential lock may still be held here.
-    let (name, pwd, ltk) = {
-        let name = *PAIR_CONFIG_MESH_NAME.lock();
-        let pwd = *PAIR_CONFIG_MESH_PWD.lock();
-        let ltk = *PAIR_CONFIG_MESH_LTK.lock();
-        (name, pwd, ltk)
+/// The name is written first, then the manufacturer bytes taken from the live
+/// private advertising data.
+pub fn publish_advertised_identity(name: &[u8]) {
+    set_advertisement_mesh_name(name);
+    let adv_data = *ADV_PRI_DATA.lock();
+    // SAFETY: (4) audited packed-wire view. `AdvPrivate` is `repr(C, packed)` with
+    // only primitive integer types (u16, u16, u32), so reinterpreting it as a byte
+    // slice is valid: the struct has a fixed size, and all bit patterns are valid.
+    // This is necessary because `AdvPrivate` cannot implement `Pod` due to its
+    // packed representation.
+    let adv_data_bytes = unsafe {
+        core::slice::from_raw_parts(
+            &adv_data as *const AdvPrivate as *const u8,
+            core::mem::size_of::<AdvPrivate>(),
+        )
     };
-
-    PAIR_AC.set(access_code(&name, &pwd));
-    PAIR_STATE.lock().pair_ltk.copy_from_slice(&ltk);
-}
-
-/// Re-write the out-of-mesh pairing credentials after a kick-out erased the
-/// configuration sectors.
-///
-/// Four 16-byte blocks, in the slot layout the pairing code reads: flags at
-/// `+0`, network name at `+16`, encoded password at `+32`, LTK at `+48`.
-///
-/// The commit is all-or-nothing: the flags block is programmed last and only
-/// when all three payload blocks landed, so a partial write is never a record
-/// that discovery accepts. The callers erase the pairing sector first, which is
-/// what leaves a withheld flag readable as "no record".
-pub fn write_out_of_mesh_credentials() {
-    let cfg = crate::config::radio_config();
-    let mut flags: [u8; 16] = [0; 16];
-    let mut name: [u8; 16] = [0; 16];
-    let mut password: [u8; 16] = [0; 16];
-
-    flags[0] = cfg.pair_valid_flag;
-    flags[15] = cfg.pair_valid_flag;
-    let len = min(cfg.out_of_mesh_name.len(), name.len());
-    name[0..len].copy_from_slice(&cfg.out_of_mesh_name.as_bytes()[0..len]);
-    let len = min(cfg.default_mesh_pwd.len(), password.len());
-    password[0..len].copy_from_slice(&cfg.default_mesh_pwd.as_bytes()[0..len]);
-
-    // Encrypt the password before storing. The key is copied out of the mutex
-    // first so the lock is released before `encode_password` runs (its AES call
-    // masks interrupts).
-    let key = *PAIR_CONFIG_PWD_ENCODE_SK.lock();
-    let encoded_password = encode_password(&key, &password);
-
-    // Only write the rejoin flag when mesh pairing is enabled.
-    if MESH_PAIR_ENABLE.get() {
-        MESH_DEVICE_ADDRESS_VALIDATION_PENDING.set(true);
-        flags[1] = 1;
-    }
-
-    let mut ltk: [u8; 16] = *PAIR_CONFIG_MESH_LTK.lock();
-    // Commit the three payload blocks first and the flag block last, and only
-    // when all three payloads were programmed: discovery validates nothing but
-    // the flag byte (`pair_flash_config_init`), so a withheld flag leaves this
-    // slot at 0xFF — the record is reported absent instead of valid-but-stale.
-    let ltk_written = flash_write_page(cfg.flash_adr_pairing + 48, 16, ltk.as_mut_ptr()).is_ok();
-    let pwd_written =
-        flash_write_page(cfg.flash_adr_pairing + 32, 16, encoded_password.as_ptr()).is_ok();
-    let name_written = flash_write_page(cfg.flash_adr_pairing + 16, 16, name.as_ptr()).is_ok();
-    if ltk_written && pwd_written && name_written {
-        let _ = flash_write_page(cfg.flash_adr_pairing, 16, flags.as_ptr());
-    }
+    set_advertisement_manufacturer_data(adv_data_bytes);
 }
 
 //------------------------------------------------------------------------------
@@ -290,9 +154,9 @@ pub fn is_ble_connected() -> bool {
 ///
 /// Clears the first-connection timestamp once the window has expired while
 /// security is on and the host has not logged in; the connection itself is kept.
-pub fn check_auth_timeout(auth_time_s: u32) {
-    if SECURITY_ENABLE.get()
-        && !PAIR_LOGIN_OK.get()
+pub fn check_auth_timeout<C: RadioCoexistence>(auth_time_s: u32) {
+    if C::security_enabled()
+        && !C::session_authenticated()
         && BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.get() != 0
         && clock_time_exceed(
             BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.get(),
@@ -324,11 +188,11 @@ pub fn stop_slave_read_status_if_busy<C: RadioCoexistence>() {
 ///
 /// `true` only when the packet was actually queued, so a full buffer neither
 /// arms a countdown nor reboots.
-pub fn try_send_terminate_packet() -> bool {
+pub fn try_send_terminate_packet<C: RadioCoexistence>() -> bool {
     if !is_add_packet_buf_ready() {
         return false;
     }
-    let _ = rf_link_add_tx_packet(&PKT_TERMINATE);
+    let _ = rf_link_add_tx_packet::<C>(&PKT_TERMINATE);
     true
 }
 
@@ -355,15 +219,19 @@ pub fn reset_radio_state_for_test() {
     *GROUP_ADDRESS.lock() = [0; MAX_GROUP_COUNT as usize];
     FLASH_CONFIGURATION_INDEX.set(0);
     MESH_DEVICE_ADDRESS_VALIDATION_PENDING.set(false);
-    *PAIR_STATE.lock() = crate::ble::pair::DEFAULT_PAIR_STATE;
-    PAIR_LOGIN_OK.set(false);
-    PAIR_AC.set(0);
-    *PAIR_SETTING_FLAG.lock() = PairAuthState::PairSetted;
-    SECURITY_ENABLE.set(false);
-    MESH_PAIR_ENABLE.set(false);
     BLE_PERIPHERAL_CONNECTION_ACTIVE.set(false);
     BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(0);
     SLAVE_READ_STATUS_BUSY.set(0);
+    #[cfg(test)]
+    {
+        // The platform owns the real security state; radio tests drive the
+        // stand-in held by the test coexistence stub.
+        use core::sync::atomic::Ordering::Relaxed;
+        crate::coex::STUB_ACCESS_CODE.store(0, Relaxed);
+        crate::coex::STUB_LOGGED_IN.store(false, Relaxed);
+        crate::coex::STUB_SECURITY_ON.store(false, Relaxed);
+        crate::coex::STUB_PAIRING_UNSETTLED.store(false, Relaxed);
+    }
 }
 
 #[cfg(not(target_os = "none"))]
@@ -381,37 +249,16 @@ pub fn set_group_addresses(groups: [u16; MAX_GROUP_COUNT as usize]) {
     *GROUP_ADDRESS.lock() = groups;
 }
 
-#[cfg(not(target_os = "none"))]
+/// Move the pairing-record slot index (`-1` means no record). The platform's
+/// persistence module drives the wear-levelling index.
 pub fn set_flash_config_index(index: i32) {
     FLASH_CONFIGURATION_INDEX.set(index);
 }
 
-#[cfg(not(target_os = "none"))]
+/// Set the "device address awaits MAC validation" flag. The platform's
+/// persistence module drives it.
 pub fn set_dev_addr_validation_pending(pending: bool) {
     MESH_DEVICE_ADDRESS_VALIDATION_PENDING.set(pending);
-}
-
-#[cfg(not(target_os = "none"))]
-pub fn set_pair_credentials(credentials: PairStateData) {
-    *PAIR_STATE.lock() = credentials;
-}
-
-#[cfg(not(target_os = "none"))]
-pub fn set_paired_login(paired: bool) {
-    PAIR_LOGIN_OK.set(paired);
-}
-
-#[cfg(not(target_os = "none"))]
-pub fn set_current_access_code(code: u32) {
-    PAIR_AC.set(code);
-}
-
-/// Replace the seeded default-mesh credential buffers with raw bytes.
-#[cfg(not(target_os = "none"))]
-pub fn set_pair_config_mesh_credentials(name: [u8; 16], pwd: [u8; 16], ltk: [u8; 16]) {
-    *PAIR_CONFIG_MESH_NAME.lock() = name;
-    *PAIR_CONFIG_MESH_PWD.lock() = pwd;
-    *PAIR_CONFIG_MESH_LTK.lock() = ltk;
 }
 
 #[cfg(not(target_os = "none"))]
@@ -450,167 +297,6 @@ mod tests {
     use super::*;
     use crate::ble::connection::SLAVE_DATA_VALID;
     use crate::ble::status::DEVICE_STATUS_READ_UNICAST_MODE;
-    use core::sync::atomic::{AtomicU32, Ordering};
-    use tlsr8266_hal::drivers::flash::fake_flash::{FakeFlash, FakeFlashMode};
-    use tlsr8266_hal::mcu::crypto::fake_crypto;
-    use tlsr8266_pac::fake_mmio::FakeMmio;
-
-    /// Datasheet offsets of the two SPI registers the flash driver drives.
-    const REG_MASTER_SPI_DATA: u32 = 0x0c;
-    const REG_MASTER_SPI_CTRL: u32 = 0x0d;
-    /// Command bytes at the head of every page program: enable, then write.
-    const WRITE_ENABLE: u8 = 0x06;
-    const WRITE: u8 = 0x02;
-    /// Status-register read and the dummy byte that clocks it in.
-    const READ_STATUS: u8 = 0x05;
-
-    /// Address whose page program `fail_one_page_program` must fail. A `fn` hook
-    /// cannot capture state, so the address is published here.
-    static FAILED_WRITE_ADDR: AtomicU32 = AtomicU32::new(0);
-
-    /// Holds the SPI BUSY flag set once the write command and its 24-bit address
-    /// for [`FAILED_WRITE_ADDR`] are on the wire, so exactly one page program
-    /// fails and every other transaction completes.
-    fn fail_one_page_program(_poll: usize) -> u8 {
-        let target = FAILED_WRITE_ADDR.load(Ordering::Relaxed);
-        let bytes = data_register_writes();
-        let fails = bytes
-            .len()
-            .checked_sub(5)
-            .map(|start| &bytes[start..])
-            .is_some_and(|tail| {
-                tail[0] == WRITE_ENABLE
-                    && tail[1] == WRITE
-                    && u32::from_be_bytes([0, tail[2], tail[3], tail[4]]) == target
-            });
-        if fails {
-            tlsr8266_pac::FLD_MASTER_SPI::BUSY.bits()
-        } else {
-            0
-        }
-    }
-
-    /// Every byte clocked onto the SPI data register, oldest first.
-    fn data_register_writes() -> Vec<u8> {
-        FakeMmio::writes()
-            .into_iter()
-            .filter(|write| write.addr == REG_MASTER_SPI_DATA | tlsr8266_pac::REG_BASE_ADDR)
-            .map(|write| write.value as u8)
-            .collect()
-    }
-
-    /// The five-byte head of a page program: write-enable, write, 24-bit address.
-    fn write_frame(addr: u32) -> [u8; 5] {
-        [
-            WRITE_ENABLE,
-            WRITE,
-            (addr >> 16) as u8,
-            (addr >> 8) as u8,
-            addr as u8,
-        ]
-    }
-
-    /// Restore the default in-memory NOR device even when a test panics: the
-    /// mode is process-wide and the suite runs single-threaded.
-    struct RestoreInMemoryFlash;
-
-    impl Drop for RestoreInMemoryFlash {
-        fn drop(&mut self) {
-            FakeFlash::set_mode(FakeFlashMode::InMemory);
-        }
-    }
-
-    /// The radio statics and the PAC/HAL host seams are process-wide, so every
-    /// test here starts from the factory configuration, a blank NOR device, an
-    /// idle register bank and the software AES path.
-    fn reset_host_fakes() {
-        crate::coex::TestRadioCoexistence::reset();
-        reset_radio_state_for_test();
-        FakeMmio::reset();
-        fake_crypto::reset();
-        tlsr8266_hal::mcu::clock::fake_clock::reset();
-        FakeFlash::reset();
-    }
-
-    /// The encoded password `write_out_of_mesh_credentials` derives from the
-    /// active configuration, computed with the same real AES path.
-    fn expected_encoded_password(cfg: &RadioConfig) -> [u8; 16] {
-        let key = *PAIR_CONFIG_PWD_ENCODE_SK.lock();
-        let mut password = [0u8; 16];
-        let len = min(cfg.default_mesh_pwd.len(), password.len());
-        password[..len].copy_from_slice(&cfg.default_mesh_pwd.as_bytes()[..len]);
-        encode_password(&key, &password)
-    }
-
-    /// All four blocks land in the documented layout once every program
-    /// succeeds — the control for the fail-closed test below.
-    #[test]
-    fn write_out_of_mesh_credentials_writes_all_four_blocks() {
-        reset_host_fakes();
-        let cfg = radio_config();
-        let slot = cfg.flash_adr_pairing;
-
-        let mut expected_name = [0u8; 16];
-        let len = min(cfg.out_of_mesh_name.len(), expected_name.len());
-        expected_name[..len].copy_from_slice(&cfg.out_of_mesh_name.as_bytes()[..len]);
-        let mut expected_flags = [0u8; 16];
-        expected_flags[0] = cfg.pair_valid_flag;
-        expected_flags[15] = cfg.pair_valid_flag;
-
-        write_out_of_mesh_credentials();
-
-        let mut block = [0u8; 16];
-        FakeFlash::read_slice(slot, &mut block);
-        assert_eq!(block, expected_flags, "the flag block commits the record");
-        FakeFlash::read_slice(slot + 16, &mut block);
-        assert_eq!(block, expected_name, "network name block");
-        FakeFlash::read_slice(slot + 32, &mut block);
-        assert_eq!(
-            block,
-            expected_encoded_password(&cfg),
-            "encoded password block"
-        );
-        FakeFlash::read_slice(slot + 48, &mut block);
-        assert_eq!(block, *PAIR_CONFIG_MESH_LTK.lock(), "mesh LTK block");
-    }
-
-    /// F10: a payload block that fails to program must withhold the flag block.
-    /// Discovery validates only that byte, so committing it over stale content
-    /// would publish a valid-looking record with the wrong credentials.
-    #[test]
-    fn write_out_of_mesh_credentials_withholds_the_flag_when_a_payload_write_fails() {
-        reset_host_fakes();
-        FakeFlash::set_mode(FakeFlashMode::SpiRegisters);
-        let _restore = RestoreInMemoryFlash;
-
-        let cfg = radio_config();
-        let slot = cfg.flash_adr_pairing;
-
-        // The name block (+16) is the last payload block: let the LTK and the
-        // password programs complete, then stall the bus on the name program.
-        FAILED_WRITE_ADDR.store(slot + 16, Ordering::Relaxed);
-        FakeMmio::on_read8(REG_MASTER_SPI_CTRL, fail_one_page_program);
-
-        // Expected wire image: two complete page programs, then the third one
-        // aborted at its address phase, and nothing after it. A fourth frame
-        // for the flag block at `slot` would mean the record was committed.
-        let mut expected = Vec::new();
-        expected.extend(write_frame(slot + 48));
-        expected.extend(*PAIR_CONFIG_MESH_LTK.lock());
-        expected.extend([READ_STATUS, 0x00]);
-        expected.extend(write_frame(slot + 32));
-        expected.extend(expected_encoded_password(&cfg));
-        expected.extend([READ_STATUS, 0x00]);
-        expected.extend(write_frame(slot + 16));
-
-        write_out_of_mesh_credentials();
-
-        assert_eq!(
-            data_register_writes(),
-            expected,
-            "a failed payload program must leave the flag block unwritten"
-        );
-    }
 
     /// The storage layer keeps "no pairing record" as `-1`; the facade owns the
     /// mapping to `None`, so it needs a test of its own.
@@ -713,5 +399,31 @@ mod tests {
         SLAVE_DATA_VALID.set(0);
         DEVICE_STATUS_READ_UNICAST_MODE.set(false);
         crate::coex::TestRadioCoexistence::set_write_pointer(0);
+    }
+
+    /// The auth window closes only for an encrypted link that never logged in.
+    #[test]
+    fn check_auth_timeout_closes_the_window_only_for_an_unauthenticated_secure_link() {
+        use crate::coex::{TestRadioCoexistence as Seam, STUB_LOGGED_IN, STUB_SECURITY_ON};
+        use core::sync::atomic::Ordering::Relaxed;
+
+        let expired = |logged_in: bool, secure: bool| {
+            Seam::reset();
+            STUB_SECURITY_ON.store(secure, Relaxed);
+            STUB_LOGGED_IN.store(logged_in, Relaxed);
+            // A first-connection stamp far in the past: any window has expired.
+            tlsr8266_hal::mcu::clock::fake_clock::set_ticks(0x4000_0000);
+            set_first_connection_timestamp(1);
+            check_auth_timeout::<Seam>(1);
+            let closed = first_connection_timestamp() == 0;
+            STUB_SECURITY_ON.store(false, Relaxed);
+            STUB_LOGGED_IN.store(false, Relaxed);
+            set_first_connection_timestamp(0);
+            closed
+        };
+
+        assert!(expired(false, true), "secure and not logged in: closed");
+        assert!(!expired(true, true), "a logged-in peer keeps its window");
+        assert!(!expired(false, false), "security off: nothing to enforce");
     }
 }

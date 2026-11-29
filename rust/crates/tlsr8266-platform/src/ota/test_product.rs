@@ -9,9 +9,19 @@ use crate::api::{
     MeshRequest, MeshResponse, PlatformEvent, Product, ProductAttribute, ProductResult,
     RebootIndication, StatusRequest, StatusResponse, UartRequest, UartResponse,
 };
+use tlsr8266_hal::common::sync::CriticalSectionMutex;
 use tlsr8266_radio::{GattReadOutcome, GattReadRequest, GattWriteOutcome, GattWriteRequest};
 
 pub(crate) struct TestProduct;
+
+/// Every event the test product received since the last [`take_events`].
+static EVENTS: CriticalSectionMutex<heapless::Vec<PlatformEvent, 16>> =
+    CriticalSectionMutex::new(heapless::Vec::new());
+
+/// Drain the events the test product received, oldest first.
+pub(crate) fn take_events() -> heapless::Vec<PlatformEvent, 16> {
+    core::mem::take(&mut *EVENTS.lock())
+}
 
 impl Product for TestProduct {
     type GattId = ();
@@ -38,7 +48,9 @@ impl Product for TestProduct {
         ProductResult::Ignored
     }
 
-    fn on_event(_event: PlatformEvent) {}
+    fn on_event(event: PlatformEvent) {
+        let _ = EVENTS.lock().push(event);
+    }
 
     fn on_pre_reboot(_indication: RebootIndication) {}
 }

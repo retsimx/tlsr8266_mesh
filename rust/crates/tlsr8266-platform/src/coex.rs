@@ -4,9 +4,9 @@ use core::marker::PhantomData;
 
 use mesh_protocol::packet_types::Packet;
 use tlsr8266_radio::{
-    AdvertisementSlot, AttTxPacket, AuxiliaryRfPlan, ConnectionPlan, ConnectionSlot, LinkAction,
-    LinkEvent, LinkIdentity, ListenSlot, QueueFull, RadioAction, RadioCoexistence, RadioFrame,
-    RxContext, StatusEnqueueOutcome,
+    AdvertisementSlot, AttTxPacket, AuxiliaryRfPlan, ConnectionPlan, ConnectionSlot, FrameAuth,
+    LinkAction, LinkEvent, LinkIdentity, ListenSlot, QueueFull, RadioAction, RadioCoexistence,
+    RadioFrame, RxContext, StatusEnqueueOutcome,
 };
 
 use crate::api::Product;
@@ -77,7 +77,10 @@ impl<P: Product> RadioCoexistence for PlatformRadio<P> {
     }
 
     fn poll_deferred_att() -> Option<AttTxPacket> {
-        None
+        let reply = crate::mesh::pairing::pair_proc().map(|packet| AttTxPacket { packet });
+        // The reply is built; only now does the product hear what it did.
+        crate::mesh::events::deliver::<P>();
+        reply
     }
 
     fn allow_aux_rx() -> bool {
@@ -118,5 +121,54 @@ impl<P: Product> RadioCoexistence for PlatformRadio<P> {
 
     fn advance_status_response() {
         crate::window::advance_status_response();
+    }
+
+    fn auth_aux_frame(packet: &mut Packet) -> FrameAuth {
+        crate::mesh::security::auth_aux_frame(packet)
+    }
+
+    fn auth_gatt_frame(packet: &mut Packet) -> FrameAuth {
+        crate::mesh::security::auth_gatt_frame(packet)
+    }
+
+    fn encrypt_tx_packet(packet: &mut Packet) {
+        crate::mesh::security::encrypt_tx_packet(packet);
+    }
+
+    fn on_connection_init() {
+        crate::mesh::security::on_connection_init();
+    }
+
+    fn on_connection_reset() {
+        crate::mesh::security::on_connection_reset();
+    }
+
+    fn access_code() -> u32 {
+        crate::mesh::security::access_code()
+    }
+
+    fn reload_security() {
+        crate::mesh::security::reload();
+    }
+
+    fn security_enabled() -> bool {
+        crate::mesh::security::security_enabled()
+    }
+
+    fn session_authenticated() -> bool {
+        crate::mesh::security::login_ok()
+    }
+
+    fn on_pair_write(payload: &[u8]) {
+        crate::mesh::pairing::pair_write_payload(payload);
+        crate::mesh::events::deliver::<P>();
+    }
+
+    fn on_pair_read() {
+        crate::mesh::pairing::pair_read_arm();
+    }
+
+    fn service_pairing() {
+        crate::mesh::repair::mesh_pair_proc::<P>();
     }
 }

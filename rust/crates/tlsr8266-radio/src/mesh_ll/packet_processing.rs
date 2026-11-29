@@ -85,7 +85,6 @@ use crate::ble::connection::{
     SLAVE_DATA_VALID, SLAVE_LINK_INTERVAL, SLAVE_WINDOW_SIZE_UPDATE,
 };
 use crate::ble::flash_config::rf_update_conn_para;
-use crate::ble::pair::pair_enc_packet;
 use crate::callbacks::{on_light_data, on_light_response, on_uart_mesh_rx};
 use crate::facade::radio_config;
 use crate::gatt::attribute::l2cap_att_handler_with;
@@ -1205,7 +1204,7 @@ pub fn rf_link_slave_data<C: RadioCoexistence>(packet: &Packet, time: u32) {
     // them before the ATT channel gate and before the ATT dispatcher.
     if is_ll_control_pdu(packet) {
         if let Some(res_pkt) = handle_ll_control_pdu(packet) {
-            if let Err(()) = rf_link_add_tx_packet(&res_pkt) {
+            if let Err(()) = rf_link_add_tx_packet::<C>(&res_pkt) {
                 // Best-effort: the peer retries the request.
             }
         }
@@ -1217,7 +1216,7 @@ pub fn rf_link_slave_data<C: RadioCoexistence>(packet: &Packet, time: u32) {
         // Queue the generated response for transmission. A full TX FIFO drops
         // it: this path is best-effort and the peer retries the ATT request, so
         // there is no recovery action and no logging seam in this crate.
-        if let Err(()) = rf_link_add_tx_packet(&res_pkt) {
+        if let Err(()) = rf_link_add_tx_packet::<C>(&res_pkt) {
             // Dropped: see above.
         }
     }
@@ -1370,7 +1369,7 @@ pub fn is_add_packet_buf_ready() -> bool {
 /// * Uses atomic operations for write pointer management
 /// * Mutex protection for shared buffer access
 /// * Safe for concurrent access from multiple contexts
-pub fn rf_link_add_tx_packet(packet: &Packet) -> Result<(), ()> {
+pub fn rf_link_add_tx_packet<C: RadioCoexistence>(packet: &Packet) -> Result<(), ()> {
     use tlsr8266_hal::common::sync::CriticalSectionMutex;
 
     // STATIC BUFFER ALLOCATION: Pre-allocated transmission buffer for zero-allocation operation
@@ -1431,7 +1430,7 @@ pub fn rf_link_add_tx_packet(packet: &Packet) -> Result<(), ()> {
         blt_tx_fifo[index] = *packet;
 
         // SECURITY LAYER: Apply encryption using established pairing keys
-        pair_enc_packet(&mut blt_tx_fifo[index]);
+        C::encrypt_tx_packet(&mut blt_tx_fifo[index]);
 
         // DMA QUEUE REGISTRATION: Register encrypted packet with DMA engine
         write_reg_dma_tx_fifo(addr_of!(blt_tx_fifo[index]) as u16);
@@ -1620,8 +1619,6 @@ mod tests {
     /// Count of `on_uart_mesh_rx` dispatches recorded by the installed hook.
     static UART_MESH_RX_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-    fn noop_mesh_pair_proc() {}
-
     fn noop_light_data(_: &Packet) {}
 
     /// "No application response" is the only safe no-op: `Ok(())` would make the
@@ -1654,7 +1651,6 @@ mod tests {
         LIGHT_RESPONSE_CALLS.store(0, Ordering::Relaxed);
         UART_MESH_RX_CALLS.store(0, Ordering::Relaxed);
         set_ble_app_hooks(BleAppHooks {
-            on_mesh_pair_proc: noop_mesh_pair_proc,
             on_light_data: record_light_data,
             on_light_response: record_light_response,
             on_uart_mesh_rx: record_uart_mesh_rx,
@@ -1665,7 +1661,6 @@ mod tests {
     /// Restores the neutral hook set the rest of the suite assumes.
     fn install_noop_hooks() {
         set_ble_app_hooks(BleAppHooks {
-            on_mesh_pair_proc: noop_mesh_pair_proc,
             on_light_data: noop_light_data,
             on_light_response: noop_light_response,
             on_uart_mesh_rx: noop_uart_mesh_rx,
@@ -2424,7 +2419,7 @@ mod tests {
 
         let packet = create_test_packet(LGT_CMD_LIGHT_ONOFF, [0x01, 0x02, 0x03], 0x1234, 0x5678);
 
-        let result = rf_link_add_tx_packet(&packet);
+        let result = rf_link_add_tx_packet::<crate::coex::TestRadioCoexistence>(&packet);
 
         assert!(result.is_ok(), "Should successfully queue packet");
 
@@ -2442,7 +2437,7 @@ mod tests {
 
         let packet = create_test_packet(LGT_CMD_LIGHT_ONOFF, [0x01, 0x02, 0x03], 0x1234, 0x5678);
 
-        let result = rf_link_add_tx_packet(&packet);
+        let result = rf_link_add_tx_packet::<crate::coex::TestRadioCoexistence>(&packet);
 
         // (7 - 3) % 8 = 4, which is >= 4 (threshold)
         assert!(result.is_err(), "Should reject packet when buffer is full");
@@ -2457,7 +2452,7 @@ mod tests {
 
         let packet = create_test_packet(LGT_CMD_LIGHT_ONOFF, [0x01, 0x02, 0x03], 0x1234, 0x5678);
 
-        let result = rf_link_add_tx_packet(&packet);
+        let result = rf_link_add_tx_packet::<crate::coex::TestRadioCoexistence>(&packet);
 
         assert!(
             result.is_ok(),

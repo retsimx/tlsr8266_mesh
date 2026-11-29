@@ -438,7 +438,7 @@ fn tick_gatt_timeout(current_tick: u32) {
 /// Returns `true` when the reboot deadline was reached; every step that can
 /// block (the `PKT_TERMINATE` transmit) runs with no lock held, and the
 /// countdown is armed only when the packet really was queued.
-fn poll_finish_handshake() -> bool {
+fn poll_finish_handshake<P: Product>() -> bool {
     if finish_status() == OtaState::Continue {
         return false;
     }
@@ -448,7 +448,7 @@ fn poll_finish_handshake() -> bool {
     let terminate_idle = OTA_STATE.lock().terminate_cnt == 0;
     if terminate_idle && TERMINATION_REQUESTED.get() {
         // Blocking RF transmit: no OTA_STATE guard held.
-        if tlsr8266_radio::try_send_terminate_packet() {
+        if tlsr8266_radio::try_send_terminate_packet::<crate::coex::PlatformRadio<P>>() {
             OTA_STATE.lock().terminate_cnt = 6;
         }
     }
@@ -498,7 +498,7 @@ pub fn poll_connection_slot<P: Product>(current_tick: u32) -> ConnectionPlan {
     // inside the drain with no OTA_STATE guard held.
     super::gatt::drain_staged_slots::<P>();
 
-    if poll_finish_handshake() {
+    if poll_finish_handshake::<P>() {
         // Copy the state out: the guard must die before the erase/indication
         // path runs.
         let finished_state = finish_status();

@@ -20,7 +20,6 @@ pub use mesh_protocol::mesh_types::{
     MESH_STATUS_TX_CADENCE_MS, ONLINE_STATUS_TIMEOUT, PAR_READ_MESH_PAIR_CONFIRM,
 };
 
-pub const PAIR_CONFIG_VALID_FLAG: u8 = 0xFA;
 pub const LOOP_INTERVAL_US: u64 = 10000;
 
 // The PWM tick constants live in the firmware's `light` module, which owns the
@@ -38,15 +37,6 @@ pub enum LightOpType {
     OpType1 = 1,
     OpType2 = 2,
     OpType3 = 3,
-}
-
-#[derive(PartialEq, Clone, Copy, Debug)]
-pub enum PairAuthState {
-    PairSetted = 0,
-    PairSetting = 1,
-    PairSetMeshTxStart = 2,
-    PairSetMeshTxDone = 3, // send notify req, get mesh nodes' ac
-    PairSetMeshRxDone = 4, // received all mesh nodes' ac, send cmd to switch to new mesh
 }
 
 #[derive(Clone, Copy)]
@@ -567,12 +557,12 @@ mod tests {
     /// # Algorithm
     ///
     /// 1. Test BlePeripheralLinkState discriminant values
-    /// 2. Test PairAuthState discriminant values
     ///
     /// # Notes
     ///
     /// * Discriminant values must match protocol specifications
     /// * The OTA completion states moved with their type to `mesh_protocol`
+    /// * The pairing FSM state moved to `tlsr8266-platform`
     #[test]
     fn test_enum_discriminants() {
         // BlePeripheralLinkState values
@@ -581,12 +571,5 @@ mod tests {
         assert_eq!(BlePeripheralLinkState::Mesh as u8, 4);
         assert_eq!(BlePeripheralLinkState::Connected as u8, 5);
         assert_eq!(BlePeripheralLinkState::Receiving as u8, 7);
-
-        // PairAuthState values
-        assert_eq!(PairAuthState::PairSetted as u8, 0);
-        assert_eq!(PairAuthState::PairSetting as u8, 1);
-        assert_eq!(PairAuthState::PairSetMeshTxStart as u8, 2);
-        assert_eq!(PairAuthState::PairSetMeshTxDone as u8, 3);
-        assert_eq!(PairAuthState::PairSetMeshRxDone as u8, 4);
     }
 }

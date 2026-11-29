@@ -370,6 +370,10 @@ COMPOSITION_ROOT_FILES = frozenset({"app.rs", "irq.rs"})
 # `tlsr8266-platform`, taking `rust/src/ota/` from 2 production `unsafe` sites to
 # 0 and this crate 16 -> 14 (the two sites are now counted in the platform crate,
 # which is why its ceiling rose 0 -> 2; the workspace total never increases).
+# F-8 (#119) moved the BLE and mesh packet encrypt/decrypt code into
+# `tlsr8266-platform`'s `mesh::security`: 16 production `unsafe` sites left
+# `tlsr8266-radio` (22 -> 6) and landed there (2 -> 18); the workspace total
+# stays 24.
 #
 # `sdk/tests` asserts `measured == ceiling` for all five roots.  The tool only
 # fails on an *excess*, so an improvement never blocks a developer; that
@@ -378,8 +382,8 @@ MAX_PRODUCTION_UNSAFE_BY_CRATE = {
     "tlsr8266_mesh": 14,
     "tlsr8266-pac": 6,
     "tlsr8266-hal": 16,
-    "tlsr8266-radio": 22,
-    "tlsr8266-platform": 2,
+    "tlsr8266-radio": 6,
+    "tlsr8266-platform": 18,
     "mesh-protocol": 45,
 }
 

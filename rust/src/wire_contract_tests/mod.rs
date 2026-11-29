@@ -25,6 +25,7 @@
 mod compat;
 mod crypto;
 mod firmware;
+mod persistence;
 mod wire;
 
 const FIXTURE: &str = include_str!("../../../tests/wire_vectors.txt");

@@ -138,6 +138,22 @@ pub struct AttTxPacket {
     pub packet: Packet,
 }
 
+/// Verdict on one received frame that needs authentication.
+///
+/// The radio asks the coexistence implementation and acts on the verdict
+/// alone; it never sees keys, IVs or the MIC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameAuth {
+    /// The frame is authentic (or needs no authentication) and, when it was
+    /// encrypted, has been decrypted in place.
+    Accepted,
+    /// The frame failed authentication and must be dropped.
+    Rejected,
+    /// The implementation cannot judge the frame yet. The radio drops it
+    /// without treating it as an attack and without touching link state.
+    Deferred,
+}
+
 /// Static radio coexistence contract implemented by ZST radio adapters.
 pub trait RadioCoexistence: 'static {
     fn link_identity() -> LinkIdentity;
@@ -156,6 +172,8 @@ pub trait RadioCoexistence: 'static {
 
     fn on_post_advertisement(slot: AdvertisementSlot) -> RadioAction;
 
+    /// The next ATT packet the platform owes the peer, if any (the deferred
+    /// reply to a pair read). The radio queues it for transmission as is.
     fn poll_deferred_att() -> Option<AttTxPacket>;
 
     /// Whether auxiliary RF reception may run right now.
@@ -191,6 +209,56 @@ pub trait RadioCoexistence: 'static {
     fn peek_status_response() -> Option<Packet>;
 
     fn advance_status_response();
+
+    /// Authenticate (and decrypt in place) a mesh frame received on the
+    /// auxiliary RF path.
+    fn auth_aux_frame(packet: &mut Packet) -> FrameAuth;
+
+    /// Authenticate (and decrypt in place) a GATT bridge write.
+    ///
+    /// Unlike [`Self::auth_aux_frame`], a link with security disabled has no
+    /// session key, so the implementation rejects instead of passing the frame
+    /// through; the radio only asks when security is enabled.
+    fn auth_gatt_frame(packet: &mut Packet) -> FrameAuth;
+
+    /// Encrypt a packet the radio is about to put in the TX FIFO.
+    ///
+    /// Packets that are not session-encrypted ATT notifications, and every
+    /// packet while security is disabled, are left untouched.
+    fn encrypt_tx_packet(packet: &mut Packet);
+
+    /// A new BLE connection was established: reset the per-connection pairing
+    /// state and re-seed the session IVs.
+    fn on_connection_init();
+
+    /// The BLE connection ended: clear the login state and, when a pairing
+    /// attempt was left half-done, restore the stored credentials.
+    fn on_connection_reset();
+
+    /// The access code the radio programs for mesh listening and bridging.
+    fn access_code() -> u32;
+
+    /// Re-read the stored credentials and recompute the access code.
+    fn reload_security();
+
+    /// Whether mesh traffic is encrypted.
+    fn security_enabled() -> bool;
+
+    /// Whether the connected peer has completed the pairing login and may
+    /// issue commands.
+    fn session_authenticated() -> bool;
+
+    /// The peer wrote the pairing attribute. The radio hands over the ATT
+    /// payload untouched; the protocol belongs to the platform.
+    fn on_pair_write(payload: &[u8]);
+
+    /// The peer read the pairing attribute. The reply is deferred: the radio
+    /// collects it later through [`Self::poll_deferred_att`].
+    fn on_pair_read();
+
+    /// Periodic pairing service, called from the BLE slave loop: the platform
+    /// advances its re-pair state machine and applies any due effect.
+    fn service_pairing();
 }
 
 #[cfg(test)]
@@ -214,6 +282,43 @@ mod test_window {
     static TEST_ALLOW_AUX_RX: AtomicBool = AtomicBool::new(true);
     /// What `receive_window_override_us` reports; `0` means "no override".
     static TEST_RECEIVE_WINDOW_OVERRIDE_US: AtomicUsize = AtomicUsize::new(0);
+    /// Verdicts the stub reports for `auth_aux_frame` / `auth_gatt_frame`,
+    /// encoded 0 = Accepted, 1 = Rejected, 2 = Deferred.
+    static TEST_AUTH_AUX: AtomicU8 = AtomicU8::new(0);
+    static TEST_AUTH_GATT: AtomicU8 = AtomicU8::new(0);
+    /// Per-method call counters, indexed by [`TestSecurityCall`].
+    static TEST_SECURITY_CALLS: [AtomicUsize; 9] = [
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    ];
+
+    // The platform owns the real security state. These stand in for it so the
+    // radio's own logic (access code filtering, login gating, the half-done
+    // pairing reload) can be driven without the platform.
+
+    /// Access code the stub reports.
+    pub(crate) static STUB_ACCESS_CODE: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+    /// Whether the stub reports a logged-in peer.
+    pub(crate) static STUB_LOGGED_IN: AtomicBool = AtomicBool::new(false);
+    /// Whether the stub reports encrypted mesh traffic.
+    pub(crate) static STUB_SECURITY_ON: AtomicBool = AtomicBool::new(false);
+    /// A pairing attempt was left half-done: the next connection reset reloads
+    /// the stored credentials, then clears this.
+    pub(crate) static STUB_PAIRING_UNSETTLED: AtomicBool = AtomicBool::new(false);
+    /// The packet `poll_deferred_att` hands out once.
+    static TEST_DEFERRED_ATT: CriticalSectionMutex<Option<Packet>> =
+        CriticalSectionMutex::new(None);
+    /// The last pair-write payload the stub received (length, bytes).
+    static TEST_PAIR_WRITE: CriticalSectionMutex<(usize, [u8; 32])> =
+        CriticalSectionMutex::new((0, [0; 32]));
     static TEST_STATUS_PACKETS: CriticalSectionMutex<[Packet; 16]> = CriticalSectionMutex::new(
         [Packet {
             att_data: PacketAttData {
@@ -239,9 +344,54 @@ mod test_window {
             }; MESH_NODE_MAX_NUM],
         );
 
+    /// The security-facing coexistence methods the stub counts.
+    #[derive(Clone, Copy)]
+    pub(crate) enum TestSecurityCall {
+        AuthAux = 0,
+        AuthGatt = 1,
+        Encrypt = 2,
+        ConnectionInit = 3,
+        ConnectionReset = 4,
+        Reload = 5,
+        PairWrite = 6,
+        PairRead = 7,
+        ServicePairing = 8,
+    }
+
+    fn record_test_security_call(call: TestSecurityCall) {
+        TEST_SECURITY_CALLS[call as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn frame_auth_from_test(code: u8) -> FrameAuth {
+        match code {
+            1 => FrameAuth::Rejected,
+            2 => FrameAuth::Deferred,
+            _ => FrameAuth::Accepted,
+        }
+    }
+
+    fn frame_auth_to_test(auth: FrameAuth) -> u8 {
+        match auth {
+            FrameAuth::Accepted => 0,
+            FrameAuth::Rejected => 1,
+            FrameAuth::Deferred => 2,
+        }
+    }
+
     pub(crate) struct TestRadioCoexistence;
 
     impl TestRadioCoexistence {
+        /// Queue the packet the next `poll_deferred_att` returns.
+        pub(crate) fn set_deferred_att_for_test(packet: Option<Packet>) {
+            *TEST_DEFERRED_ATT.lock() = packet;
+        }
+
+        /// The payload of the last `on_pair_write`, as received.
+        pub(crate) fn last_pair_write() -> ([u8; 32], usize) {
+            let (len, bytes) = *TEST_PAIR_WRITE.lock();
+            (bytes, len)
+        }
+
         pub(crate) fn reset() {
             TEST_STATUS_ACTIVE.store(false, core::sync::atomic::Ordering::Relaxed);
             TEST_STATUS_READ.store(0, core::sync::atomic::Ordering::Relaxed);
@@ -251,6 +401,17 @@ mod test_window {
             TEST_LINK_DISCONNECTS.store(0, core::sync::atomic::Ordering::Relaxed);
             TEST_ALLOW_AUX_RX.store(true, core::sync::atomic::Ordering::Relaxed);
             TEST_RECEIVE_WINDOW_OVERRIDE_US.store(0, core::sync::atomic::Ordering::Relaxed);
+            TEST_AUTH_AUX.store(0, core::sync::atomic::Ordering::Relaxed);
+            TEST_AUTH_GATT.store(0, core::sync::atomic::Ordering::Relaxed);
+            for calls in &TEST_SECURITY_CALLS {
+                calls.store(0, core::sync::atomic::Ordering::Relaxed);
+            }
+            STUB_ACCESS_CODE.store(0, core::sync::atomic::Ordering::Relaxed);
+            STUB_LOGGED_IN.store(false, core::sync::atomic::Ordering::Relaxed);
+            STUB_SECURITY_ON.store(false, core::sync::atomic::Ordering::Relaxed);
+            STUB_PAIRING_UNSETTLED.store(false, core::sync::atomic::Ordering::Relaxed);
+            *TEST_DEFERRED_ATT.lock() = None;
+            *TEST_PAIR_WRITE.lock() = (0, [0; 32]);
             TEST_STATUS_PACKETS.lock().fill(Packet {
                 att_data: PacketAttData::default(),
             });
@@ -307,6 +468,27 @@ mod test_window {
         pub(crate) fn set_receive_window_override_for_test(us: u32) {
             TEST_RECEIVE_WINDOW_OVERRIDE_US
                 .store(us as usize, core::sync::atomic::Ordering::Relaxed);
+        }
+
+        /// Program the verdict `auth_aux_frame` reports.
+        pub(crate) fn set_auth_aux_for_test(auth: FrameAuth) {
+            TEST_AUTH_AUX.store(
+                frame_auth_to_test(auth),
+                core::sync::atomic::Ordering::Relaxed,
+            );
+        }
+
+        /// Program the verdict `auth_gatt_frame` reports.
+        pub(crate) fn set_auth_gatt_for_test(auth: FrameAuth) {
+            TEST_AUTH_GATT.store(
+                frame_auth_to_test(auth),
+                core::sync::atomic::Ordering::Relaxed,
+            );
+        }
+
+        /// How many times the radio called the given security method.
+        pub(crate) fn security_calls(call: TestSecurityCall) -> usize {
+            TEST_SECURITY_CALLS[call as usize].load(core::sync::atomic::Ordering::Relaxed)
         }
 
         /// Program the plan the next `on_connection_slot` reports.
@@ -373,7 +555,10 @@ mod test_window {
         }
 
         fn poll_deferred_att() -> Option<AttTxPacket> {
-            None
+            TEST_DEFERRED_ATT
+                .lock()
+                .take()
+                .map(|packet| AttTxPacket { packet })
         }
 
         fn allow_aux_rx() -> bool {
@@ -463,11 +648,74 @@ mod test_window {
                 TEST_STATUS_READ.store((read + 1) % 16, core::sync::atomic::Ordering::Relaxed);
             }
         }
+
+        fn auth_aux_frame(_packet: &mut Packet) -> FrameAuth {
+            record_test_security_call(TestSecurityCall::AuthAux);
+            frame_auth_from_test(TEST_AUTH_AUX.load(core::sync::atomic::Ordering::Relaxed))
+        }
+
+        fn auth_gatt_frame(_packet: &mut Packet) -> FrameAuth {
+            record_test_security_call(TestSecurityCall::AuthGatt);
+            frame_auth_from_test(TEST_AUTH_GATT.load(core::sync::atomic::Ordering::Relaxed))
+        }
+
+        fn encrypt_tx_packet(_packet: &mut Packet) {
+            record_test_security_call(TestSecurityCall::Encrypt);
+        }
+
+        fn on_connection_init() {
+            record_test_security_call(TestSecurityCall::ConnectionInit);
+        }
+
+        fn on_connection_reset() {
+            record_test_security_call(TestSecurityCall::ConnectionReset);
+            // The stand-in for the real reset: clear the login and, when a
+            // pairing attempt was left half-done, restore the stored keys.
+            STUB_LOGGED_IN.store(false, core::sync::atomic::Ordering::Relaxed);
+            if STUB_PAIRING_UNSETTLED.swap(false, core::sync::atomic::Ordering::Relaxed) {
+                record_test_security_call(TestSecurityCall::Reload);
+            }
+        }
+
+        fn access_code() -> u32 {
+            STUB_ACCESS_CODE.load(core::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn reload_security() {
+            record_test_security_call(TestSecurityCall::Reload);
+        }
+
+        fn security_enabled() -> bool {
+            STUB_SECURITY_ON.load(core::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn session_authenticated() -> bool {
+            STUB_LOGGED_IN.load(core::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn on_pair_write(payload: &[u8]) {
+            record_test_security_call(TestSecurityCall::PairWrite);
+            let mut bytes = [0u8; 32];
+            let len = payload.len().min(bytes.len());
+            bytes[..len].copy_from_slice(&payload[..len]);
+            *TEST_PAIR_WRITE.lock() = (payload.len(), bytes);
+        }
+
+        fn on_pair_read() {
+            record_test_security_call(TestSecurityCall::PairRead);
+        }
+
+        fn service_pairing() {
+            record_test_security_call(TestSecurityCall::ServicePairing);
+        }
     }
 }
 
 #[cfg(test)]
-pub(crate) use test_window::TestRadioCoexistence;
+pub(crate) use test_window::{
+    TestRadioCoexistence, TestSecurityCall, STUB_ACCESS_CODE, STUB_LOGGED_IN,
+    STUB_PAIRING_UNSETTLED, STUB_SECURITY_ON,
+};
 
 #[cfg(test)]
 mod tests {
@@ -666,6 +914,47 @@ mod tests {
         }
 
         fn advance_status_response() {}
+
+        fn auth_aux_frame(_packet: &mut Packet) -> FrameAuth {
+            FrameAuth::Accepted
+        }
+
+        fn auth_gatt_frame(_packet: &mut Packet) -> FrameAuth {
+            FrameAuth::Rejected
+        }
+
+        fn encrypt_tx_packet(_packet: &mut Packet) {}
+
+        fn on_connection_init() {}
+
+        fn on_connection_reset() {}
+
+        fn access_code() -> u32 {
+            0
+        }
+
+        fn reload_security() {}
+
+        fn security_enabled() -> bool {
+            false
+        }
+
+        fn session_authenticated() -> bool {
+            true
+        }
+
+        fn on_pair_write(_payload: &[u8]) {}
+
+        fn on_pair_read() {}
+
+        fn service_pairing() {}
+    }
+
+    #[test]
+    fn frame_auth_is_copy_and_distinguishes_verdicts() {
+        assert_copy::<FrameAuth>();
+        assert_ne!(FrameAuth::Accepted, FrameAuth::Rejected);
+        assert_ne!(FrameAuth::Rejected, FrameAuth::Deferred);
     }
 
     #[test]
@@ -722,5 +1011,24 @@ mod tests {
         );
         CompatRadio::on_bulk_gatt_write(7, &[0; 7]);
         CompatRadio::on_bulk_gatt_read();
+
+        let mut frame_packet = packet();
+        assert_eq!(
+            CompatRadio::auth_aux_frame(&mut frame_packet),
+            FrameAuth::Accepted
+        );
+        assert_eq!(
+            CompatRadio::auth_gatt_frame(&mut frame_packet),
+            FrameAuth::Rejected
+        );
+        CompatRadio::encrypt_tx_packet(&mut frame_packet);
+        CompatRadio::on_connection_init();
+        CompatRadio::on_connection_reset();
+        CompatRadio::reload_security();
+        CompatRadio::on_pair_write(&[0; 4]);
+        CompatRadio::on_pair_read();
+        assert_eq!(CompatRadio::access_code(), 0);
+        assert!(!CompatRadio::security_enabled());
+        assert!(CompatRadio::session_authenticated());
     }
 }

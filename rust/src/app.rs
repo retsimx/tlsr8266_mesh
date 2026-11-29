@@ -22,10 +22,7 @@ use crate::light::{
     decode_mesh_command, device_status_update, send_light_message, LightCommandAction,
     LightFlashStore, PMW_MAX_TICK,
 };
-use crate::mesh::{
-    mesh_device_address_validation_completed, mesh_pair_cb, mesh_pair_init, mesh_pair_proc_effect,
-    mesh_security_enable, set_mesh_event_hooks, MeshEventHooks,
-};
+use crate::mesh::{mesh_security_enable, set_mesh_event_hooks, MeshEventHooks};
 use crate::product::{LightPlatform, LightPlatformGatt, LightPlatformRadio, LightProduct};
 use crate::uart::{self, uart_receiver, uart_sender, UartCommand, UartTxOps};
 use crate::uprintln;
@@ -44,6 +41,13 @@ use tlsr8266_hal::mcu::gpio::{gpio_init, gpio_set_func, AS_GPIO};
 use tlsr8266_hal::mcu::irq_i::{irq_disable, irq_enable, irq_init};
 use tlsr8266_hal::mcu::watchdog::wd_clear;
 use tlsr8266_hal::pm::{blink_ota_led_ok, light_sw_reboot, usb_dp_pullup_en};
+use tlsr8266_platform::api::{
+    AdminAction, CredentialChange, FactoryResult, PairingEvent, PairingPhase,
+};
+use tlsr8266_platform::mesh::admin::{complete_factory_reset, complete_kick_out};
+use tlsr8266_platform::mesh::repair::{
+    mesh_device_address_validation_completed, mesh_pair_cb, mesh_pair_init, mesh_pair_proc_effect,
+};
 use tlsr8266_radio::ble::connection::{
     light_check_tick_per_us, rf_link_slave_pairing_enable, rf_link_slave_proc,
 };
@@ -56,7 +60,7 @@ use tlsr8266_radio::rf::drv_8266::{rf_drv_init, rf_link_slave_init, rf_set_power
 use tlsr8266_radio::types::*;
 use tlsr8266_radio::{
     abort_slave_read_status_if_busy, check_auth_timeout, device_address, group_addresses, mac_id,
-    radio_config, set_adv_private_data, write_out_of_mesh_credentials,
+    radio_config, set_adv_private_data,
 };
 
 // One shared packet window owns BLE status and OTA staging. Keep the platform
@@ -142,7 +146,6 @@ pub async fn main_task(spawner: Spawner) {
     // it through the static `RadioCoexistence` implementation.
     tlsr8266_radio::mesh_ll::adv::set_light_event_handler(rf_link_light_event_callback);
     set_ble_app_hooks(BleAppHooks {
-        on_mesh_pair_proc: mesh_pair_proc_hook,
         on_light_data: rf_link_data_callback,
         on_light_response: rf_link_response_callback,
         on_uart_mesh_rx: uart_mesh_rx_hook,
@@ -152,8 +155,6 @@ pub async fn main_task(spawner: Spawner) {
     // never compiles in a dependency on a sibling. Registered before any mesh
     // traffic exists.
     set_mesh_event_hooks(MeshEventHooks {
-        on_light_event: rf_link_light_event_callback,
-        on_device_status_update: device_status_update,
         on_uart_mesh_rx: uart_mesh_rx_hook,
     });
     // The light subsystem owns the lamp but not the mesh node table: publish its
@@ -166,7 +167,7 @@ pub async fn main_task(spawner: Spawner) {
     // Install the board configuration and the GATT values it drives before the
     // radio starts: the first advertisement must already carry the vendor id and
     // the first GATT read the configured names and version.
-    tlsr8266_radio::set_radio_config(RADIO_CONFIG);
+    tlsr8266_platform::set_radio_config(RADIO_CONFIG);
     tlsr8266_radio::gatt::service_table::init_gatt_profile(&RADIO_CONFIG);
 
     rf_drv_init(true);
@@ -424,7 +425,7 @@ pub fn user_init() -> LightFlashStore {
     //retrieve lumen value
     let flash_store = LightFlashStore::retrieve_from_flash();
 
-    rf_link_slave_init(40000);
+    rf_link_slave_init::<LightPlatformRadio>(40000);
 
     // Print MAC address now that it has been loaded from flash (reversed byte order)
     let mac = mac_id();
@@ -442,7 +443,8 @@ pub fn user_init() -> LightFlashStore {
         ResetAction::FactoryResetAndReboot => {
             irq_disable();
             factory_reset::erase_config_sectors();
-            blink_ota_led_ok(OTA_LED as u32);
+            // The product indicates the result from its event handler.
+            complete_factory_reset::<LightProduct>();
             light_sw_reboot();
         }
         ResetAction::None => {}
@@ -465,7 +467,7 @@ fn light_auth_check() {
     // The auth-window policy lives on the radio facade: with security on and no
     // login, the first-connection timestamp is cleared once `AUTH_TIME` has
     // elapsed. The connection itself is kept.
-    check_auth_timeout(AUTH_TIME);
+    check_auth_timeout::<LightPlatformRadio>(AUTH_TIME);
 }
 
 /// One main-loop tick's worth of light work.
@@ -479,7 +481,7 @@ fn light_user_func(flash_store: &mut LightFlashStore) {
 
     light_auth_check();
     let _ = factory_reset::check_timing_step();
-    mesh_pair_proc_effect();
+    mesh_pair_proc_effect::<LightProduct>();
 }
 
 pub async fn main_loop(flash_store: &mut LightFlashStore) {
@@ -487,7 +489,7 @@ pub async fn main_loop(flash_store: &mut LightFlashStore) {
     Timer::after(Duration::from_micros(LOOP_INTERVAL_US)).await;
 
     light_user_func(flash_store);
-    rf_link_slave_proc();
+    rf_link_slave_proc::<LightPlatformRadio>();
 
     led_indicate_step();
 }
@@ -627,14 +629,13 @@ pub fn rf_link_data_callback(p: &Packet) {
             // The erase must come first: the out-of-mesh credentials are written
             // into the sector it clears.
             factory_reset::erase_config_sectors();
-            match action {
-                KickoutAction::WriteOutOfMeshCredentialsAndReboot => {
-                    write_out_of_mesh_credentials()
-                }
-                KickoutAction::ErasePairingAndReboot => {}
-            }
-
-            blink_ota_led_ok(OTA_LED as u32);
+            // The platform rewrites the out-of-mesh record when the policy asks
+            // for it and reports the outcome; the product indicates it from its
+            // event handler.
+            complete_kick_out::<LightProduct>(matches!(
+                action,
+                KickoutAction::WriteOutOfMeshCredentialsAndReboot
+            ));
             light_sw_reboot();
         }
         LightCommandAction::MeshPair(pair_params) => {
@@ -647,22 +648,43 @@ pub fn rf_link_data_callback(p: &Packet) {
     }
 }
 
+/// The radio's own event seam: only the device-address change is still raised
+/// there. Pairing and credential changes arrive as typed platform events
+/// through [`on_pairing_event`].
 #[inline(never)]
 pub fn rf_link_light_event_callback(status: u8) {
-    match status {
-        LGT_CMD_SET_MESH_INFO => {
+    if status == LGT_CMD_SET_DEV_ADDR {
+        mesh_node_table_init();
+        device_status_update();
+        config_led_event(LED_EVENT_FLASH_1HZ_4S);
+    }
+}
+
+/// React to a pairing event from the platform: the only way the application
+/// learns that credentials, the pairing or the device configuration changed.
+///
+/// The platform never asks the product to read pairing state; each event says
+/// what the product must indicate or republish.
+pub fn on_pairing_event(event: PairingEvent) {
+    match event {
+        PairingEvent::CredentialsChanged(CredentialChange::Provisioned) => {
+            // The old network's nodes are gone: rebuild the table, republish and
+            // flash the indicator.
             mesh_node_table_init();
             device_status_update();
             config_led_event(LED_EVENT_FLASH_1HZ_4S);
         }
-        LGT_CMD_SET_DEV_ADDR => {
-            mesh_node_table_init();
-            device_status_update();
-            config_led_event(LED_EVENT_FLASH_1HZ_4S);
+        PairingEvent::CredentialsChanged(CredentialChange::Reloaded) => device_status_update(),
+        PairingEvent::AdminAction(AdminAction::PairingDeleted) => {
+            config_led_event(LED_EVENT_FLASH_1HZ_4S)
         }
-        LGT_CMD_DEL_PAIR => config_led_event(LED_EVENT_FLASH_1HZ_4S),
-        LGT_CMD_MESH_PAIR_TIMEOUT => config_led_event(LED_EVENT_FLASH_2HZ_2S),
-        _ => (),
+        PairingEvent::StateChanged(PairingPhase::TimedOut) => {
+            config_led_event(LED_EVENT_FLASH_2HZ_2S)
+        }
+        PairingEvent::FactoryResult(FactoryResult::FactoryReset)
+        | PairingEvent::FactoryResult(FactoryResult::KickedOut { .. }) => {
+            blink_ota_led_ok(OTA_LED as u32)
+        }
     }
 }
 
@@ -731,17 +753,6 @@ async fn report_panic_info() {
     clear_panic_report();
 }
 
-/// Adapter that gives the mesh pairing seam its own symbol in the linked ELF.
-///
-/// `mesh::mesh_pair_proc` and this wrapper have indistinguishable prologues, so
-/// `sdk/stack_analysis.py`'s `INDIRECT_EDGES` matches the edge by symbol name.
-/// Both this function and `mesh::mesh_pair_proc` are `#[inline(never)]` so the
-/// symbol the analyser looks for actually survives `OPT_INLINE_THRESHOLD`.
-#[inline(never)]
-fn mesh_pair_proc_hook() {
-    crate::mesh::mesh_pair_proc();
-}
-
 #[cfg(test)]
 #[coverage(off)]
 mod tests {
@@ -764,6 +775,11 @@ mod tests {
     use tlsr8266_pac::fake_mmio::FakeMmio;
     use tlsr8266_pac::{FLD_IRQ, FLD_MASTER_SPI, FLD_TMR};
     use tlsr8266_platform::ota::engine::reset_for_test as reset_ota;
+    use tlsr8266_platform::{
+        is_mesh_pair_enabled, is_security_enabled, pair_setting_flag, reset_radio_state_for_test,
+        set_mesh_pair_enabled, set_pair_config_mesh_credentials, set_pair_setting_flag,
+        set_paired_login, set_security_enabled, PairAuthState,
+    };
     use tlsr8266_radio::mesh_ll::node_status::{
         MESH_NODE_MAX, MESH_NODE_REPORT_ENABLE, MESH_NODE_ST,
     };
@@ -772,10 +788,8 @@ mod tests {
     use tlsr8266_radio::rf::drv_8266::{BLE_SCAN_RESPONSE_INTERVAL_US, PKT_ADV};
     use tlsr8266_radio::{
         adv_private_data, dev_addr_validation_pending, first_connection_timestamp,
-        flash_config_index, is_mesh_pair_enabled, is_security_enabled, reset_radio_state_for_test,
-        set_dev_addr_validation_pending, set_device_address, set_first_connection_timestamp,
-        set_flash_config_index, set_group_addresses, set_mac_id, set_mesh_pair_enabled,
-        set_pair_config_mesh_credentials, set_paired_login, set_security_enabled,
+        flash_config_index, set_dev_addr_validation_pending, set_device_address,
+        set_first_connection_timestamp, set_flash_config_index, set_group_addresses, set_mac_id,
         set_slave_read_status_busy,
     };
 
@@ -835,17 +849,9 @@ mod tests {
     static LOG_FRAMES: std::sync::Mutex<std::vec::Vec<UartData>> =
         std::sync::Mutex::new(std::vec::Vec::new());
 
-    /// Count of `BleAppHooks::on_mesh_pair_proc` dispatches.
-    static MESH_PAIR_PROC_CALLS: core::sync::atomic::AtomicU32 =
-        core::sync::atomic::AtomicU32::new(0);
-
     fn record_log_frame(frame: &UartData) -> bool {
         LOG_FRAMES.lock().unwrap().push(*frame);
         true
-    }
-
-    fn record_mesh_pair_proc() {
-        MESH_PAIR_PROC_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 
     fn noop_light_data(_: &Packet) {}
@@ -864,16 +870,13 @@ mod tests {
         });
     }
 
-    /// Install the SDK hook set, with `on_mesh_pair_proc` counting.
+    /// Install an inert SDK hook set.
     ///
     /// Starts from the radio's host-build defaults so a hook recorded by an
-    /// earlier test cannot leak into this one; the recording set is installed
-    /// immediately afterwards, so nothing here clobbers it.
+    /// earlier test cannot leak into this one.
     fn install_recording_hooks() {
         tlsr8266_radio::callbacks::reset_for_test();
-        MESH_PAIR_PROC_CALLS.store(0, core::sync::atomic::Ordering::Relaxed);
         tlsr8266_radio::callbacks::set_ble_app_hooks(tlsr8266_radio::callbacks::BleAppHooks {
-            on_mesh_pair_proc: record_mesh_pair_proc,
             on_light_data: noop_light_data,
             on_light_response: noop_light_response,
             on_uart_mesh_rx: noop_uart_mesh_rx,
@@ -1120,7 +1123,7 @@ mod tests {
         FakeMmio::set_reg8(REG_DMA_TX_WPTR, 5);
         FakeMmio::set_reg8(REG_DMA_TX_RPTR, 2);
         assert!(
-            !tlsr8266_radio::try_send_terminate_packet(),
+            !tlsr8266_radio::try_send_terminate_packet::<LightPlatformRadio>(),
             "a full packet buffer must not report a queued terminate packet"
         );
 
@@ -1129,7 +1132,7 @@ mod tests {
         FakeMmio::set_reg8(REG_DMA_TX_WPTR, 2);
         FakeMmio::set_reg8(REG_DMA_TX_RPTR, 0);
         assert!(
-            tlsr8266_radio::try_send_terminate_packet(),
+            tlsr8266_radio::try_send_terminate_packet::<LightPlatformRadio>(),
             "a free packet buffer must report the queued terminate packet"
         );
     }
@@ -1911,7 +1914,7 @@ mod tests {
 
         // The machine accumulates outside flash, so finish the sequence with the
         // immediate-effect command and assert what it persisted.
-        let name = crate::mesh::pair_fsm_view().new_mesh_name;
+        let name = tlsr8266_platform::mesh::repair::pair_fsm_view().new_mesh_name;
         assert_eq!(name[0], 0x0A, "the name chunk is accumulated");
         assert_eq!(name[1], 0x0B);
     }
@@ -1958,7 +1961,7 @@ mod tests {
     /// The node table is the SDK's real state, so a different device address
     /// written by `mesh_node_table_init` proves the reset ran; the light
     /// subsystem's status recorder proves the publish ran.
-    fn assert_node_table_and_status_rebuilt(cmd: u8) {
+    fn assert_node_table_and_status_rebuilt(deliver: impl FnOnce()) {
         reset_radio_state_for_test();
         set_device_address(0x0034);
         // Leave the table describing a different node, so the rebuild shows.
@@ -1967,7 +1970,7 @@ mod tests {
         status_probe::reset();
         reset_led_controller();
 
-        rf_link_light_event_callback(cmd);
+        deliver();
 
         assert_eq!(
             MESH_NODE_ST.lock()[0].val.dev_adr,
@@ -1989,25 +1992,65 @@ mod tests {
         reset_led_controller();
     }
 
+    /// Deliver `event` the way the platform does: through the product's
+    /// `Product::on_event`.
+    fn deliver_pairing_event(event: PairingEvent) {
+        <LightProduct as tlsr8266_platform::api::Product>::on_event(
+            tlsr8266_platform::api::PlatformEvent::Pairing(event),
+        );
+    }
+
+    /// Provisioned credentials rebuild the node table, republish the lamp state
+    /// and flash the indicator (the old `LGT_CMD_SET_MESH_INFO` reaction).
     #[test]
-    fn test_rf_link_light_event_callback_set_mesh_info() {
-        assert_node_table_and_status_rebuilt(LGT_CMD_SET_MESH_INFO);
+    fn test_pairing_event_credentials_provisioned() {
+        assert_node_table_and_status_rebuilt(|| {
+            deliver_pairing_event(PairingEvent::CredentialsChanged(
+                CredentialChange::Provisioned,
+            ))
+        });
     }
 
     #[test]
     fn test_rf_link_light_event_callback_set_dev_addr() {
-        assert_node_table_and_status_rebuilt(LGT_CMD_SET_DEV_ADDR);
+        assert_node_table_and_status_rebuilt(|| rf_link_light_event_callback(LGT_CMD_SET_DEV_ADDR));
+    }
+
+    /// The radio's own event seam no longer carries pairing events: the codes the
+    /// platform used to raise through it do nothing there.
+    #[test]
+    fn test_rf_link_light_event_callback_ignores_pairing_codes() {
+        reset_led_controller();
+        status_probe::reset();
+
+        rf_link_light_event_callback(LGT_CMD_SET_MESH_INFO);
+        rf_link_light_event_callback(LGT_CMD_DEL_PAIR);
+        rf_link_light_event_callback(LGT_CMD_MESH_PAIR_TIMEOUT);
+
+        assert_eq!(pending_event(), 0);
+        assert_eq!(status_probe::calls(), 0);
+    }
+
+    /// A reloaded key only asks the lamp to republish its status: the platform
+    /// already rebuilt the node table, and nothing is indicated.
+    #[test]
+    fn test_pairing_event_credentials_reloaded_republishes_status_only() {
+        reset_led_controller();
+        status_probe::reset();
+
+        deliver_pairing_event(PairingEvent::CredentialsChanged(CredentialChange::Reloaded));
+
+        assert_eq!(status_probe::calls(), 1);
+        assert_eq!(pending_event(), 0, "a reload is not indicated");
     }
 
     #[test]
-    fn test_rf_link_light_event_callback_del_pair() {
-        // This test verifies LGT_CMD_DEL_PAIR event handling
-
+    fn test_pairing_event_pairing_deleted() {
         // Clear LED event before test
         reset_led_controller();
 
         // Execute
-        rf_link_light_event_callback(LGT_CMD_DEL_PAIR);
+        deliver_pairing_event(PairingEvent::AdminAction(AdminAction::PairingDeleted));
 
         // Verify
         assert_eq!(pending_event(), LED_EVENT_FLASH_1HZ_4S);
@@ -2017,14 +2060,12 @@ mod tests {
     }
 
     #[test]
-    fn test_rf_link_light_event_callback_mesh_pair_timeout() {
-        // This test verifies LGT_CMD_MESH_PAIR_TIMEOUT event handling
-
+    fn test_pairing_event_pairing_timed_out() {
         // Clear LED event before test
         reset_led_controller();
 
         // Execute
-        rf_link_light_event_callback(LGT_CMD_MESH_PAIR_TIMEOUT);
+        deliver_pairing_event(PairingEvent::StateChanged(PairingPhase::TimedOut));
 
         // Verify
         assert_eq!(pending_event(), LED_EVENT_FLASH_2HZ_2S);
@@ -2094,10 +2135,13 @@ mod tests {
         );
         // Re-pairing armed with the machine's interval and timeout.
         assert!(is_mesh_pair_enabled());
-        let view = crate::mesh::pair_fsm_view();
+        let view = tlsr8266_platform::mesh::repair::pair_fsm_view();
         let (interval, timeout) = (view.mesh_pair_cmd_interval, view.mesh_pair_timeout);
-        assert_eq!(interval, crate::mesh::MESH_PAIR_CMD_INTERVAL);
-        assert_eq!(timeout, crate::mesh::MESH_PAIR_TIMEOUT);
+        assert_eq!(
+            interval,
+            tlsr8266_platform::mesh::repair::MESH_PAIR_CMD_INTERVAL
+        );
+        assert_eq!(timeout, tlsr8266_platform::mesh::repair::MESH_PAIR_TIMEOUT);
     }
 
     // --- Tests for user_init ---
@@ -2359,7 +2403,7 @@ mod tests {
         fake_clock::set_ticks(1000 + 5000 * 1000 * 32 + 1);
         // Arm the pairing state machine's immediate-effect path, so the real
         // `mesh_pair_proc_effect` has flash state to change.
-        crate::mesh::set_pair_effect_new_mesh(1);
+        tlsr8266_platform::mesh::repair::set_pair_effect_new_mesh(1);
 
         // Execute - light_user_func calls:
         // 1. flash_store.check_light_state_save();
@@ -2404,7 +2448,7 @@ mod tests {
             "the tick ran mesh_pair_proc_effect, which persisted the credentials"
         );
         assert_eq!(
-            crate::mesh::pair_fsm_view().effect_new_mesh,
+            tlsr8266_platform::mesh::repair::pair_fsm_view().effect_new_mesh,
             0,
             "the effect flag was consumed by the tick"
         );
@@ -2428,8 +2472,9 @@ mod tests {
     // --- Tests for main_loop ---
 
     /// One `main_loop` tick drives each stage, observed through what the stages
-    /// actually change: the luminance save (the light tick), the SDK's pairing
-    /// callback (the radio service) and the LED controller (the blink stage).
+    /// actually change: the luminance save (the light tick), the platform's
+    /// pairing service reached through the radio's typed coexistence call, and
+    /// the LED controller (the blink stage).
     #[test]
     fn test_main_loop_structure() {
         reset_test_globals();
@@ -2444,6 +2489,10 @@ mod tests {
         begin_transition(500, 300, 800);
         fake_clock::set_ticks(1000 + 5000 * 1000 * 32 + 1);
 
+        // An expired pairing window the radio's pairing service must settle.
+        set_pair_setting_flag(PairAuthState::PairSetting);
+        tlsr8266_platform::mesh::repair::expire_pairing_window_for_test();
+
         // A pending blink the LED stage must consume.
         crate::light::effects::config_led_event(LED_EVENT_FLASH_1HZ_4S);
         assert_eq!(pending_event(), LED_EVENT_FLASH_1HZ_4S);
@@ -2456,11 +2505,12 @@ mod tests {
         let mut saved = [0u8; 7];
         FakeFlash::read_slice(0, &mut saved);
         assert_eq!(saved[0], 0xA5, "the tick's save path ran");
-        // The radio service reached the SDK's pairing callback.
+        // The radio service reached the platform's pairing service: the expired
+        // window was settled.
         assert_eq!(
-            MESH_PAIR_PROC_CALLS.load(Ordering::Relaxed),
-            1,
-            "rf_link_slave_proc must service the pairing seam once"
+            pair_setting_flag(),
+            PairAuthState::PairSetted,
+            "rf_link_slave_proc must service pairing through the coexistence call"
         );
         // The LED stage consumed the pending event.
         assert_eq!(

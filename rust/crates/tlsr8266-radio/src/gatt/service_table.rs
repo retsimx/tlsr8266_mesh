@@ -1,7 +1,6 @@
 use core::marker::PhantomData;
 use core::sync::atomic::AtomicU8;
 
-use crate::ble::pair::{pair_read_arm, pair_write_payload, PAIR_LOGIN_OK};
 use crate::coex::RadioCoexistence;
 use crate::facade::RadioConfig;
 use crate::mesh_ll::node_status::{mesh_report_status_enable, mesh_report_status_enable_mask};
@@ -616,8 +615,8 @@ fn copy_read_value(out: &mut [u8], value: &[u8]) -> GattReadOutcome {
     GattReadOutcome::Value(len)
 }
 
-pub fn mesh_status_write_bytes(l2cap_len: u16, payload: &[u8]) {
-    if !PAIR_LOGIN_OK.get() {
+pub fn mesh_status_write_bytes<C: RadioCoexistence>(l2cap_len: u16, payload: &[u8]) {
+    if !C::session_authenticated() {
         return;
     }
 
@@ -693,7 +692,7 @@ impl<C: RadioCoexistence> GattBackend for LegacyGattBackend<C> {
             }
             LegacyBinding::Pair => match request.kind {
                 GattReadKind::Read => {
-                    pair_read_arm();
+                    C::on_pair_read();
                     GattReadOutcome::Deferred
                 }
                 GattReadKind::ReadByType => copy_read_value(request.out, &SPP_DATA_PAIR_DATA[..16]),
@@ -709,7 +708,7 @@ impl<C: RadioCoexistence> GattBackend for LegacyGattBackend<C> {
             | LegacyBinding::FirmwareRevision
             | LegacyBinding::ManufacturerName => GattWriteOutcome::Accepted,
             LegacyBinding::MeshStatus => {
-                mesh_status_write_bytes(request.l2cap_len, request.payload);
+                mesh_status_write_bytes::<C>(request.l2cap_len, request.payload);
                 if request.kind == GattWriteKind::Request {
                     GattWriteOutcome::Accepted
                 } else {
@@ -729,7 +728,7 @@ impl<C: RadioCoexistence> GattBackend for LegacyGattBackend<C> {
                 }
             }
             LegacyBinding::SppCommand => {
-                rf_link_slave_data_write_payload(
+                rf_link_slave_data_write_payload::<C>(
                     match request.kind {
                         GattWriteKind::Request => 0x12,
                         GattWriteKind::Command => 0x52,
@@ -754,7 +753,7 @@ impl<C: RadioCoexistence> GattBackend for LegacyGattBackend<C> {
                 }
             }
             LegacyBinding::Pair => {
-                pair_write_payload(request.payload);
+                C::on_pair_write(request.payload);
                 if request.kind == GattWriteKind::Request {
                     GattWriteOutcome::Accepted
                 } else {
@@ -967,5 +966,88 @@ mod tests {
             },
         );
         assert_eq!(outcome, GattWriteOutcome::Accepted);
+    }
+
+    /// A pair write reaches the coexistence seam byte for byte, whatever its
+    /// length: the radio neither parses nor clamps it.
+    #[test]
+    fn pair_write_hands_the_payload_to_the_coexistence_seam_unparsed() {
+        use crate::coex::{TestRadioCoexistence as Seam, TestSecurityCall};
+
+        Seam::reset();
+        for payload in [&[0x01u8][..], &[0xFF; 17][..], &[0xA5; 30][..]] {
+            let before = Seam::security_calls(TestSecurityCall::PairWrite);
+            let outcome = LegacyGattBackend::<Seam>::write(
+                LegacyBinding::Pair,
+                GattWriteRequest {
+                    handle: 27,
+                    kind: GattWriteKind::Request,
+                    l2cap_len: payload.len() as u16 + 3,
+                    payload,
+                },
+            );
+            assert_eq!(outcome, GattWriteOutcome::Accepted);
+            assert_eq!(
+                Seam::security_calls(TestSecurityCall::PairWrite),
+                before + 1
+            );
+
+            let (bytes, len) = Seam::last_pair_write();
+            assert_eq!(len, payload.len());
+            assert_eq!(&bytes[..payload.len()], payload);
+        }
+
+        // A write command (no response) is forwarded the same way.
+        let outcome = LegacyGattBackend::<Seam>::write(
+            LegacyBinding::Pair,
+            GattWriteRequest {
+                handle: 27,
+                kind: GattWriteKind::Command,
+                l2cap_len: 4,
+                payload: &[0x07],
+            },
+        );
+        assert_eq!(outcome, GattWriteOutcome::NoWriteResponse);
+        assert_eq!(Seam::last_pair_write().1, 1);
+    }
+
+    /// A pair read defers its reply to the platform instead of answering from
+    /// the radio.
+    #[test]
+    fn pair_read_defers_to_the_coexistence_seam() {
+        use crate::coex::{TestRadioCoexistence as Seam, TestSecurityCall};
+
+        Seam::reset();
+        let mut out = [0u8; 22];
+        let outcome = LegacyGattBackend::<Seam>::read(
+            LegacyBinding::Pair,
+            GattReadRequest {
+                handle: 27,
+                kind: GattReadKind::Read,
+                out: &mut out,
+            },
+        );
+        assert_eq!(outcome, GattReadOutcome::Deferred);
+        assert_eq!(Seam::security_calls(TestSecurityCall::PairRead), 1);
+    }
+
+    /// Mesh-status writes are ignored until the peer has logged in.
+    #[test]
+    fn mesh_status_write_requires_an_authenticated_session() {
+        use crate::coex::{TestRadioCoexistence as Seam, STUB_LOGGED_IN};
+        use core::sync::atomic::Ordering::Relaxed;
+
+        Seam::reset();
+        SPP_DATA_SERVER2CLIENT_DATA.lock().fill(0);
+
+        STUB_LOGGED_IN.store(false, Relaxed);
+        mesh_status_write_bytes::<Seam>(5, &[1, 2, 3, 4]);
+        assert_eq!(*SPP_DATA_SERVER2CLIENT_DATA.lock(), [0u8; 4]);
+
+        STUB_LOGGED_IN.store(true, Relaxed);
+        mesh_status_write_bytes::<Seam>(4, &[1, 2, 3, 4]);
+        assert_eq!(*SPP_DATA_SERVER2CLIENT_DATA.lock(), [1, 2, 3, 4]);
+
+        STUB_LOGGED_IN.store(false, Relaxed);
     }
 }

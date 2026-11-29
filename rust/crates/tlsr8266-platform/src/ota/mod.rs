@@ -146,7 +146,7 @@ mod tests {
 
         // GATT: four 16-byte chunks plus a final header at index 4.
         reset();
-        tlsr8266_radio::set_paired_login(true);
+        crate::mesh::security::set_paired_login(true);
         for index in 0..4u16 {
             let frame = fixture
                 .bytes(&format!("ota.ble.packet.{index}"))
@@ -163,7 +163,7 @@ mod tests {
 
         assert_eq!(engine::finish_status(), OtaState::Ok);
         let gatt_image = staged_image();
-        tlsr8266_radio::set_paired_login(false);
+        crate::mesh::security::set_paired_login(false);
 
         // Mesh: the same blob as eight 8-byte chunks plus a header at index 8.
         reset();

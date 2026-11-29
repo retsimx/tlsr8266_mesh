@@ -21,8 +21,6 @@ use crate::ble::connection::{
     NEED_UPDATE_CONNECT_PARA, SLAVE_CONNECTED_TICK, SLAVE_DATA_VALID, SLAVE_LINK_INTERVAL,
     SLAVE_NEXT_CONNECT_TICK, SLAVE_WINDOW_SIZE, SLAVE_WINDOW_SIZE_UPDATE,
 };
-use crate::ble::flash_config::pair_load_key;
-use crate::ble::pair::{PAIR_LOGIN_OK, PAIR_SETTING_FLAG, SECURITY_ENABLE};
 use crate::ble::status::{
     rf_link_slave_read_status_stop, tx_packet_bridge, DEVICE_STATUS_READ_BUSY_TIMESTAMP,
     SLAVE_READ_STATUS_BUSY,
@@ -32,9 +30,7 @@ use crate::mesh_ll::node_status::{mesh_node_flush_status, mesh_report_status_ena
 use crate::mesh_ll::packet_processing::{is_add_packet_buf_ready, rf_link_add_tx_packet};
 use crate::rf::drv_8266::*;
 use crate::rf::drv_8266::{CURRENT_RF_STATE, PKT_INIT};
-use crate::types::{
-    BlePeripheralLinkState, PairAuthState, RfOperationState, SLAVE_READ_STATUS_BUSY_TIMEOUT,
-};
+use crate::types::{BlePeripheralLinkState, RfOperationState, SLAVE_READ_STATUS_BUSY_TIMEOUT};
 use tlsr8266_hal::common::sync::SimplifyLS;
 use tlsr8266_hal::mcu::clock::CLOCK_SYS_CLOCK_1US;
 use tlsr8266_pac::*;
@@ -152,16 +148,14 @@ pub fn cleanup_ble_disconnection<C: RadioCoexistence>() {
 
     // Clear connection and pairing state flags
     BLE_PERIPHERAL_CONNECTION_ACTIVE.set(false);
-    PAIR_LOGIN_OK.set(false);
 
     // Handle security-specific cleanup
-    if !SECURITY_ENABLE.get() {
+    if !C::security_enabled() {
         // Security disabled: simply disable mesh status reporting
         mesh_report_status_enable(false);
     } else {
         // Security enabled: additional cleanup required
         BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(0); // Clear first connection timestamp
-        PAIR_LOGIN_OK.set(false); // Ensure pairing state is cleared
         mesh_report_status_enable(false); // Disable mesh status reporting
     }
 
@@ -170,16 +164,10 @@ pub fn cleanup_ble_disconnection<C: RadioCoexistence>() {
         rf_link_slave_read_status_stop::<C>();
     }
 
-    // Handle pairing key management based on current pairing state
-    if *PAIR_SETTING_FLAG.lock() == PairAuthState::PairSetted {
-        // Device is already paired: just clear data validity flag
-        SLAVE_DATA_VALID.set(0);
-    } else {
-        // Device not paired: clear data and load pairing keys from storage
-        SLAVE_DATA_VALID.set(0);
-        pair_load_key(); // Load stored pairing keys if available
-        *PAIR_SETTING_FLAG.lock() = PairAuthState::PairSetted;
-    }
+    // Clear the data validity flag, then let the security owner clear the
+    // login and, when pairing was left half-done, reload the stored keys.
+    SLAVE_DATA_VALID.set(0);
+    C::on_connection_reset();
 
     // Configure the RF TX wait/settle timing low byte based on the SYSTEM CLOCK
     // (not the crystal frequency): 0x5e = 16 MHz sysclk, 0x68 = 32/48 MHz sysclk
@@ -298,7 +286,6 @@ fn handle_bridge_operations<C: RadioCoexistence>() {
 /// - Flushing pending mesh node status updates
 /// - Generating and sending mesh status reports via BLE and UART
 fn process_mesh_operations<C: RadioCoexistence>() {
-    use crate::ble::pair::pair_proc;
     use crate::facade::radio_config;
     use mesh_protocol::mesh_types::MESH_NODE_ST_VAL_LEN;
     use mesh_protocol::packet_types::{Packet, PacketAttCmd, PacketAttValue, PacketL2capHead};
@@ -310,8 +297,8 @@ fn process_mesh_operations<C: RadioCoexistence>() {
 
     // Handle pairing operations if transmission buffer is available
     if is_add_packet_buf_ready() {
-        if let Some(pkt) = pair_proc() {
-            let _ = rf_link_add_tx_packet(&pkt);
+        if let Some(deferred) = C::poll_deferred_att() {
+            let _ = rf_link_add_tx_packet::<C>(&deferred.packet);
         }
     }
 
@@ -381,7 +368,7 @@ fn process_mesh_operations<C: RadioCoexistence>() {
             pkt.att_cmd_mut().value.val[3..].copy_from_slice(&data);
 
             // Add the packet to the BLE transmission queue
-            let _ = rf_link_add_tx_packet(&pkt);
+            let _ = rf_link_add_tx_packet::<C>(&pkt);
         }
     }
 }
@@ -396,11 +383,11 @@ fn process_mesh_operations<C: RadioCoexistence>() {
 ///
 /// The function implements a loop that advances through missed connection events
 /// while maintaining BLE specification compliance for timing and frequency hopping.
-fn manage_connection_event_timing() {
+fn manage_connection_event_timing<C: RadioCoexistence>() {
     use crate::ble::channel_selection::ble_ll_select_next_data_channel;
 
     // Configure radio to return to receive mode for next connection event
-    back_to_rxmode_bridge();
+    back_to_rxmode_bridge::<C>();
 
     // Connection event timing loop - ensures proper BLE connection event scheduling
     // This loop handles missed connection events and maintains timing synchronization
@@ -509,7 +496,7 @@ pub fn handle_ble_connected_state<C: RadioCoexistence>() {
     process_mesh_operations::<C>();
 
     // 7. Manage connection event timing and synchronization
-    manage_connection_event_timing();
+    manage_connection_event_timing::<C>();
 
     // 8. Schedule next connection event and transition state
     schedule_next_connection_event();
@@ -533,7 +520,7 @@ pub fn handle_ble_connected_state<C: RadioCoexistence>() {
 pub fn process_queued_status_responses<C: RadioCoexistence>() {
     while let Some(packet) = C::peek_status_response() {
         // Copy the packet under C's window lock, then release it before TX I/O.
-        if rf_link_add_tx_packet(&packet).is_err() {
+        if rf_link_add_tx_packet::<C>(&packet).is_err() {
             return;
         }
         C::advance_status_response();
@@ -544,8 +531,11 @@ pub fn process_queued_status_responses<C: RadioCoexistence>() {
 #[coverage(off)]
 mod tests {
     use super::*;
-    use crate::ble::pair::PAIR_AC;
     use crate::ble::status::DEVICE_STATUS_READ_UNICAST_MODE;
+    use crate::coex::STUB_ACCESS_CODE;
+    use crate::coex::STUB_LOGGED_IN;
+    use crate::coex::STUB_SECURITY_ON;
+    use crate::coex::{TestSecurityCall, STUB_PAIRING_UNSETTLED};
     use crate::mesh_ll::node_status::{
         MESH_NODE_MASK, MESH_NODE_MAX, MESH_NODE_REPORT_ENABLE, MESH_NODE_ST,
     };
@@ -622,9 +612,9 @@ mod tests {
         BRIDGE_SEQUENCE_NUMBER.set(0);
         BRIDGE_COMMAND_TIMESTAMP.set(0);
         *CURRENT_RF_STATE.lock() = RfOperationState::Receiving;
-        PAIR_LOGIN_OK.set(false);
-        SECURITY_ENABLE.set(false);
-        *PAIR_SETTING_FLAG.lock() = PairAuthState::PairSetted;
+        STUB_LOGGED_IN.set(false);
+        STUB_SECURITY_ON.set(false);
+        STUB_PAIRING_UNSETTLED.set(false);
         FLASH_CONFIGURATION_INDEX.set(0);
 
         // Status-read bookkeeping, so "stop was called" is observable through the
@@ -1212,14 +1202,14 @@ mod tests {
 
         // Reset connection state
         BLE_PERIPHERAL_CONNECTION_ACTIVE.set(true);
-        PAIR_LOGIN_OK.set(true);
+        STUB_LOGGED_IN.set(true);
 
         // Reset security state
-        SECURITY_ENABLE.set(false);
+        STUB_SECURITY_ON.set(false);
         BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(0x12345678);
 
         // Reset pairing state
-        *PAIR_SETTING_FLAG.lock() = PairAuthState::PairSetted;
+        STUB_PAIRING_UNSETTLED.set(false);
         SLAVE_DATA_VALID.set(1);
 
         // Reset connection parameter state
@@ -1249,7 +1239,7 @@ mod tests {
             BLE_PERIPHERAL_CONNECTION_ACTIVE.get(),
             "Initial connection state should be active"
         );
-        assert!(PAIR_LOGIN_OK.get(), "Initial pair login should be true");
+        assert!(STUB_LOGGED_IN.get(), "Initial pair login should be true");
 
         // Execute cleanup
         cleanup_ble_disconnection::<crate::coex::TestRadioCoexistence>();
@@ -1289,7 +1279,7 @@ mod tests {
             !BLE_PERIPHERAL_CONNECTION_ACTIVE.get(),
             "Connection active flag should be cleared"
         );
-        assert!(!PAIR_LOGIN_OK.get(), "Pair login flag should be cleared");
+        assert!(!STUB_LOGGED_IN.get(), "Pair login flag should be cleared");
 
         // Verify connection parameter update state is reset
         assert_eq!(
@@ -1314,7 +1304,7 @@ mod tests {
         reset_cleanup_state();
 
         // Setup: Security disabled
-        SECURITY_ENABLE.set(false);
+        STUB_SECURITY_ON.set(false);
         BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(0x12345678);
 
         // Execute cleanup
@@ -1345,9 +1335,9 @@ mod tests {
         reset_cleanup_state();
 
         // Setup: Security enabled
-        SECURITY_ENABLE.set(true);
+        STUB_SECURITY_ON.set(true);
         BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(0x12345678);
-        PAIR_LOGIN_OK.set(true);
+        STUB_LOGGED_IN.set(true);
 
         // Execute cleanup
         cleanup_ble_disconnection::<crate::coex::TestRadioCoexistence>();
@@ -1359,7 +1349,7 @@ mod tests {
             "First connection timestamp should be cleared in security enabled mode"
         );
         assert!(
-            !PAIR_LOGIN_OK.get(),
+            !STUB_LOGGED_IN.get(),
             "Pair login should be cleared in security enabled mode"
         );
 
@@ -1435,18 +1425,16 @@ mod tests {
     ///
     /// When device is already paired (PairSetted), cleanup should:
     /// - Clear data validity flag
-    /// - Not call pair_load_key
+    /// - Not reload the stored credentials
     /// - Not change pairing state
     #[test]
     fn test_cleanup_pairing_already_paired() {
         reset_cleanup_state();
 
-        // Setup: Device already paired. `pair_load_key` always re-scans the
-        // pairing sector (setting FLASH_CONFIGURATION_INDEX); a sentinel index
-        // makes an unexpected load visible.
-        *PAIR_SETTING_FLAG.lock() = PairAuthState::PairSetted;
+        // Setup: Device already paired. The stub counts the credential reloads,
+        // so an unexpected load is visible.
+        STUB_PAIRING_UNSETTLED.set(false);
         SLAVE_DATA_VALID.set(123);
-        FLASH_CONFIGURATION_INDEX.set(7);
 
         // Execute cleanup
         cleanup_ble_disconnection::<crate::coex::TestRadioCoexistence>();
@@ -1459,17 +1447,16 @@ mod tests {
         );
 
         // Verify pairing state remains unchanged
-        assert_eq!(
-            *PAIR_SETTING_FLAG.lock(),
-            PairAuthState::PairSetted,
+        assert!(
+            !STUB_PAIRING_UNSETTLED.get(),
             "Pairing state should remain PairSetted"
         );
 
-        // Verify pair_load_key is NOT called for already paired device
+        // Verify the credentials are NOT reloaded for an already paired device
         assert_eq!(
-            FLASH_CONFIGURATION_INDEX.get(),
-            7,
-            "the flash key loader must not run for an already paired device"
+            crate::coex::TestRadioCoexistence::security_calls(TestSecurityCall::Reload),
+            0,
+            "the credential reload must not run for an already paired device"
         );
     }
 
@@ -1477,16 +1464,15 @@ mod tests {
     ///
     /// When device is not paired (not PairSetted), cleanup should:
     /// - Clear data validity flag
-    /// - Call pair_load_key to load stored keys
+    /// - Reload the stored credentials
     /// - Set pairing state to PairSetted
     #[test]
     fn test_cleanup_pairing_not_paired() {
         reset_cleanup_state();
 
-        // Setup: Device not paired, blank NOR device.
-        *PAIR_SETTING_FLAG.lock() = PairAuthState::PairSetting; // Not PairSetted
+        // Setup: Device not paired.
+        STUB_PAIRING_UNSETTLED.set(true); // Not PairSetted
         SLAVE_DATA_VALID.set(456);
-        FLASH_CONFIGURATION_INDEX.set(7);
 
         // Execute cleanup
         cleanup_ble_disconnection::<crate::coex::TestRadioCoexistence>();
@@ -1498,18 +1484,16 @@ mod tests {
             "Data validity should be cleared for unpaired device"
         );
 
-        // Verify pair_load_key ran: the real loader's configuration scan sets
-        // the index to -1 when the pairing sector is blank.
+        // Verify the credentials were reloaded on the first disconnect
         assert_eq!(
-            FLASH_CONFIGURATION_INDEX.get(),
-            -1,
-            "the flash key loader must scan the pairing sector on first disconnect"
+            crate::coex::TestRadioCoexistence::security_calls(TestSecurityCall::Reload),
+            1,
+            "the credential reload must run on the first disconnect"
         );
 
         // Verify pairing state is set to PairSetted
-        assert_eq!(
-            *PAIR_SETTING_FLAG.lock(),
-            PairAuthState::PairSetted,
+        assert!(
+            !STUB_PAIRING_UNSETTLED.get(),
             "Pairing state should be set to PairSetted after loading keys"
         );
     }
@@ -1581,7 +1565,7 @@ mod tests {
 
         // Setup initial state with non-zero values
         BLE_PERIPHERAL_CONNECTION_ACTIVE.set(true);
-        PAIR_LOGIN_OK.set(true);
+        STUB_LOGGED_IN.set(true);
         GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP.set(0x87654321);
         NEED_UPDATE_CONNECT_PARA.set(true);
         SLAVE_DATA_VALID.set(789);
@@ -1594,7 +1578,7 @@ mod tests {
             !BLE_PERIPHERAL_CONNECTION_ACTIVE.get(),
             "Connection active should be false"
         );
-        assert!(!PAIR_LOGIN_OK.get(), "Pair login should be false");
+        assert!(!STUB_LOGGED_IN.get(), "Pair login should be false");
         assert_eq!(
             GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP.get(),
             0,
@@ -1621,12 +1605,11 @@ mod tests {
     fn test_cleanup_security_enabled_not_paired() {
         reset_cleanup_state();
 
-        // Setup: Security enabled, device not paired, blank NOR device.
-        SECURITY_ENABLE.set(true);
-        *PAIR_SETTING_FLAG.lock() = PairAuthState::PairSetting;
+        // Setup: Security enabled, device not paired.
+        STUB_SECURITY_ON.set(true);
+        STUB_PAIRING_UNSETTLED.set(true);
         BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(0x12345678);
-        PAIR_LOGIN_OK.set(true);
-        FLASH_CONFIGURATION_INDEX.set(7);
+        STUB_LOGGED_IN.set(true);
 
         // Execute cleanup
         cleanup_ble_disconnection::<crate::coex::TestRadioCoexistence>();
@@ -1638,19 +1621,18 @@ mod tests {
             "First connection timestamp should be cleared"
         );
         assert!(
-            !PAIR_LOGIN_OK.get(),
+            !STUB_LOGGED_IN.get(),
             "Pair login should be cleared multiple times"
         );
 
         // Verify pairing key loading for unpaired device
         assert_eq!(
-            FLASH_CONFIGURATION_INDEX.get(),
-            -1,
-            "the flash key loader must scan the pairing sector on first disconnect"
+            crate::coex::TestRadioCoexistence::security_calls(TestSecurityCall::Reload),
+            1,
+            "the credential reload must run on the first disconnect"
         );
-        assert_eq!(
-            *PAIR_SETTING_FLAG.lock(),
-            PairAuthState::PairSetted,
+        assert!(
+            !STUB_PAIRING_UNSETTLED.get(),
             "Pairing state should be set to PairSetted after loading"
         );
 
@@ -1697,7 +1679,7 @@ mod tests {
         reset_cleanup_state();
 
         // Setup initial state
-        *PAIR_SETTING_FLAG.lock() = PairAuthState::PairSetting;
+        STUB_PAIRING_UNSETTLED.set(true);
         FakeMmio::clear_writes();
 
         // Execute cleanup first time
@@ -1705,9 +1687,9 @@ mod tests {
 
         // Capture state after first cleanup
         let connection_active_after = BLE_PERIPHERAL_CONNECTION_ACTIVE.get();
-        let pair_login_after = PAIR_LOGIN_OK.get();
+        let pair_login_after = STUB_LOGGED_IN.get();
         let data_valid_after = SLAVE_DATA_VALID.get();
-        let pair_flag_after = *PAIR_SETTING_FLAG.lock();
+        let pair_flag_after = STUB_PAIRING_UNSETTLED.get();
 
         // Execute cleanup second time
         cleanup_ble_disconnection::<crate::coex::TestRadioCoexistence>();
@@ -1719,7 +1701,7 @@ mod tests {
             "Connection active should remain stable"
         );
         assert_eq!(
-            PAIR_LOGIN_OK.get(),
+            STUB_LOGGED_IN.get(),
             pair_login_after,
             "Pair login should remain stable"
         );
@@ -1729,7 +1711,7 @@ mod tests {
             "Data validity should remain stable"
         );
         assert_eq!(
-            *PAIR_SETTING_FLAG.lock(),
+            STUB_PAIRING_UNSETTLED.get(),
             pair_flag_after,
             "Pair setting flag should remain stable"
         );
@@ -1757,15 +1739,17 @@ mod tests {
             "each cleanup must disable mesh status reporting"
         );
 
-        // Verify pair_load_key ran only on the first call: the first call flips
-        // the pairing flag, so a second load would re-scan (and overwrite this
-        // sentinel).
-        FLASH_CONFIGURATION_INDEX.set(42);
+        // Verify the reload ran only on the first call: the first call settles
+        // the pairing flag, so a third cleanup must not reload again.
+        assert_eq!(
+            crate::coex::TestRadioCoexistence::security_calls(TestSecurityCall::Reload),
+            1
+        );
         cleanup_ble_disconnection::<crate::coex::TestRadioCoexistence>();
         assert_eq!(
-            FLASH_CONFIGURATION_INDEX.get(),
-            42,
-            "the flash key loader must not run once the device reads as paired"
+            crate::coex::TestRadioCoexistence::security_calls(TestSecurityCall::Reload),
+            1,
+            "the credential reload must not run once the device reads as paired"
         );
     }
 
@@ -1860,7 +1844,7 @@ mod tests {
         fake_clock::set_ticks(10000);
         BLE_PERIPHERAL_CONNECTION_TIMEOUT_US.set(1000); // 1 second timeout
         SLAVE_CONNECTED_TICK.set(9500); // Connected 500 ticks ago
-        PAIR_LOGIN_OK.set(true);
+        STUB_LOGGED_IN.set(true);
 
         // Execute function
         let timed_out = check_connection_supervision_timeout::<crate::coex::TestRadioCoexistence>();
@@ -1871,7 +1855,7 @@ mod tests {
         // Verify cleanup did not run: the disconnect path clears the pairing
         // login flag and retargets the RF state at advertisement.
         assert!(
-            PAIR_LOGIN_OK.get(),
+            STUB_LOGGED_IN.get(),
             "no cleanup must run before the supervision timeout expires"
         );
         assert_eq!(
@@ -1934,7 +1918,7 @@ mod tests {
         fake_clock::set_ticks(15000);
         BLE_PERIPHERAL_CONNECTION_TIMEOUT_US.set(100);
         SLAVE_CONNECTED_TICK.set(10000);
-        PAIR_LOGIN_OK.set(true);
+        STUB_LOGGED_IN.set(true);
 
         let timed_out = check_connection_supervision_timeout::<crate::coex::TestRadioCoexistence>();
 
@@ -1946,7 +1930,7 @@ mod tests {
         );
         // The cleanup ran before the disconnect was handed over.
         assert!(
-            !PAIR_LOGIN_OK.get(),
+            !STUB_LOGGED_IN.get(),
             "cleanup must clear the pairing login flag before the disconnect"
         );
         assert_eq!(
@@ -2025,7 +2009,7 @@ mod tests {
 
         fake_clock::set_ticks(50000);
         FakeMmio::clear_writes();
-        PAIR_AC.set(0x1234_5678);
+        STUB_ACCESS_CODE.set(0x1234_5678);
 
         // Setup: Conditions allow bridge transmission
         SLAVE_LINK_INTERVAL.set(CLOCK_SYS_CLOCK_1US * 15000); // 15ms interval (> 10ms)
@@ -2130,23 +2114,16 @@ mod tests {
         );
     }
 
-    /// A `pair_proc()` that yields `None` must skip the TX push, not panic.
+    /// No deferred ATT packet owed by the platform: the TX push is skipped.
     #[test]
-    fn test_process_mesh_operations_pair_proc_none_does_not_panic() {
+    fn test_process_mesh_operations_no_deferred_att_does_not_panic() {
         reset_global_state();
 
         // Empty TX buffer, so `is_add_packet_buf_ready()` is true and the
-        // pairing arm is entered.
+        // deferred-reply arm is entered.
         FakeMmio::set_reg8(REG_DMA_TX_RPTR, 0);
         FakeMmio::set_reg8(REG_DMA_TX_WPTR, 0);
-
-        // `pair_proc()` consumes a pending read and returns `None` once none is
-        // left, so draining it first pins the `None` arm.
-        let _ = crate::ble::pair::pair_proc();
-        assert!(
-            crate::ble::pair::pair_proc().is_none(),
-            "no pairing read may be pending for this test"
-        );
+        crate::coex::TestRadioCoexistence::set_deferred_att_for_test(None);
 
         SLAVE_READ_STATUS_BUSY.set(0);
         process_mesh_operations::<crate::coex::TestRadioCoexistence>();
@@ -2154,8 +2131,48 @@ mod tests {
         assert_eq!(
             dma_tx_fifo_writes(),
             0,
-            "a `None` pair_proc must not register a packet with the DMA engine"
+            "no deferred reply must not register a packet with the DMA engine"
         );
+    }
+
+    /// A deferred ATT reply the platform owes is queued, and only once.
+    #[test]
+    fn test_process_mesh_operations_queues_the_deferred_att_packet() {
+        use mesh_protocol::packet_types::{Packet, PacketAttReadRsp, PacketL2capHead};
+
+        reset_global_state();
+        FakeMmio::set_reg8(REG_DMA_TX_RPTR, 0);
+        FakeMmio::set_reg8(REG_DMA_TX_WPTR, 0);
+        SLAVE_READ_STATUS_BUSY.set(0);
+
+        let reply = Packet {
+            att_read_rsp: PacketAttReadRsp {
+                head: PacketL2capHead {
+                    dma_len: 8,
+                    _type: 2,
+                    rf_len: 6,
+                    l2cap_len: 2,
+                    chan_id: 4,
+                },
+                opcode: 0x0B,
+                value: [0x5A; 22],
+            },
+        };
+        crate::coex::TestRadioCoexistence::set_deferred_att_for_test(Some(reply));
+
+        process_mesh_operations::<crate::coex::TestRadioCoexistence>();
+
+        assert!(
+            dma_tx_fifo_writes() > 0,
+            "the deferred reply must reach the DMA engine"
+        );
+
+        // Delivered once: the stub hands the packet out a single time.
+        FakeMmio::clear_writes();
+        FakeMmio::set_reg8(REG_DMA_TX_RPTR, 0);
+        FakeMmio::set_reg8(REG_DMA_TX_WPTR, 0);
+        process_mesh_operations::<crate::coex::TestRadioCoexistence>();
+        assert_eq!(dma_tx_fifo_writes(), 0);
     }
 
     /// Tests that the BLE and UART status reporting paths are fully independent.
@@ -2240,7 +2257,7 @@ mod tests {
         BLE_PERIPHERAL_PREVIOUS_CONNECTION_INTERVAL.set(0);
 
         // Execute function
-        manage_connection_event_timing();
+        manage_connection_event_timing::<crate::coex::TestRadioCoexistence>();
 
         // Verify radio configuration: `back_to_rxmode_bridge` programs RX mode
         // and the RX state machine.

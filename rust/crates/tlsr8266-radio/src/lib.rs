@@ -32,8 +32,6 @@ pub mod ble {
     pub mod channel_selection;
     pub mod connection;
     pub mod flash_config;
-    pub mod pair;
-    pub mod pairing;
     pub mod status;
 }
 
@@ -58,7 +56,7 @@ pub mod coex;
 pub mod config;
 
 pub use coex::{
-    AdvertisementSlot, AttTxPacket, AuxiliaryRfPlan, ConnectionPlan, ConnectionSlot,
+    AdvertisementSlot, AttTxPacket, AuxiliaryRfPlan, ConnectionPlan, ConnectionSlot, FrameAuth,
     FrameIngressTag, LinkAction, LinkEvent, LinkIdentity, ListenSlot, QueueFull, RadioAction,
     RadioCoexistence, RadioFrame, RxContext, StatusEnqueueOutcome,
 };
@@ -70,6 +68,14 @@ pub use gatt::service_table::{
     LegacyBinding, LegacyGattBackend, ProfileView, ValueLength, LEGACY_PROFILE,
     LEGACY_PROFILE_ATTRS,
 };
+/// Host-only access to the fake MMIO bank the radio runs against, for the
+/// tests of the crates above it (they may not name the PAC themselves).
+#[cfg(not(target_os = "none"))]
+pub mod host_mmio {
+    pub use tlsr8266_pac::fake_mmio::FakeMmio;
+    pub use tlsr8266_pac::{FLD_RF_IRQ_MASK, REG_BASE_ADDR};
+}
+
 pub mod facade;
 pub mod irq;
 pub mod queues;

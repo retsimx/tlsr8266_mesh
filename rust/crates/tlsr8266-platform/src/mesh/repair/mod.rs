@@ -35,16 +35,13 @@ use mesh_protocol::mesh_types::CMD_NOTIFY_MESH_PAIR_END;
 use mesh_protocol::packet_types::{Packet, PacketAttCmd, PacketAttValue, PacketL2capHead};
 use tlsr8266_hal::common::sync::CriticalSectionMutex;
 use tlsr8266_hal::mcu::clock::{clock_time, sleep_us};
-use tlsr8266_radio::mesh_ll::node_status::mesh_node_table_init;
 use tlsr8266_radio::mesh_ll::packet_processing::{is_add_packet_buf_ready, rf_link_add_tx_packet};
 use tlsr8266_radio::rf::drv_8266::{rf_clear_rx_irq, rf_set_ble_access_code};
-use tlsr8266_radio::{
-    dev_addr_validation_pending, device_address, is_ble_connected, radio_config,
-    take_dev_addr_validation_pending,
-};
+use tlsr8266_radio::{is_ble_connected, radio_config};
 
 use crate::api::{CredentialChange, PairingEvent, PairingPhase, Product};
 use crate::coex::PlatformRadio;
+use crate::mesh::addressing::{device_address, take_validation_pending, validation_pending};
 use crate::mesh::events;
 use crate::mesh::pairing::{
     apply_new_mesh_credentials, is_mesh_pair_enabled, pair_credentials_snapshot,
@@ -153,7 +150,7 @@ pub fn mesh_pair_init() {
 pub fn mesh_pair_proc_effect<P: Product>() {
     let action = {
         let pair = MESH_PAIR.lock();
-        pair.effect_action(clock_time(), dev_addr_validation_pending())
+        pair.effect_action(clock_time(), validation_pending())
     };
 
     let Some(action) = action else {
@@ -186,7 +183,7 @@ pub fn mesh_pair_proc_effect<P: Product>() {
 /// address is accepted. Consumes the validation flag, allowing mesh credentials
 /// to be saved.
 pub fn mesh_device_address_validation_completed() {
-    take_dev_addr_validation_pending(); // validation completed successfully
+    take_validation_pending(); // validation completed successfully
     if is_mesh_pair_enabled() {
         // The record write itself is the persistence module's.
         mark_device_address_validated();
@@ -319,7 +316,7 @@ fn reload_saved_key<P: Product>() {
     pair_load_key(); // flash read: MESH_PAIR is not held
     MESH_PAIR.lock().default_mesh_time_ref = 0;
 
-    mesh_node_table_init();
+    crate::mesh::node::init_table();
     events::emit::<P>(PairingEvent::CredentialsChanged(CredentialChange::Reloaded));
     safe_effect_new_mesh_finish();
 }

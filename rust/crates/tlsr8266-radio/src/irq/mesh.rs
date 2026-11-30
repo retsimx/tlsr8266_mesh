@@ -1,87 +1,28 @@
-//! # Mesh Networking Module
+//! # Mesh listen timing
 //!
-//! This module handles mesh network communication, node status reporting,
-//! and mesh listening operations for the TLSR8266-based mesh lighting system.
-//!
-//! ## Key Responsibilities:
-//! - Mesh node status collection and reporting
-//! - Mesh listening and discovery operations
-//! - Mesh network state management
-//! - Online status broadcasting
+//! This module owns the RF-side mesh listen schedule: it configures the
+//! transceiver for the mesh channels and re-arms the listen tick. Node status,
+//! liveness, status broadcasting and the bridge countdown live in
+//! `tlsr8266-platform::mesh`; the radio only offers the slot through the
+//! coexistence hooks.
+
+use core::sync::atomic::AtomicU32;
 
 use crate::ble::connection::BLE_PERIPHERAL_LINK_STATE;
 use crate::ble::flash_config::SYS_CHN_LISTEN;
-use crate::ble::status::app_bridge_cmd_handle;
 use crate::coex::RadioCoexistence;
-use crate::mesh_ll::node_status::{
-    MESH_DEVICE_ONLINE_STATUS, MESH_LISTEN_CYCLE_COUNT, MESH_LISTEN_INTERVAL_US, MESH_NODE_MASK,
-    MESH_NODE_REPORT_ENABLE, MESH_NODE_ST,
-};
+use crate::irq::advertisement::{MESH_DEVICE_ONLINE_STATUS, MESH_LISTEN_CYCLE_COUNT};
 use crate::rf::drv_8266::*;
 use crate::rf::drv_8266::{BLE_ADVERTISING_ENABLED, CURRENT_RF_STATE};
 use crate::types::{
     RfOperationState, ADV_INTERVAL2LISTEN_INTERVAL, ONLINE_STATUS_INTERVAL2LISTEN_INTERVAL,
 };
-use mesh_protocol::mesh_types::{is_online, MESH_NODE_ST_VAL_LEN};
 use tlsr8266_hal::common::sync::SimplifyLS;
 use tlsr8266_hal::mcu::clock::CLOCK_SYS_CLOCK_1US;
 use tlsr8266_pac::*;
 
-/// Reports mesh node status information for transmission to the BLE master.
-///
-/// This function collects status information from mesh nodes that have pending updates
-/// and formats them for transmission. It uses a bitmask to track which nodes have
-/// status changes that need to be reported.
-///
-/// ## Parameters:
-/// - `params`: Output buffer to store the formatted status data
-/// - `len`: Maximum number of node statuses to include in this report
-///
-/// ## Returns:
-/// Number of node statuses actually written to the params buffer
-///
-/// ## Mesh Network Context:
-/// - Each mesh node has a status structure containing state information
-/// - A bitmask tracks which nodes have pending status updates
-/// - Status reports are sent in chunks to avoid packet size limits
-/// - Offline nodes (miss == 0) have their sequence numbers cleared
-///
-/// ## Buffer Management:
-/// - The node mask and table are read under a critical-section mutex
-/// - Each processed status bit is cleared so it isn't reported again
-/// - Stops once `len` statuses have been written; remaining bits are
-///   left for the next call
-pub fn mesh_node_report_status(params: &mut [u8], len: usize) -> usize {
-    if !MESH_NODE_REPORT_ENABLE.get() {
-        return 0;
-    }
-
-    params[..MESH_NODE_ST_VAL_LEN * len].fill(0);
-
-    let mut mask = MESH_NODE_MASK.lock();
-    let nodes = MESH_NODE_ST.lock();
-
-    let mut written = 0;
-    for (idx, node) in nodes.iter().enumerate() {
-        if written == len {
-            break;
-        }
-        let word = idx >> 5;
-        let bit = 1u32 << (idx & 0x1f);
-        if mask[word] & bit == 0 {
-            continue;
-        }
-        mask[word] &= !bit;
-
-        let slot = &mut params[written * MESH_NODE_ST_VAL_LEN..][..MESH_NODE_ST_VAL_LEN];
-        slot.copy_from_slice(bytemuck::bytes_of(&node.val));
-        if !is_online(node) {
-            slot[1] = 0;
-        }
-        written += 1;
-    }
-    written
-}
+/// Mesh listen interval in system-clock microseconds.
+pub(crate) static MESH_LISTEN_INTERVAL_US: AtomicU32 = AtomicU32::new(100_000);
 
 /// Configures the RF transceiver to listen for mesh network packets.
 ///
@@ -153,7 +94,7 @@ pub fn handle_mesh_listening_state<C: RadioCoexistence>() {
 
     // Process any pending bridge commands that may have been received
     // This handles mesh network control messages
-    app_bridge_cmd_handle::<C>(read_reg_system_tick());
+    C::on_bridge_slot(read_reg_system_tick());
 
     // Configure the radio to listen for mesh packets
     configure_rf_for_mesh_listening::<C>();
@@ -218,18 +159,12 @@ mod tests {
         BlePeripheralLinkState, RfOperationState, ADV_INTERVAL2LISTEN_INTERVAL,
         ONLINE_STATUS_INTERVAL2LISTEN_INTERVAL,
     };
-    use mesh_protocol::mesh_types::{
-        MeshNodeStT, MeshNodeStValT, MESH_NODE_ST_PAR_LEN, MESH_NODE_ST_VAL_LEN,
-    };
     use tlsr8266_hal::mcu::clock::CLOCK_SYS_CLOCK_1US;
 
     use tlsr8266_pac::fake_mmio::FakeMmio;
     use tlsr8266_pac::{
         write_reg_rnd_number, write_reg_system_tick, write_reg_system_tick_irq, REG_BASE_ADDR,
     };
-
-    use crate::ble::connection::SLAVE_DATA_VALID;
-    use crate::ble::status::SLAVE_READ_STATUS_BUSY;
 
     /// Datasheet offsets of the registers this module drives.
     const REG_RF_ACCESS_CODE: u32 = 0x408;
@@ -268,21 +203,12 @@ mod tests {
         FakeMmio::clear_writes();
     }
 
-    /// Arm one pending bridge command so the real `app_bridge_cmd_handle` has
-    /// work to do. The status reader is busy, so the single countdown step the
-    /// handler takes queues nothing.
-    fn arm_bridge_command_countdown() {
-        SLAVE_DATA_VALID.set(2);
-        SLAVE_READ_STATUS_BUSY.set(1);
-    }
-
-    /// Assert the real bridge-command handler consumed exactly one countdown
-    /// step. Two calls would have taken the count to zero.
+    /// The platform bridge-countdown hook ran exactly once.
     fn assert_bridge_command_handled_once() {
         assert_eq!(
-            SLAVE_DATA_VALID.get(),
+            crate::coex::TestRadioCoexistence::bridge_slots(),
             1,
-            "app_bridge_cmd_handle should step the countdown exactly once"
+            "the radio must hand exactly one bridge slot to the platform"
         );
     }
 
@@ -333,303 +259,11 @@ mod tests {
         BLE_ADVERTISING_ENABLED.set(false);
         BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Disconnected);
         MESH_DEVICE_ONLINE_STATUS.set(false);
-        MESH_NODE_REPORT_ENABLE.set(false);
         MESH_LISTEN_CYCLE_COUNT.set(0);
         MESH_LISTEN_INTERVAL_US.set(100000); // 100ms default
+        crate::coex::TestRadioCoexistence::reset();
         STUB_ACCESS_CODE.set(0x12345678);
-        // No bridge command may be pending: `app_bridge_cmd_handle` runs for
-        // real here and its own behaviour is covered in status_management.
-        SLAVE_DATA_VALID.set(0);
         *CURRENT_RF_STATE.lock() = RfOperationState::MeshListening;
-
-        // Reset mesh node structures
-        let mut mesh_node_mask = MESH_NODE_MASK.lock();
-        for i in 0..mesh_node_mask.len() {
-            mesh_node_mask[i] = 0;
-        }
-
-        let mut mesh_node_st = MESH_NODE_ST.lock();
-        for i in 0..mesh_node_st.len() {
-            mesh_node_st[i] = MeshNodeStT {
-                miss: 0,
-                val: MeshNodeStValT {
-                    dev_adr: 0,
-                    sn: 0,
-                    par: [0; MESH_NODE_ST_PAR_LEN],
-                },
-            };
-        }
-    }
-
-    /// Helper function to set up a mesh node with status data
-    fn setup_mesh_node(idx: usize, dev_adr: u8, sn: u8, miss: u8, par: [u8; MESH_NODE_ST_PAR_LEN]) {
-        let mut mesh_node_mask = MESH_NODE_MASK.lock();
-        let mut mesh_node_st = MESH_NODE_ST.lock();
-
-        // Set the bit in the mask to indicate this node has pending status
-        let mask_index = idx / 32;
-        let mask_bit = idx % 32;
-        mesh_node_mask[mask_index] |= 1 << mask_bit;
-
-        // Set the node status data
-        mesh_node_st[idx] = MeshNodeStT {
-            miss,
-            val: MeshNodeStValT { dev_adr, sn, par },
-        };
-    }
-
-    // ================================================================================
-    // Tests for mesh_node_report_status function
-    // ================================================================================
-
-    /// Tests mesh node status reporting when reporting is disabled.
-    ///
-    /// Verifies that when MESH_NODE_REPORT_ENABLE is false:
-    /// - The function returns 0 immediately
-    /// - No mesh node data is processed
-    /// - The output buffer remains unchanged
-    #[test]
-    fn test_mesh_node_report_status_disabled() {
-        // Reset state for clean test
-        reset_global_state();
-
-        // Setup: Reporting disabled
-        MESH_NODE_REPORT_ENABLE.set(false);
-
-        // Setup some mock nodes that would normally be reported
-        setup_mesh_node(0, 0x01, 0x10, 1, [0xAA, 0xBB]);
-        setup_mesh_node(1, 0x02, 0x20, 1, [0xCC, 0xDD]);
-
-        // Prepare output buffer
-        let mut params = [0xFF; 20]; // Initialize with non-zero to verify no changes
-
-        // Execute function
-        let result = mesh_node_report_status(&mut params, 2);
-
-        // Verify no statuses were reported
-        assert_eq!(result, 0, "Should return 0 when reporting is disabled");
-
-        // Verify output buffer was not modified (still all 0xFF)
-        assert_eq!(
-            params, [0xFF; 20],
-            "Output buffer should remain unchanged when reporting is disabled"
-        );
-    }
-
-    /// Tests mesh node status reporting with no pending statuses.
-    ///
-    /// Verifies that when no nodes have pending status updates:
-    /// - The function returns 0
-    /// - The output buffer is cleared but no data is written
-    #[test]
-    fn test_mesh_node_report_status_no_pending() {
-        // Reset state for clean test
-        reset_global_state();
-
-        // Setup: Reporting enabled but no pending statuses
-        MESH_NODE_REPORT_ENABLE.set(true);
-
-        // Prepare output buffer
-        let mut params = [0xFF; 20];
-
-        // Execute function
-        let result = mesh_node_report_status(&mut params, 5);
-
-        // Verify no statuses were reported
-        assert_eq!(
-            result, 0,
-            "Should return 0 when no nodes have pending status"
-        );
-
-        // Verify output buffer was cleared (first MESH_NODE_ST_VAL_LEN * len bytes should be 0)
-        let expected_clear_bytes = MESH_NODE_ST_VAL_LEN * 5;
-        assert_eq!(
-            &params[0..expected_clear_bytes],
-            &vec![0u8; expected_clear_bytes][..],
-            "Output buffer should be cleared when no statuses are pending"
-        );
-    }
-
-    /// Tests mesh node status reporting with single online node.
-    ///
-    /// Verifies proper status reporting for one node:
-    /// - Correct data is copied to output buffer
-    /// - Mask bit is cleared after reporting
-    /// - Function returns correct count
-    #[test]
-    fn test_mesh_node_report_status_single_online_node() {
-        // Reset state for clean test
-        reset_global_state();
-
-        // Setup: Reporting enabled with one online node
-        MESH_NODE_REPORT_ENABLE.set(true);
-        setup_mesh_node(0, 0x01, 0x10, 1, [0xAA, 0xBB]); // miss > 0 = online
-
-        // Prepare output buffer
-        let mut params = [0xFF; 20];
-
-        // Execute function
-        let result = mesh_node_report_status(&mut params, 5);
-
-        // Verify one status was reported
-        assert_eq!(result, 1, "Should return 1 for one reported node");
-
-        // Verify the reported data matches the node data
-        assert_eq!(params[0], 0x01, "Device address should match");
-        assert_eq!(params[1], 0x10, "Sequence number should match");
-        assert_eq!(params[2], 0xAA, "Parameter 0 should match");
-        assert_eq!(params[3], 0xBB, "Parameter 1 should match");
-
-        // Verify the mask bit was cleared (no longer pending)
-        let mesh_node_mask = MESH_NODE_MASK.lock();
-        assert_eq!(
-            mesh_node_mask[0] & 1,
-            0,
-            "Mask bit should be cleared after reporting"
-        );
-    }
-
-    /// Tests mesh node status reporting with single offline node.
-    ///
-    /// Verifies special handling for offline nodes:
-    /// - Sequence number is set to 0 for offline nodes (tick == 0)
-    /// - Other data is copied correctly
-    /// - Mask bit is cleared after reporting
-    #[test]
-    fn test_mesh_node_report_status_single_offline_node() {
-        // Reset state for clean test
-        reset_global_state();
-
-        // Setup: Reporting enabled with one offline node
-        MESH_NODE_REPORT_ENABLE.set(true);
-        setup_mesh_node(2, 0x03, 0x30, 0, [0xCC, 0xDD]); // miss == 0 = offline
-
-        // Prepare output buffer
-        let mut params = [0xFF; 20];
-
-        // Execute function
-        let result = mesh_node_report_status(&mut params, 5);
-
-        // Verify one status was reported
-        assert_eq!(result, 1, "Should return 1 for one reported node");
-
-        // Verify the reported data - sequence number should be forced to 0 for offline nodes
-        assert_eq!(params[0], 0x03, "Device address should match");
-        assert_eq!(
-            params[1], 0x00,
-            "Sequence number should be 0 for offline node"
-        );
-        assert_eq!(params[2], 0xCC, "Parameter 0 should match");
-        assert_eq!(params[3], 0xDD, "Parameter 1 should match");
-
-        // Verify the mask bit was cleared
-        let mesh_node_mask = MESH_NODE_MASK.lock();
-        assert_eq!(
-            mesh_node_mask[0] & (1 << 2),
-            0,
-            "Mask bit should be cleared after reporting"
-        );
-    }
-
-    /// Tests mesh node status reporting with multiple nodes.
-    ///
-    /// Verifies batch processing of multiple node statuses:
-    /// - Multiple nodes are processed in order
-    /// - Each gets correct data in the output buffer
-    /// - All mask bits are cleared
-    /// - Function returns correct total count
-    #[test]
-    fn test_mesh_node_report_status_multiple_nodes() {
-        // Reset state for clean test
-        reset_global_state();
-
-        // Setup: Reporting enabled with multiple nodes
-        MESH_NODE_REPORT_ENABLE.set(true);
-        setup_mesh_node(0, 0x01, 0x10, 1, [0xAA, 0xBB]);
-        setup_mesh_node(1, 0x02, 0x20, 1, [0xCC, 0xDD]);
-        setup_mesh_node(3, 0x04, 0x40, 0, [0xEE, 0xFF]); // offline node
-
-        // Prepare output buffer
-        let mut params = [0x00; 20];
-
-        // Execute function
-        let result = mesh_node_report_status(&mut params, 5);
-
-        // Verify three statuses were reported
-        assert_eq!(result, 3, "Should return 3 for three reported nodes");
-
-        // Verify first node data
-        assert_eq!(params[0], 0x01, "First node device address should match");
-        assert_eq!(params[1], 0x10, "First node sequence number should match");
-        assert_eq!(params[2], 0xAA, "First node parameter 0 should match");
-        assert_eq!(params[3], 0xBB, "First node parameter 1 should match");
-
-        // Verify second node data
-        assert_eq!(params[4], 0x02, "Second node device address should match");
-        assert_eq!(params[5], 0x20, "Second node sequence number should match");
-        assert_eq!(params[6], 0xCC, "Second node parameter 0 should match");
-        assert_eq!(params[7], 0xDD, "Second node parameter 1 should match");
-
-        // Verify third node data (offline node with sn forced to 0)
-        assert_eq!(params[8], 0x04, "Third node device address should match");
-        assert_eq!(
-            params[9], 0x00,
-            "Third node sequence number should be 0 for offline"
-        );
-        assert_eq!(params[10], 0xEE, "Third node parameter 0 should match");
-        assert_eq!(params[11], 0xFF, "Third node parameter 1 should match");
-
-        // Verify all mask bits were cleared
-        let mesh_node_mask = MESH_NODE_MASK.lock();
-        assert_eq!(
-            mesh_node_mask[0] & 0b1011,
-            0,
-            "All reported node mask bits should be cleared"
-        );
-    }
-
-    /// Tests mesh node status reporting with buffer size limit.
-    ///
-    /// Verifies that reporting respects buffer size limits:
-    /// - Only processes up to the specified limit
-    /// - Remaining nodes stay pending for next call
-    /// - Function returns correct count of processed nodes
-    #[test]
-    fn test_mesh_node_report_status_buffer_limit() {
-        // Reset state for clean test
-        reset_global_state();
-
-        // Setup: Reporting enabled with more nodes than buffer can hold
-        MESH_NODE_REPORT_ENABLE.set(true);
-        setup_mesh_node(0, 0x01, 0x10, 1, [0xAA, 0xBB]);
-        setup_mesh_node(1, 0x02, 0x20, 1, [0xCC, 0xDD]);
-        setup_mesh_node(2, 0x03, 0x30, 1, [0xEE, 0xFF]);
-
-        // Prepare small output buffer (only room for 2 nodes)
-        let mut params = [0x00; 8]; // 2 nodes * 4 bytes each
-
-        // Execute function with limit of 2 nodes
-        let result = mesh_node_report_status(&mut params, 2);
-
-        // Verify only 2 statuses were reported
-        assert_eq!(result, 2, "Should return 2 when limited by buffer size");
-
-        // Verify first two nodes were processed
-        assert_eq!(params[0], 0x01, "First node should be processed");
-        assert_eq!(params[4], 0x02, "Second node should be processed");
-
-        // Verify third node is still pending (mask bit not cleared)
-        let mesh_node_mask = MESH_NODE_MASK.lock();
-        assert_eq!(
-            mesh_node_mask[0] & (1 << 2),
-            1 << 2,
-            "Third node should still be pending"
-        );
-        assert_eq!(
-            mesh_node_mask[0] & 0b11,
-            0,
-            "First two nodes should be cleared"
-        );
     }
 
     // ================================================================================
@@ -730,7 +364,6 @@ mod tests {
 
         // Setup: Advertising enabled, entered at tick 10000
         seed_registers(10000, 100000, 0);
-        arm_bridge_command_countdown();
         BLE_ADVERTISING_ENABLED.set(true);
         MESH_LISTEN_INTERVAL_US.set(50000); // 50ms
 
@@ -781,7 +414,6 @@ mod tests {
 
         // Setup: No immediate advertising, but conditions for periodic advertising
         seed_registers(20000, 100000, 0x1234);
-        arm_bridge_command_countdown();
         BLE_ADVERTISING_ENABLED.set(false);
         MESH_DEVICE_ONLINE_STATUS.set(false);
         MESH_LISTEN_CYCLE_COUNT.set(ADV_INTERVAL2LISTEN_INTERVAL as u32 - 1); // Should trigger advertising
@@ -830,7 +462,6 @@ mod tests {
 
         // Setup: Conditions for continuing to listen
         seed_registers(30000, 50000, 0x1234);
-        arm_bridge_command_countdown();
         BLE_ADVERTISING_ENABLED.set(false);
         MESH_DEVICE_ONLINE_STATUS.set(false);
         MESH_LISTEN_CYCLE_COUNT.set(1); // Will not trigger advertising or online status
@@ -895,7 +526,6 @@ mod tests {
 
         // Setup: Custom listen interval, entered at tick 15000
         seed_registers(15000, 60000, 0x5678);
-        arm_bridge_command_countdown();
         MESH_LISTEN_INTERVAL_US.set(75000); // 75ms
         BLE_ADVERTISING_ENABLED.set(false);
         MESH_DEVICE_ONLINE_STATUS.set(false);
@@ -942,7 +572,6 @@ mod tests {
         // ADV_INTERVAL2LISTEN_INTERVAL = 4, ONLINE_STATUS_INTERVAL2LISTEN_INTERVAL = 8
         // So cycle count 7 will not trigger either (7 % 4 != 0, 7 % 8 != 0)
         seed_registers(40000, 70000, 0x9abc);
-        arm_bridge_command_countdown();
         MESH_LISTEN_CYCLE_COUNT.set(7);
         BLE_ADVERTISING_ENABLED.set(false);
         MESH_DEVICE_ONLINE_STATUS.set(false);
@@ -1001,7 +630,6 @@ mod tests {
         // Setup: Online status is already scheduled (this is the key difference)
         // This will cause the if statement at line 203 to be false
         seed_registers(45000, 80000, 0xdef0);
-        arm_bridge_command_countdown();
         MESH_DEVICE_ONLINE_STATUS.set(true);
         BLE_ADVERTISING_ENABLED.set(false);
         MESH_LISTEN_CYCLE_COUNT.set(5); // Arbitrary value

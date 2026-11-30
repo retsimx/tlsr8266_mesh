@@ -6,7 +6,9 @@
 
 use super::*;
 use crate::api::PlatformEvent;
+use crate::mesh::addressing::{set_device_address, set_validation_pending, validation_pending};
 use crate::mesh::persistence::PAIR_CONFIG_VALID_FLAG;
+use crate::mesh::queues;
 use crate::mesh::security::set_current_access_code;
 use crate::ota::test_product::{take_events, TestProduct};
 use crate::{
@@ -19,12 +21,8 @@ use tlsr8266_hal::common::sync::CriticalSectionMutexGuard;
 use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
 use tlsr8266_hal::mcu::clock::{fake_clock, CLOCK_SYS_CLOCK_1US};
 use tlsr8266_radio::host_mmio::{FakeMmio, FLD_RF_IRQ_MASK, REG_BASE_ADDR};
-use tlsr8266_radio::queues;
 use tlsr8266_radio::types::{INTERNAL_PAR_RETRANSMIT_COUNT, INTERNAL_PAR_SEND_ACK};
-use tlsr8266_radio::{
-    access_code, flash_config_index, set_ble_connected, set_dev_addr_validation_pending,
-    set_device_address, set_flash_config_index,
-};
+use tlsr8266_radio::{access_code, flash_config_index, set_ble_connected, set_flash_config_index};
 
 /// Flash base of the pairing sector in the factory radio configuration.
 const PAIRING_BASE: u32 = 0x77000;
@@ -266,7 +264,7 @@ fn test_mesh_pair_init_seeds_credentials_and_flag() {
 fn test_mesh_pair_proc_effect_with_effect_new_mesh() {
     // Setup
     reset_for_test();
-    set_dev_addr_validation_pending(false);
+    set_validation_pending(false);
     set_mesh_pair_enabled(false);
     set_current_access_code(0x12345678);
     set_ble_connected(true);
@@ -319,7 +317,7 @@ fn test_mesh_pair_proc_effect_with_effect_new_mesh() {
 fn test_mesh_pair_proc_effect_with_delay_exceeded() {
     // Setup
     reset_for_test();
-    set_dev_addr_validation_pending(false);
+    set_validation_pending(false);
     set_mesh_pair_enabled(false);
     set_current_access_code(0x12345678);
     set_ble_connected(true);
@@ -386,7 +384,7 @@ fn test_mesh_device_address_validation_completed_pair_enabled() {
     // Setup
     reset_fakes();
     reset_for_test();
-    set_dev_addr_validation_pending(true);
+    set_validation_pending(true);
     set_mesh_pair_enabled(true);
     set_flash_config_index(10);
 
@@ -394,7 +392,7 @@ fn test_mesh_device_address_validation_completed_pair_enabled() {
     mesh_device_address_validation_completed();
 
     // Verify: the validation flag byte in the stored header is cleared.
-    assert!(!dev_addr_validation_pending());
+    assert!(!validation_pending());
     let addr = (PAIRING_BASE as i32 + 10 + 1) as u32;
     let mut cleared = [0xFFu8; 1];
     FakeFlash::read_slice(addr, &mut cleared);
@@ -409,14 +407,14 @@ fn test_mesh_device_address_validation_completed_pair_enabled() {
 fn test_mesh_device_address_validation_completed_pair_disabled() {
     // Setup
     reset_for_test();
-    set_dev_addr_validation_pending(true);
+    set_validation_pending(true);
     set_mesh_pair_enabled(false);
 
     // Execute
     mesh_device_address_validation_completed();
 
     // Verify
-    assert!(!dev_addr_validation_pending());
+    assert!(!validation_pending());
 }
 
 // --- mesh_pair_cb Tests ---
@@ -770,7 +768,7 @@ fn test_safe_effect_new_mesh_finish() {
 fn test_save_effect_new_mesh_default_mesh_active() {
     // Setup
     reset_for_test();
-    set_dev_addr_validation_pending(false);
+    set_validation_pending(false);
     set_ble_connected(true);
     set_paired_login(true);
     set_device_address(0x0001);
@@ -819,7 +817,7 @@ fn test_save_effect_new_mesh_default_mesh_active() {
 fn test_save_effect_new_mesh_validation_pending() {
     // Setup
     reset_for_test();
-    set_dev_addr_validation_pending(true);
+    set_validation_pending(true);
     set_ble_connected(true);
     set_paired_login(true);
     set_device_address(0x0001);
@@ -848,7 +846,7 @@ fn test_save_effect_new_mesh_validation_pending() {
 fn test_save_effect_new_mesh_normal_save() {
     // Setup
     reset_for_test();
-    set_dev_addr_validation_pending(false);
+    set_validation_pending(false);
     set_ble_connected(true);
     set_paired_login(true);
     set_device_address(0x0001);
@@ -924,7 +922,7 @@ fn test_save_effect_new_mesh_normal_save() {
 fn test_save_effect_new_mesh_callback_runs_without_locks() {
     // Setup: the deterministic normal-save arm, with the probe hook.
     reset_for_test();
-    set_dev_addr_validation_pending(false);
+    set_validation_pending(false);
     set_ble_connected(true);
     set_paired_login(true);
     set_device_address(0x0001);
@@ -1023,7 +1021,7 @@ fn test_save_effect_new_mesh_callback_runs_without_locks() {
 fn test_save_effect_new_mesh_uses_the_mesh_ltk_for_the_immediate_effect() {
     // Setup
     reset_for_test();
-    set_dev_addr_validation_pending(false);
+    set_validation_pending(false);
     set_ble_connected(true);
     set_paired_login(true);
     set_device_address(0x0001);
@@ -1360,9 +1358,10 @@ fn test_mesh_pair_proc_broadcast_uses_the_machine_payload() {
 
     // Verify: the broadcast went to 0xFFFF with no retransmit and no ack,
     // and it carries the pairing command's first chunk.
-    let pkt = queues::MESH_RX_CHANNEL
+    let frame = queues::MESH_RX_CHANNEL
         .try_receive()
         .expect("the broadcast is queued for the receive side");
+    let pkt = frame.packet;
     let mesh = pkt.mesh();
     assert_eq!(mesh.dst_adr, 0xFFFF);
     assert_eq!(mesh.internal_par1[INTERNAL_PAR_RETRANSMIT_COUNT], 0);

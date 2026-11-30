@@ -8,14 +8,14 @@
 //! crates and the HAL, and nothing else: **it must never name the application
 //! layer** (`app`, `config`, `version`, `ota`, `uart`, `mesh`, `light`,
 //! `diagnostics`, `logging`). Everything the firmware owes the radio arrives
-//! through the [`callbacks`] and [`queues`] seams, installed once at boot by the
-//! composition root.
+//! through the [`queues`] seam, installed once at boot by the composition root,
+//! or through the [`RadioCoexistence`] hooks.
 //!
 //! Module map (normative, issue #72 / design 032 §3):
 //!
-//! - [`ble`] — link-layer connection, pairing, status and flash configuration
+//! - [`ble`] — link-layer connection, channel selection and flash configuration
 //! - [`gatt`] — the generic attribute server, ATT codec and profile model
-//! - [`mesh_ll`] — mesh node status, packet processing and advertisements
+//! - [`mesh_ll`] — mesh frame processing and advertisements
 //! - [`rf`] — the RF driver, its register tables and the register-level `rf_drv`
 //!   helpers
 //! - [`irq`] — the interrupt-facing state machines
@@ -32,14 +32,12 @@ pub mod ble {
     pub mod channel_selection;
     pub mod connection;
     pub mod flash_config;
-    pub mod status;
 }
 
 pub mod gatt;
 
 pub mod mesh_ll {
     pub mod adv;
-    pub mod node_status;
     pub mod packet_processing;
 }
 
@@ -48,7 +46,6 @@ pub mod rf {
     pub mod tables;
 }
 
-pub mod callbacks;
 pub mod coex;
 pub mod config;
 

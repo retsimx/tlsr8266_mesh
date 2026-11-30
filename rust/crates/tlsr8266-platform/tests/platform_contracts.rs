@@ -93,15 +93,14 @@ fn configuration_types_round_trip_their_fields() {
 }
 
 #[test]
-fn coexistence_placeholders_report_their_documented_defaults() {
-    // These are the F-5 placeholder answers. Pinning them means a later
-    // implementation has to change a failing test rather than silently altering
-    // what the radio is told.
+fn coexistence_reports_the_platform_identity_and_accepts_frames() {
+    // The radio reads the platform-owned identity: address, vendor id and the
+    // exact advertisement payload shapes the first advertisement carries.
     let identity = PlatformRadio::<FixtureProduct>::link_identity();
     assert_eq!(identity.device_address, 0);
-    assert_eq!(identity.vendor_id, 0);
-    assert_eq!(identity.adv_len, 0);
-    assert_eq!(identity.scan_rsp_len, 0);
+    assert_eq!(identity.vendor_id, 0x0211);
+    assert_eq!(identity.adv_len, 8);
+    assert_eq!(identity.scan_rsp_len, 31);
 
     let plan = PlatformRadio::<FixtureProduct>::auxiliary_rf();
     assert_eq!(plan.access_code, 0);
@@ -125,7 +124,7 @@ fn coexistence_placeholders_report_their_documented_defaults() {
     ));
     assert!(
         PlatformRadio::<FixtureProduct>::submit_aux_frame(frame).is_ok(),
-        "the placeholder accepts a frame without creating a shadow queue"
+        "a validated frame enters the one platform-owned mesh queue"
     );
     assert_eq!(
         PlatformRadio::<FixtureProduct>::on_link_event(LinkEvent::Connected),

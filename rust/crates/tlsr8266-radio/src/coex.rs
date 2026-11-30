@@ -176,6 +176,22 @@ pub trait RadioCoexistence: 'static {
     /// reply to a pair read). The radio queues it for transmission as is.
     fn poll_deferred_att() -> Option<AttTxPacket>;
 
+    /// The next status packet the platform owes the connected central, if any.
+    ///
+    /// The platform owns the status window and the BLE node-status report; it
+    /// implements this hook and the radio only transports the returned packet.
+    /// The default body keeps every test double unchanged.
+    fn poll_status_notification() -> Option<AttTxPacket> {
+        None
+    }
+
+    /// The radio reached a bridge-command slot.
+    ///
+    /// The platform owns the bridge countdown; the radio only supplies the tick
+    /// at which the bridged command arrived. The default body keeps every test
+    /// double unchanged.
+    fn on_bridge_slot(_tick: u32) {}
+
     /// Whether auxiliary RF reception may run right now.
     ///
     /// The policy lives in the platform; the radio only asks whether it may
@@ -208,6 +224,23 @@ pub trait RadioCoexistence: 'static {
     /// function `#[inline(never)]` so the ATT stack frame stays isolated from
     /// the non-ATT RF branch.
     fn handle_att(packet: &Packet) -> Option<Packet>;
+
+    /// The radio established a BLE connection with `interval_units` (1.25 ms
+    /// units). The platform updates its reporting cadence and clears its node
+    /// report mask. The default body keeps every test double unchanged.
+    fn on_connection_established(_interval_units: u16) {}
+
+    /// The radio reached a connected bridge transmit slot.
+    ///
+    /// The platform owns the online-status cadence and the bridge command
+    /// countdown; the radio only supplies the command timestamp it stored.
+    fn on_bridge_tx(_tick: u32) {}
+
+    /// Periodic status-read supervision.
+    ///
+    /// The platform owns the busy timestamp, so the radio hands it the current
+    /// tick and never reads platform state. The default body is a no-op.
+    fn service_status_timeout(_tick: u32) {}
 
     fn start_status_window() -> bool;
 
@@ -289,6 +322,19 @@ mod test_window {
     static TEST_LINK_DISCONNECTS: AtomicUsize = AtomicUsize::new(0);
     /// What `allow_aux_rx` reports; defaults to "allowed".
     static TEST_ALLOW_AUX_RX: AtomicBool = AtomicBool::new(true);
+    /// Whether `submit_aux_frame` reports a full ingress queue.
+    static TEST_SUBMIT_FULL: AtomicBool = AtomicBool::new(false);
+    /// Number of frames accepted by `submit_aux_frame`.
+    static TEST_SUBMITTED: AtomicUsize = AtomicUsize::new(0);
+    /// The last frame `submit_aux_frame` accepted.
+    static TEST_LAST_SUBMIT: CriticalSectionMutex<Option<RadioFrame>> =
+        CriticalSectionMutex::new(None);
+    /// Number of connected bridge slots handed to this stub.
+    static TEST_BRIDGE_SLOTS: AtomicUsize = AtomicUsize::new(0);
+    /// Connection interval units reported by `on_connection_established`.
+    static TEST_CONNECTION_INTERVAL: AtomicUsize = AtomicUsize::new(0);
+    /// Number of periodic status-read supervision calls.
+    static TEST_STATUS_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
     /// What `receive_window_override_us` reports; `0` means "no override".
     static TEST_RECEIVE_WINDOW_OVERRIDE_US: AtomicUsize = AtomicUsize::new(0);
     /// Verdicts the stub reports for `auth_aux_frame` / `auth_gatt_frame`,
@@ -397,6 +443,12 @@ mod test_window {
             TEST_CONNECTION_PLAN.store(0, core::sync::atomic::Ordering::Relaxed);
             TEST_LINK_DISCONNECTS.store(0, core::sync::atomic::Ordering::Relaxed);
             TEST_ALLOW_AUX_RX.store(true, core::sync::atomic::Ordering::Relaxed);
+            TEST_SUBMIT_FULL.store(false, core::sync::atomic::Ordering::Relaxed);
+            TEST_SUBMITTED.store(0, core::sync::atomic::Ordering::Relaxed);
+            *TEST_LAST_SUBMIT.lock() = None;
+            TEST_BRIDGE_SLOTS.store(0, core::sync::atomic::Ordering::Relaxed);
+            TEST_CONNECTION_INTERVAL.store(0, core::sync::atomic::Ordering::Relaxed);
+            TEST_STATUS_TIMEOUTS.store(0, core::sync::atomic::Ordering::Relaxed);
             TEST_RECEIVE_WINDOW_OVERRIDE_US.store(0, core::sync::atomic::Ordering::Relaxed);
             TEST_AUTH_AUX.store(0, core::sync::atomic::Ordering::Relaxed);
             TEST_AUTH_GATT.store(0, core::sync::atomic::Ordering::Relaxed);
@@ -417,36 +469,15 @@ mod test_window {
             });
         }
 
-        pub(crate) fn read_pointer() -> usize {
-            TEST_STATUS_READ.load(core::sync::atomic::Ordering::Relaxed)
-        }
-
-        pub(crate) fn write_pointer() -> usize {
-            TEST_STATUS_WRITE.load(core::sync::atomic::Ordering::Relaxed)
-        }
-
-        pub(crate) fn record_index() -> usize {
-            TEST_STATUS_RECORD_INDEX.load(core::sync::atomic::Ordering::Relaxed)
-        }
-
-        pub(crate) fn record_address(index: usize) -> u8 {
-            TEST_STATUS_RECORDS.lock()[index].adr[0]
-        }
-
+        /// Read pointers and record indices were asserted by the node-status
+        /// writer's tests; the platform owns that policy now, so only the two
+        /// setters the remaining radio tests drive are kept.
         pub(crate) fn set_read_pointer(index: usize) {
             TEST_STATUS_READ.store(index, core::sync::atomic::Ordering::Relaxed);
         }
 
         pub(crate) fn set_write_pointer(index: usize) {
             TEST_STATUS_WRITE.store(index, core::sync::atomic::Ordering::Relaxed);
-        }
-
-        pub(crate) fn set_record_index(index: usize) {
-            TEST_STATUS_RECORD_INDEX.store(index, core::sync::atomic::Ordering::Relaxed);
-        }
-
-        pub(crate) fn packet(index: usize) -> Packet {
-            TEST_STATUS_PACKETS.lock()[index]
         }
 
         /// How many link-layer disconnects the radio reported.
@@ -474,14 +505,6 @@ mod test_window {
             );
         }
 
-        /// Program the verdict `auth_gatt_frame` reports.
-        pub(crate) fn set_auth_gatt_for_test(auth: FrameAuth) {
-            TEST_AUTH_GATT.store(
-                frame_auth_to_test(auth),
-                core::sync::atomic::Ordering::Relaxed,
-            );
-        }
-
         /// How many times the radio called the given security method.
         pub(crate) fn security_calls(call: TestSecurityCall) -> usize {
             TEST_SECURITY_CALLS[call as usize].load(core::sync::atomic::Ordering::Relaxed)
@@ -497,18 +520,47 @@ mod test_window {
             };
             TEST_CONNECTION_PLAN.store(encoded, core::sync::atomic::Ordering::Relaxed);
         }
+
+        /// Report a full ingress queue from the next `submit_aux_frame` call.
+        pub(crate) fn set_submit_full_for_test(full: bool) {
+            TEST_SUBMIT_FULL.store(full, core::sync::atomic::Ordering::Relaxed);
+        }
+
+        /// How many frames `submit_aux_frame` accepted.
+        pub(crate) fn submitted_count() -> usize {
+            TEST_SUBMITTED.load(core::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// The last frame `submit_aux_frame` accepted.
+        pub(crate) fn last_submitted() -> Option<RadioFrame> {
+            *TEST_LAST_SUBMIT.lock()
+        }
+
+        /// How many connected bridge slots the radio handed over.
+        pub(crate) fn bridge_slots() -> usize {
+            TEST_BRIDGE_SLOTS.load(core::sync::atomic::Ordering::Relaxed)
+        }
     }
 
     impl RadioCoexistence for TestRadioCoexistence {
         fn link_identity() -> LinkIdentity {
             LinkIdentity {
-                mac: [0; 6],
-                device_address: 0,
-                vendor_id: 0,
+                mac: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+                device_address: 0x2211,
+                vendor_id: 0x0211,
                 adv_payload: [0; 31],
                 adv_len: 0,
-                scan_rsp_payload: [0; 31],
-                scan_rsp_len: 0,
+                scan_rsp_payload: {
+                    let mut payload = [0u8; 31];
+                    payload[0..2].copy_from_slice(&0x0211u16.to_le_bytes());
+                    payload[2..4].copy_from_slice(&0x0211u16.to_le_bytes());
+                    payload[4..8].copy_from_slice(&0x44332211u32.to_le_bytes());
+                    payload[8..10].copy_from_slice(&0x1234u16.to_le_bytes());
+                    payload[10] = 0x01;
+                    payload[11..13].copy_from_slice(&0x2211u16.to_le_bytes());
+                    payload
+                },
+                scan_rsp_len: 31,
             }
         }
 
@@ -523,7 +575,12 @@ mod test_window {
             RadioAction::Continue
         }
 
-        fn submit_aux_frame(_frame: RadioFrame) -> Result<(), QueueFull> {
+        fn submit_aux_frame(frame: RadioFrame) -> Result<(), QueueFull> {
+            if TEST_SUBMIT_FULL.load(core::sync::atomic::Ordering::Relaxed) {
+                return Err(QueueFull { dropped_total: 1 });
+            }
+            *TEST_LAST_SUBMIT.lock() = Some(frame);
+            TEST_SUBMITTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
 
@@ -548,6 +605,25 @@ mod test_window {
 
         fn on_post_advertisement(_slot: AdvertisementSlot) -> RadioAction {
             RadioAction::Continue
+        }
+
+        fn on_connection_established(interval_units: u16) {
+            TEST_CONNECTION_INTERVAL.store(
+                interval_units as usize,
+                core::sync::atomic::Ordering::Relaxed,
+            );
+        }
+
+        fn on_bridge_slot(_tick: u32) {
+            TEST_BRIDGE_SLOTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn on_bridge_tx(_tick: u32) {
+            TEST_BRIDGE_SLOTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn service_status_timeout(_tick: u32) {
+            TEST_STATUS_TIMEOUTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
 
         fn poll_deferred_att() -> Option<AttTxPacket> {

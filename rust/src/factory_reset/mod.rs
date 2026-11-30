@@ -113,41 +113,6 @@ pub enum ResetAction {
     FactoryResetAndReboot,
 }
 
-/// Why the device is being removed from its mesh.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KickoutReason {
-    /// Device is being removed from its current mesh network.
-    OutOfMesh = 0,
-    /// Device has a default name that needs to be changed.
-    DefaultName = 1,
-    /// Maximum mode value (used for bounds checking).
-    ModeMax = 2,
-}
-
-impl TryFrom<u32> for KickoutReason {
-    type Error = ();
-
-    /// Convert the wire value from `LGT_CMD_KICK_OUT`; anything else fails.
-    fn try_from(v: u32) -> Result<Self, Self::Error> {
-        match v {
-            x if x == KickoutReason::OutOfMesh as u32 => Ok(KickoutReason::OutOfMesh),
-            x if x == KickoutReason::DefaultName as u32 => Ok(KickoutReason::DefaultName),
-            x if x == KickoutReason::ModeMax as u32 => Ok(KickoutReason::ModeMax),
-            _ => Err(()),
-        }
-    }
-}
-
-/// What the caller must do after [`plan_kick_out`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KickoutAction {
-    /// Erase the configuration and reboot; nothing needs re-writing.
-    ErasePairingAndReboot,
-    /// Erase first, then re-write the out-of-mesh pairing credentials, then
-    /// reboot.
-    WriteOutOfMeshCredentialsAndReboot,
-}
-
 /// Read one byte of flash through the HAL.
 ///
 /// The HAL routes this to `FakeFlash` in host tests, so the module needs no
@@ -435,14 +400,6 @@ pub fn check_timing_step() -> ResetAction {
     }
 
     ResetAction::None
-}
-
-/// Decide what a kick-out reason needs. Pure: the caller erases and reboots.
-pub fn plan_kick_out(reason: KickoutReason) -> KickoutAction {
-    match reason {
-        KickoutReason::OutOfMesh => KickoutAction::WriteOutOfMeshCredentialsAndReboot,
-        KickoutReason::DefaultName | KickoutReason::ModeMax => KickoutAction::ErasePairingAndReboot,
-    }
 }
 
 /// Erase every configuration sector, preserving the MAC sector.
@@ -1294,52 +1251,6 @@ mod tests {
             FakeFlash::erase_count(CFG_SECTOR_ADR_MAC_CODE),
             0,
             "the MAC sector is preserved"
-        );
-    }
-
-    /// `KickoutReason` round-trips the wire values and rejects the rest.
-    #[test]
-    fn test_kickout_reason_try_from() {
-        assert_eq!(KickoutReason::try_from(0), Ok(KickoutReason::OutOfMesh));
-        assert_eq!(KickoutReason::try_from(1), Ok(KickoutReason::DefaultName));
-        assert_eq!(KickoutReason::try_from(2), Ok(KickoutReason::ModeMax));
-
-        assert_eq!(KickoutReason::try_from(3), Err(()));
-        assert_eq!(KickoutReason::try_from(255), Err(()));
-        assert_eq!(KickoutReason::try_from(u32::MAX), Err(()));
-    }
-
-    /// Only `OutOfMesh` needs the credentials re-written.
-    #[test]
-    fn test_plan_kick_out_reasons() {
-        assert_eq!(
-            plan_kick_out(KickoutReason::OutOfMesh),
-            KickoutAction::WriteOutOfMeshCredentialsAndReboot
-        );
-        assert_eq!(
-            plan_kick_out(KickoutReason::DefaultName),
-            KickoutAction::ErasePairingAndReboot
-        );
-        assert_eq!(
-            plan_kick_out(KickoutReason::ModeMax),
-            KickoutAction::ErasePairingAndReboot
-        );
-
-        // A plain erase leaves the pairing sector blank: no credentials are
-        // written for a non-OutOfMesh kick-out.
-        reset_fakes();
-        FACTORY_RESET_STATE.flash_address_index.set(0);
-        assert_eq!(
-            plan_kick_out(KickoutReason::DefaultName),
-            KickoutAction::ErasePairingAndReboot
-        );
-        erase_config_sectors();
-        assert_eq!(FakeFlash::erase_count(FLASH_ADR_PAIRING), 1);
-        let mut flags = [0u8; 16];
-        FakeFlash::read_slice(FLASH_ADR_PAIRING, &mut flags);
-        assert_eq!(
-            flags, [0xFF; 16],
-            "no pairing data may be written for a plain erase"
         );
     }
 

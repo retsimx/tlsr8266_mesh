@@ -529,7 +529,6 @@ fn task_macro_expands_concrete_wrappers_for_both_products() {
     let _ = core::any::type_name_of_val(&dummy_sensor_tasks::mesh_rx);
     let _ = core::any::type_name_of_val(&dummy_sensor_tasks::heartbeat);
 
-    let _ = core::any::type_name_of_val(&tasks::platform_mesh_rx_loop::<DummySwitch>);
     let _ = core::any::type_name_of_val(&tasks::platform_heartbeat_loop::<DummySensor>);
 }
 

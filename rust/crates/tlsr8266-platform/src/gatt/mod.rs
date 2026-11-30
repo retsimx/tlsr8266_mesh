@@ -17,9 +17,6 @@ use core::marker::PhantomData;
 use crate::api::Product;
 use crate::coex::PlatformRadio;
 use legacy_telink::legacy_attrs;
-use tlsr8266_radio::mesh_ll::node_status::{
-    mesh_report_status_enable, mesh_report_status_enable_mask,
-};
 use tlsr8266_radio::rf::drv_8266::rf_link_slave_data_write_payload;
 use tlsr8266_radio::{
     AttError, CompiledAttr, GattBackend, GattReadKind, GattReadOutcome, GattReadRequest,
@@ -128,10 +125,10 @@ fn mesh_status_write<P: Product>(l2cap_len: u16, payload: &[u8]) {
     if l2cap_len > 4 {
         let payload_len = (l2cap_len as usize - 3).min(payload.len());
         if payload_len > 0 {
-            mesh_report_status_enable_mask(&payload[..payload_len]);
+            crate::mesh::node::report_enable_mask(&payload[..payload_len]);
         }
     } else if let Some(&enabled) = payload.first() {
-        mesh_report_status_enable(enabled != 0);
+        crate::mesh::node::report_enable(enabled != 0);
     }
 }
 

@@ -23,18 +23,15 @@ Model and caveats (reported alongside the result):
   * Indirect dispatch (``fn`` pointers, ``bx rN`` / legacy ``tjex``) has no
     ``bl`` edge to walk, so the known dispatchers are declared explicitly in
     ``INDIRECT_EDGES`` (caller substring -> callee substrings, resolved against
-    the linked symbols). That covers every fn-pointer seam in the firmware: the
-    app callback seam, the light subsystem's status-update hook
-    (``light::notify_status_update``), and the ``mesh`` / ``logging`` / ``uart``
-    seams C-8 (#70) introduced (``MeshEventHooks``, ``LogSinks``,
+    the linked symbols). That covers every remaining fn-pointer seam: the light
+    subsystem's status-update hook (``light::notify_status_update``, which the
+    composition root points at ``platform::mesh::node::update_local_status``)
+    and the ``logging`` / ``uart`` seams C-8 (#70) introduced (``LogSinks``,
     ``UartTxOps`` and the UART command handler). C-10 (#72) moved the app
-    callback dispatchers into ``tlsr8266-radio``, so those symbols carry the
-    radio crate's prefix; the table is matched against the linked symbol names
-    rather than module paths. F-7 (#118) moved OTA wholesale into
-    ``tlsr8266-platform`` behind static ``<P: PlatformProduct>`` /
-    ``<C: RadioCoexistence>`` monomorphisations, so the OTA ``OtaHooks`` /
-    ``OtaRadioOps`` fn-pointer seams are *gone*: the table is now 13 legacy
-    edges and carries no OTA row. An indirect dispatch pushes a return address,
+    callback dispatchers into ``tlsr8266-radio``; F-8 (#119) and F-11 (#122)
+    deleted them along with ``BleAppHooks`` / ``MeshEventHooks``, so the table
+    is now 8 legacy edges and carries no app-callback, mesh-relay or OTA row.
+    An indirect dispatch pushes a return address,
     so it is modelled as a *normal* call, never a tail call. Every entry must
     resolve to exactly one function; otherwise the gate fails rather than
     silently scoring the missing callee as 0 B (which is what ``longest_path``
@@ -53,7 +50,7 @@ Usage:
     python3 sdk/stack_analysis.py [--elf _build/lightblemesh] [--top 15]
 
 Strict GATT/project-indirect modeling is the direct-CLI default. Pass
-``--legacy`` only to opt out to the compatibility 13-edge graph.
+``--legacy`` only to opt out to the compatibility 8-edge graph.
 
 It also acts as a build gate: it derives the main/IRQ stack budgets from the
 ELF's linker symbols and exits non-zero if either margin drops below
@@ -122,32 +119,44 @@ WORD_RE = re.compile(
 # stale/ambiguous entry is a hard gate failure (see ``apply_indirect_edges``)
 # instead of a silently missing edge.
 #
-# C-8 (#70) added the last four subsystems' seams, so every fn-pointer slot in
-# the firmware is modelled: ``MeshEventHooks`` (`mesh`), ``LogSinks``
-# (`logging`), ``UartTxOps`` + the command handler (`uart`). The last block
-# below is those entries, in registration order.
+# C-8 (#70) added the ``logging`` / ``uart`` seams: ``LogSinks``, ``UartTxOps``
+# plus the UART command handler. The last four entries below are those slots, in
+# registration order.
 #
 # F-8 (#119) deleted the pairing seams: the radio asks the platform to service
 # pairing through the static ``RadioCoexistence::service_pairing`` call
 # (``on_mesh_pair_proc`` / ``mesh_pair_proc_hook`` are gone), and the re-pair code
 # reports credential changes to the product as typed ``Product::on_event`` calls
 # (``dispatch_mesh_light_event`` / ``publish_light_status`` are gone). All of
-# those are direct monomorphised calls, so none needs a row here; 10 entries
-# remain.
+# those are direct monomorphised calls, so none needs a row here.
 #
 # F-7 (#118) deleted the OTA seam entirely: ``OtaHooks`` / ``OtaRadioOps`` are
 # gone, OTA lives in ``tlsr8266-platform`` behind static ``<P>``/``<C>``
-# monomorphisations, and the radio crate keeps no OTA policy, state or hooks. So
-# the OTA rows that used to make 21 edges are deleted here too, and the table is
-# 13 entries. A row for a symbol that no longer exists is a hard gate failure
-# (``_resolve_one``), so leaving them in would fail every build.
+# monomorphisations, and the radio crate keeps no OTA policy, state or hooks.
+#
+# F-11 (#122) deleted the radio ``BleAppHooks`` / ``MeshEventHooks`` mesh seams
+# (``emit_light_event``, ``on_light_data``, ``on_light_response``,
+# ``on_uart_mesh_rx``, ``dispatch_uart_mesh_rx``): the platform router now owns
+# mesh delivery and calls ``P::on_mesh`` / ``Product::on_event`` directly. The
+# light status hook survives, but it now points at the platform node table
+# (``platform::mesh::node::update_local_status``) instead of the radio's
+# ``ll_device_status_update``, so its callee pattern moved with it.
+#
+# F-11 also inlined the embassy channel/signal waker dispatch into three
+# platform functions. Thumb-1 has no ``blx reg``, so the ARM asm printer emits a
+# ``ThumbIndirectPads`` stub (``bl .LtmpN`` -> ``.LtmpN: bx rN``) after the
+# function body; the pad's target is the waker vtable's ``wake`` slot
+# (``ldr rN, [rM, #4]``), and the image links exactly one implementation,
+# ``embassy_executor::raw::waker::wake``. Those three rows keep the pad's real
+# callee charged instead of scoring it as 0 B.
+#
+# The table is 8 entries. A row for a symbol that no longer exists is a hard gate
+# failure (``_resolve_one``), so leaving a stale row in would fail every build.
 INDIRECT_EDGES: dict[str, tuple[str, ...]] = {
-    "emit_light_event": ("rf_link_light_event_callback",),
-    "on_light_data": ("rf_link_data_callback",),
-    "on_light_response": ("rf_link_response_callback",),
-    "on_uart_mesh_rx": ("uart_mesh_rx_hook",),
-    "notify_status_update": ("ll_device_status_update",),
-    "dispatch_uart_mesh_rx": ("uart_mesh_rx_hook",),
+    "notify_status_update": ("update_local_status",),
+    "mesh::queues::submit_frame": ("waker::wake",),
+    "mesh::queues::enqueue_mesh_tx": ("waker::wake",),
+    "mesh::router::dispatch_local": ("waker::wake",),
     "dispatch_uart_cmd": ("uart_command_hook",),
     "uart_tx_ops_push": ("enqueue_uart_tx_hook",),
     "uart_tx_ops_dropped": ("dropped_uart_tx_hook",),
@@ -420,7 +429,7 @@ def apply_indirect_edges(
 def apply_strict_indirect_edges(
     funcs: dict[str, Func],
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    """Resolve and append the 21 stable legacy indirect mappings.
+    """Resolve and append the 8 stable legacy indirect mappings.
 
     Project GATT callbacks are intentionally absent: monomorphized ATT dispatch
     must contain no GATT indirect branches, and strict classification fails

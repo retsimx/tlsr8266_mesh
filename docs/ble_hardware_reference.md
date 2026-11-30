@@ -505,10 +505,11 @@ normative — design 018 §5):
    precede the first log line, so the boot banner is not dropped.
 10. **Boot report** — `boot_init()` reports why the previous boot ended (clean,
     watchdog or panic) and prints `Booting FW version <n>, xtal: 12MHz|16MHz`.
-11. **SDK seam registration** — every callback slot is filled *before*
-    `rf_drv_init(true)`: `set_ota_radio_ops()`, `set_ota_hooks()`,
-    `set_light_event_handler()`, `set_ble_app_hooks()`, `set_mesh_event_hooks()`
-    and `light::set_status_update_hook()`.
+11. **Seam registration** — every callback slot is filled *before*
+    `rf_drv_init(true)`: `uart::set_tx_ops()`, `uart::set_command_handler()`,
+    `logging::set_log_sinks()` and `light::set_status_update_hook()`. The OTA and
+    mesh seams are the platform's `RadioCoexistence` implementation, not a
+    separate registry.
 12. **Radio config and GATT identity** — `tlsr8266_platform::set_radio_config(RADIO_CONFIG)`
     seeds the radio config, the pairing credentials and the platform-owned GATT
     identity buffers, so the first advertisement carries the vendor id and the
@@ -1992,12 +1993,12 @@ All mesh nodes are peers. There is no designated coordinator, router, or gateway
 | `SYS_CHN_ADV` | `[0x25, 0x26, 0x27]` | `rust/crates/tlsr8266-radio/src/ble/flash_config.rs` | BLE advertising channels (37, 38, 39) |
 | `ADV_INTERVAL2LISTEN_INTERVAL` | `4` | `rust/crates/tlsr8266-radio/src/types.rs` | Advertise every 4th listen cycle |
 | `ONLINE_STATUS_INTERVAL2LISTEN_INTERVAL` | `8` | `rust/crates/tlsr8266-radio/src/types.rs` | Send online status every 8th cycle |
-| `MESH_LISTEN_INTERVAL_US` | `100_000` (100 ms) | `rust/crates/tlsr8266-radio/src/mesh_ll/node_status.rs` | Duration of one listen cycle |
+| `MESH_LISTEN_INTERVAL_US` | `100_000` (100 ms) | `rust/crates/tlsr8266-radio/src/irq/mesh.rs` | Duration of one listen cycle |
 | `BRIDGE_MAX_CNT` | `8` | `rust/crates/tlsr8266-radio/src/types.rs` | Maximum relay hops per packet |
 | `ONLINE_STATUS_TIMEOUT` | `3000` ms | `rust/crates/mesh-protocol/src/mesh_types.rs` | **Floor** for the cadence-derived offline deadline; the deadline is `max(floor, ceil((M-1)/5) × 250 ms × 4)` (`mesh_status_timeout_ms`, e.g. 8 s at M=40, 13 s at M=64) |
 | `MESH_PAIR_CMD_INTERVAL` | `500` ms | `rust/crates/tlsr8266-platform/src/mesh/repair/fsm.rs` | Interval between mesh-pair credential frames |
 | `MESH_PAIR_TIMEOUT` | `10` s | `rust/crates/tlsr8266-platform/src/mesh/repair/fsm.rs` | Total time allowed to complete re-pairing |
-| `MESH_NODE_MAX_NUM` | `64` | `rust/crates/mesh-protocol/src/mesh_types.rs` (status table in `rust/crates/tlsr8266-radio/src/mesh_ll/node_status.rs`) | Maximum nodes tracked in status table |
+| `MESH_NODE_MAX_NUM` | `64` | `rust/crates/mesh-protocol/src/mesh_types.rs` (status table in `rust/crates/tlsr8266-platform/src/mesh/node/mod.rs`) | Maximum nodes tracked in status table |
 
 ### 19.3 Channel Strategy
 

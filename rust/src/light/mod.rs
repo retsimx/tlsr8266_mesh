@@ -10,24 +10,21 @@
 //! line of it is plain safe code (`sdk/check_layering.py` enforces all of it).
 //!
 //! The one thing the subsystem cannot do itself is publish its on/off state into
-//! the mesh node table: that routine (`ll_device_status_update`) belongs to the
-//! SDK, which sits *above* this module. Instead of depending upward, the
-//! composition root registers it once at boot through
-//! [`set_status_update_hook`], so every report is an indirect call through a
-//! pointer this module owns.
+//! the mesh node table: that publisher lives in
+//! `tlsr8266_platform::mesh::node::update_local_status`, above this module.
+//! Instead of depending upward, the composition root registers it once at boot
+//! through [`set_status_update_hook`], so every report is an indirect call
+//! through a pointer this module owns.
 
 pub mod effects;
 pub mod transitions;
 
 use mesh_protocol::mesh_types::{
-    GET_STATUS, LGT_CMD_LIGHT_ONOFF, LGT_CMD_LIGHT_STATUS, LGT_CMD_SET_LIGHT, LIGHT_OFF_PARAM,
-    LIGHT_ON_PARAM, MESH_NODE_ST_PAR_LEN,
+    LGT_CMD_LIGHT_ONOFF, LGT_CMD_SET_LIGHT, LIGHT_OFF_PARAM, LIGHT_ON_PARAM, MESH_NODE_ST_PAR_LEN,
 };
-use mesh_protocol::packet_types::PacketAttValue;
 use tlsr8266_hal::common::sync::CriticalSectionMutex;
 
-use crate::config::VENDOR_ID;
-use transitions::{get_current_light_state, is_light_off, LIGHT_CMD_CHANNEL, LIGHT_HW};
+use transitions::{is_light_off, LIGHT_CMD_CHANNEL, LIGHT_HW};
 
 // The rest of the lamp API is reachable through `light::transitions`; only what
 // the layers above actually name is flattened here.
@@ -229,49 +226,6 @@ pub fn apply(batch: LightCommandBatch) {
     }
 }
 
-/// Build the `GET_STATUS` answer.
-///
-/// The lamp's own status payload is product-owned, so the whole answer is built
-/// here from arguments instead of reaching into the SDK's globals. The
-/// response/request prologue is the caller's historical one: destination is the
-/// requester, source is this node, the vendor id sits at `val[1..3]` and
-/// `val[3..13]` starts zeroed.
-///
-/// Returns `Err(())` **before touching `rsp`** for every other opcode: the
-/// administration queries belong to `tlsr8266_platform::mesh::legacy` and the
-/// OTA opcodes belong to the OTA seam, and both must still be able to build
-/// their answers unchanged.
-pub fn build_light_status_response(
-    rsp: &mut PacketAttValue,
-    src: &PacketAttValue,
-    dev_addr: u16,
-) -> Result<(), ()> {
-    if rsp.val[15] != GET_STATUS {
-        return Err(());
-    }
-
-    rsp.dst = src.src;
-    rsp.src[0] = (dev_addr & 0xff) as u8;
-    rsp.src[1] = ((dev_addr >> 8) & 0xff) as u8;
-
-    rsp.val[3..10 + 3].fill(0);
-
-    rsp.val[1] = (VENDOR_ID & 0xFF) as u8;
-    rsp.val[2] = ((VENDOR_ID >> 8) & 0xff) as u8;
-
-    rsp.val[0] = LGT_CMD_LIGHT_STATUS | 0xc0;
-
-    let state = get_current_light_state();
-    rsp.val[3] = (state.cw.to_num::<u16>() & 0xff) as u8;
-    rsp.val[4] = ((state.cw.to_num::<u16>() >> 8) & 0xff) as u8;
-    rsp.val[5] = (state.ww.to_num::<u16>() & 0xff) as u8;
-    rsp.val[6] = ((state.ww.to_num::<u16>() >> 8) & 0xff) as u8;
-    rsp.val[7] = (state.brightness.to_num::<u16>() & 0xff) as u8;
-    rsp.val[8] = ((state.brightness.to_num::<u16>() >> 8) & 0xff) as u8;
-
-    Ok(())
-}
-
 #[cfg(test)]
 pub(crate) mod status_probe {
     //! Host-test observer for [`super::set_status_update_hook`].
@@ -317,35 +271,10 @@ pub(crate) mod status_probe {
 mod tests {
     use super::*;
     use crate::config::MAX_LUM_BRIGHTNESS_VALUE;
+    use crate::light::transitions::get_current_light_state;
     use tlsr8266_hal::mcu::clock::fake_clock;
     use tlsr8266_pac::fake_mmio::FakeMmio;
-    use transitions::{begin_transition, light_onoff_hw};
-
-    /// The four response fields, so a "nothing changed" check does not need
-    /// `PacketAttValue` to implement `PartialEq`/`Debug`.
-    type ResponseSnapshot = ([u8; 3], [u8; 2], [u8; 2], [u8; 23]);
-
-    fn snapshot(response: &PacketAttValue) -> ResponseSnapshot {
-        (response.sno, response.src, response.dst, response.val)
-    }
-
-    /// A request/response pair with the field values the response builder reads.
-    fn packet_pair(opcode: u8) -> (PacketAttValue, PacketAttValue) {
-        let request = PacketAttValue {
-            sno: [0x01, 0x02, 0x03],
-            src: [0x56, 0x78],
-            dst: [0x1F, 0x00],
-            val: [0; 23],
-        };
-        let mut response = PacketAttValue {
-            sno: [0; 3],
-            src: [0x03, 0x04],
-            dst: [0x01, 0x02],
-            val: [0; 23],
-        };
-        response.val[15] = opcode;
-        (request, response)
-    }
+    use transitions::light_onoff_hw;
 
     // --- device_status_update ---
 
@@ -393,100 +322,6 @@ mod tests {
 
         assert_eq!(status_probe::calls(), 0, "no hook, no publish");
         assert_eq!(status_probe::last(), None);
-    }
-
-    // --- build_light_status_response ---
-
-    #[test]
-    fn test_build_light_status_response_get_status() {
-        reset_for_test();
-        begin_transition(8767, 24000, 16384);
-        let (request, mut response) = packet_pair(GET_STATUS);
-
-        let result = build_light_status_response(&mut response, &request, 0x1234);
-
-        assert!(result.is_ok(), "GET_STATUS is the light opcode");
-        assert_eq!(response.dst, request.src, "destination is the requester");
-        assert_eq!(response.src, [0x34, 0x12], "source is this node, LE");
-        assert_eq!(
-            response.val[1..3],
-            VENDOR_ID.to_le_bytes(),
-            "vendor id sits at val[1..3]"
-        );
-        assert_eq!(response.val[0], LGT_CMD_LIGHT_STATUS | 0xc0);
-        assert_eq!(&response.val[3..5], &8767u16.to_le_bytes(), "cw");
-        assert_eq!(&response.val[5..7], &24000u16.to_le_bytes(), "ww");
-        assert_eq!(&response.val[7..9], &16384u16.to_le_bytes(), "brightness");
-        assert_eq!(
-            &response.val[9..13],
-            &[0, 0, 0, 0],
-            "the prologue leaves the trailing parameters zeroed"
-        );
-    }
-
-    #[test]
-    fn test_build_light_status_response_rejects_unknown_opcode_without_mutating() {
-        let (request, mut response) = packet_pair(0xFF);
-        let before = snapshot(&response);
-
-        let result = build_light_status_response(&mut response, &request, 0x1234);
-
-        assert!(result.is_err(), "an unknown opcode is not a light opcode");
-        assert_eq!(
-            snapshot(&response),
-            before,
-            "the response must be untouched when the opcode is rejected"
-        );
-    }
-
-    /// The four administration queries now belong to
-    /// `tlsr8266_platform::mesh::legacy`; the light builder must refuse them
-    /// without touching the response so the platform can answer instead.
-    #[test]
-    fn test_build_light_status_response_leaves_administration_opcodes_alone() {
-        use mesh_protocol::mesh_types::{
-            GET_DEV_ADDR, GET_GROUP1, GET_GROUP2, GET_GROUP3, GET_USER_NOTIFY,
-        };
-
-        for opcode in [
-            GET_GROUP1,
-            GET_GROUP2,
-            GET_GROUP3,
-            GET_DEV_ADDR,
-            GET_USER_NOTIFY,
-        ] {
-            let (request, mut response) = packet_pair(opcode);
-            let before = snapshot(&response);
-            assert!(
-                build_light_status_response(&mut response, &request, 0x1234).is_err(),
-                "administration opcode {opcode:#04x} must not be built here"
-            );
-            assert_eq!(
-                snapshot(&response),
-                before,
-                "administration opcode {opcode:#04x} must not mutate"
-            );
-        }
-    }
-
-    #[test]
-    fn test_build_light_status_response_leaves_ota_opcodes_alone() {
-        use mesh_protocol::mesh_types::{CMD_END_OTA, CMD_OTA_DATA, CMD_START_OTA};
-        // The three OTA opcodes belong to the caller: the builder must refuse
-        // them without touching the response, or the caller's arm cannot run.
-        for opcode in [CMD_START_OTA, CMD_OTA_DATA, CMD_END_OTA] {
-            let (request, mut response) = packet_pair(opcode);
-            let before = snapshot(&response);
-            assert!(
-                build_light_status_response(&mut response, &request, 0x1234).is_err(),
-                "OTA opcode {opcode:#04x} must not be built here"
-            );
-            assert_eq!(
-                snapshot(&response),
-                before,
-                "OTA opcode {opcode:#04x} must not mutate"
-            );
-        }
     }
 
     // --- LightCommand / decode_light_command / apply ---

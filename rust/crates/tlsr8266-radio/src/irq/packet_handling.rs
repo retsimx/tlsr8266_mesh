@@ -20,14 +20,11 @@ use crate::ble::connection::{
     LIGHT_CONN_SN_MASTER, SLAVE_CONNECTED_TICK, SLAVE_LINK_INTERVAL, SLAVE_NEXT_CONNECT_TICK,
     SLAVE_WINDOW_SIZE,
 };
-use crate::coex::{FrameAuth, RadioCoexistence};
-use crate::mesh_ll::packet_processing::{
-    is_exist_in_rc_pkt_buf, parse_ble_packet_op_params, rf_link_slave_data,
-};
+use crate::coex::{FrameAuth, FrameIngressTag, RadioCoexistence, RadioFrame};
+use crate::mesh_ll::packet_processing::rf_link_slave_data;
 use crate::rf::drv_8266::*;
 use crate::rf::drv_8266::{
-    ADV_RSP_PRI_DATA, BLE_SCAN_RESPONSE_INTERVAL_US, DEVICE_ADDRESS, LIGHT_RX_BUFF,
-    LIGHT_RX_BUFFER_WRITE_POINTER, MAC_ID, PKT_EMPTY,
+    BLE_SCAN_RESPONSE_INTERVAL_US, LIGHT_RX_BUFF, LIGHT_RX_BUFFER_WRITE_POINTER, PKT_EMPTY,
 };
 use crate::types::{LightRxBuff, LIGHT_RX_BUFF_COUNT};
 use mesh_protocol::packet_types::{AdvRspPrivate, Packet, PacketScanRsp, ScanRspData};
@@ -206,7 +203,7 @@ fn process_received_packet_slow_path<C: RadioCoexistence>(
         if BLE_PERIPHERAL_LINK_STATE.get() == crate::types::BlePeripheralLinkState::Advertising {
             // Command 3: BLE Scan Request - Generate and send scan response
             if cmd == 3 {
-                handle_scan_request(entry, rx_time);
+                handle_scan_request::<C>(entry, rx_time);
                 return;
             }
 
@@ -245,9 +242,9 @@ fn process_received_packet_slow_path<C: RadioCoexistence>(
 ///
 /// This function processes scan requests addressed to this device and generates
 /// appropriate scan response packets containing device information.
-fn handle_scan_request(entry: &LightRxBuff, rx_time: u32) {
+fn handle_scan_request<C: RadioCoexistence>(entry: &LightRxBuff, rx_time: u32) {
     // Verify the scan request is addressed to this device by checking MAC address
-    if entry.mac == MAC_ID.lock()[0..4] {
+    if entry.mac == C::link_identity().mac[0..4] {
         // Stop current radio operations to prepare for response transmission
         rf_stop_trx();
 
@@ -260,11 +257,19 @@ fn handle_scan_request(entry: &LightRxBuff, rx_time: u32) {
         // Configure RF for single transmission mode (0x85)
         write_reg_rf_mode_control(0x85);
 
-        // Snapshot the two non-static values before taking the static owner
-        // lock. This keeps construction lock-free of nested mutex acquisitions.
-        let mac = *MAC_ID.lock();
-        let mut adv_data = *ADV_RSP_PRI_DATA.lock();
-        adv_data.device_address = DEVICE_ADDRESS.get();
+        // Snapshot the platform identity before taking the static owner lock.
+        // This keeps construction lock-free of nested mutex acquisitions.
+        let identity = C::link_identity();
+        let mac = identity.mac;
+        let mut adv_data = AdvRspPrivate::default();
+        let b = &identity.scan_rsp_payload;
+        adv_data.manufacture_id = u16::from_le_bytes([b[0], b[1]]);
+        adv_data.mesh_product_uuid = u16::from_le_bytes([b[2], b[3]]);
+        adv_data.mac_address = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+        adv_data.product_uuid = u16::from_le_bytes([b[8], b[9]]);
+        adv_data.status = b[10];
+        adv_data.device_address = u16::from_le_bytes([b[11], b[12]]);
+        adv_data.rsv.copy_from_slice(&b[13..29]);
 
         // Update the one radio-owned scan-response packet while interrupts are
         // masked for construction only. No DMA or scheduled-TX register access
@@ -299,7 +304,7 @@ fn handle_connection_request<C: RadioCoexistence>(
     rx_time: u32,
 ) {
     // Verify the connection request is addressed to this device
-    if entry.mac == MAC_ID.lock()[0..4] {
+    if entry.mac == C::link_identity().mac[0..4] {
         // Process the connection request and establish BLE connection
         // This handles connection parameter negotiation and state setup
         rf_link_slave_connect::<C>(packet, rx_time);
@@ -314,14 +319,9 @@ fn handle_mesh_packet<C: RadioCoexistence>(packet: &Packet, _rx_time: u32) {
     // Create a mutable copy of the packet for decryption and processing
     let mut packet = *packet;
 
-    // Validates mesh packet integrity and filters duplicates.
-    //
-    // This closure performs comprehensive packet validation including:
-    // - Timing validation for connected devices
-    // - Packet format validation (length, type, channel ID)
-    // - Mesh packet decryption and authentication
-    // - Duplicate packet detection
-    // - Command parsing and opcode extraction
+    // Validates mesh packet integrity. The platform owns every mesh decision
+    // (dedup, addressing, routing); the radio only decides whether this is a
+    // frame it may hand over.
     let mut pkt_valid = || {
         // For connected devices, validate timing to prevent stale packet processing
         if BLE_PERIPHERAL_CONNECTION_ACTIVE.get() {
@@ -341,43 +341,20 @@ fn handle_mesh_packet<C: RadioCoexistence>(packet: &Packet, _rx_time: u32) {
         // - type must be 2 (L2CAP data packet)
         // - chan_id must not be 0xeeff (reserved/invalid channel)
         // - packet must pass mesh decryption/authentication
-        if packet.head().rf_len != 0x25
-            || packet.head().l2cap_len != 0x21
-            || packet.head()._type & 3 != 2
-            || packet.head().chan_id == 0xeeff
-            || C::auth_aux_frame(&mut packet) != FrameAuth::Accepted
-        {
-            return false;
-        }
-
-        // Special case: Node status advertisement packets (channel ID 0xffff)
-        // These packets broadcast node status information across the mesh
-        if packet.head().chan_id == 0xffff {
-            return true;
-        }
-
-        // Parse the mesh command opcode and parameters from the decrypted packet
-        let (success, op_cmd, op_cmd_len, _params, _params_len) =
-            parse_ble_packet_op_params(&packet, true);
-        if !success {
-            return false;
-        }
-
-        // Extract the primary opcode from the command
-        let mut op = 0;
-        if op_cmd_len == 3 {
-            // Use lower 6 bits of first command byte as opcode
-            op = op_cmd[0] & 0x3f;
-        }
-
-        // Check for duplicate packets using opcode and packet content
-        // This prevents processing the same mesh command multiple times
-        !is_exist_in_rc_pkt_buf(op, &packet)
+        packet.head().rf_len == 0x25
+            && packet.head().l2cap_len == 0x21
+            && packet.head()._type & 3 == 2
+            && packet.head().chan_id != 0xeeff
+            && C::auth_aux_frame(&mut packet) == FrameAuth::Accepted
     };
 
-    // If packet validation passes, hand it to the mesh RX queue for processing
+    // If packet validation passes, hand it to the platform's single mesh ingress.
     if pkt_valid() {
-        crate::queues::enqueue_mesh_rx(&packet);
+        let _ = C::submit_aux_frame(RadioFrame {
+            tag: FrameIngressTag::RfValidatedAux,
+            rf_validated: true,
+            packet,
+        });
     }
 }
 
@@ -456,10 +433,7 @@ mod tests {
         CONN_UPDATE_CNT, SLAVE_WINDOW_SIZE_UPDATE,
     };
     use crate::coex::STUB_SECURITY_ON;
-    use crate::mesh_ll::node_status::RC_PKT_BUF;
-    use crate::queues::MESH_RX_CHANNEL;
     use crate::types::BlePeripheralLinkState;
-    use mesh_protocol::packet_types::PktBuf;
     use tlsr8266_hal::mcu::clock::CLOCK_SYS_CLOCK_1US;
     use tlsr8266_pac::fake_mmio::FakeMmio;
 
@@ -498,7 +472,6 @@ mod tests {
         // Global queues and the duplicate-detection cache outlive every test in
         // this process: clear them.
         crate::queues::reset_for_test();
-        RC_PKT_BUF.lock().clear();
 
         LIGHT_RX_BUFFER_WRITE_POINTER.set(0);
         BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Disconnected);
@@ -520,19 +493,6 @@ mod tests {
         BLE_PERIPHERAL_TIMING_UPDATE_TIMESTAMP2_FLAG.set(false);
         BLE_PERIPHERAL_TIMING_UPDATE_TIMESTAMP2_OK_TIME.set(0);
         SLAVE_WINDOW_SIZE_UPDATE.set(0);
-        DEVICE_ADDRESS.set(0x1234);
-
-        // Initialize device MAC address
-        {
-            let mut mac = MAC_ID.lock();
-            *mac = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
-        }
-
-        // Initialize advertisement response data
-        {
-            let mut adv_data = ADV_RSP_PRI_DATA.lock();
-            *adv_data = AdvRspPrivate::default();
-        }
 
         // Keep the process-wide static scan packet deterministic across tests.
         {
@@ -930,17 +890,13 @@ mod tests {
 
         // Setup matching MAC address
         let device_mac = [0x11, 0x22, 0x33, 0x44];
-        {
-            let mut mac = MAC_ID.lock();
-            mac[0..4].copy_from_slice(&device_mac);
-        }
 
         // Create scan request entry with matching MAC
         let rx_time = 15000u32;
         let entry = create_rx_buffer_entry(rx_time, 20, device_mac, [0x03, 0x15, 0x10]);
 
         // Execute function
-        handle_scan_request(&entry, rx_time);
+        handle_scan_request::<crate::coex::TestRadioCoexistence>(&entry, rx_time);
 
         // Verify scan response timing (rx_time + scan_interval * clock)
         let expected_sched_time =
@@ -993,12 +949,12 @@ mod tests {
             assert_eq!(rf_len, 0x25);
             assert_eq!(adv_a, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
             assert_eq!(handle, 0xff1e);
-            assert_eq!(manufacture_id, 0);
-            assert_eq!(mesh_product_uuid, 0);
-            assert_eq!(private_mac_address, 0);
-            assert_eq!(product_uuid, 0);
-            assert_eq!(status, 0);
-            assert_eq!(device_address, 0x1234);
+            assert_eq!(manufacture_id, 0x0211);
+            assert_eq!(mesh_product_uuid, 0x0211);
+            assert_eq!(private_mac_address, 0x44332211);
+            assert_eq!(product_uuid, 0x1234);
+            assert_eq!(status, 0x01);
+            assert_eq!(device_address, 0x2211);
             assert_eq!(rsv, [0; 16]);
         }
 
@@ -1023,40 +979,20 @@ mod tests {
         );
     }
 
-    /// Tests that repeated matching scan requests keep one DMA address and update
-    /// the in-place static owner instead of allocating or replacing the DMA target.
+    /// Tests that repeated matching scan requests keep one DMA address and
+    /// rebuild the static packet from the platform identity.
     #[test]
     fn test_handle_scan_request_static_address_stable_and_content_updates() {
         reset_global_state();
         seed_system_ticks(0, 20_000);
 
         let cs_before = tlsr8266_hal::common::sync::cs_depth();
-
-        {
-            let mut mac = MAC_ID.lock();
-            *mac = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
-        }
-        {
-            let mut private = ADV_RSP_PRI_DATA.lock();
-            *private = AdvRspPrivate {
-                manufacture_id: 0x1122,
-                mesh_product_uuid: 0x3344,
-                mac_address: 0x55667788,
-                product_uuid: 0x1234,
-                status: 0x56,
-                device_address: 0,
-                rsv: [0xa5; 16],
-            };
-        }
-        DEVICE_ADDRESS.set(0xAABB);
-
         let first_entry =
             create_rx_buffer_entry(15000, 20, [0x11, 0x22, 0x33, 0x44], [0x03, 0x15, 0x10]);
-        handle_scan_request(&first_entry, 15000);
+        handle_scan_request::<crate::coex::TestRadioCoexistence>(&first_entry, 15000);
 
         let first_dma_address = read_reg_dma3_addr();
-        let static_address = PKT_SCAN_RSP.as_ptr() as u16;
-        assert_eq!(first_dma_address, static_address);
+        assert_eq!(first_dma_address, PKT_SCAN_RSP.as_ptr() as u16);
 
         {
             let pkt = PKT_SCAN_RSP.lock();
@@ -1067,86 +1003,35 @@ mod tests {
             let adv_a = scan_rsp.adv_a;
             let handle = scan_rsp.data.handle;
             let private = scan_rsp.data.data;
-            let manufacture_id = private.manufacture_id;
-            let mesh_product_uuid = private.mesh_product_uuid;
-            let private_mac_address = private.mac_address;
-            let product_uuid = private.product_uuid;
-            let status = private.status;
-            let device_address = private.device_address;
-            let rsv = private.rsv;
 
             assert_eq!(dma_len, 0x27);
             assert_eq!(packet_type, 0x4);
             assert_eq!(rf_len, 0x25);
             assert_eq!(adv_a, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
             assert_eq!(handle, 0xff1e);
-            assert_eq!(manufacture_id, 0x1122);
-            assert_eq!(mesh_product_uuid, 0x3344);
-            assert_eq!(private_mac_address, 0x55667788);
-            assert_eq!(product_uuid, 0x1234);
-            assert_eq!(status, 0x56);
-            assert_eq!(device_address, 0xAABB);
-            assert_eq!(rsv, [0xa5; 16]);
-        }
-
-        {
-            let mut mac = MAC_ID.lock();
-            *mac = [0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB];
-        }
-        {
-            let mut private = ADV_RSP_PRI_DATA.lock();
-            *private = AdvRspPrivate {
-                manufacture_id: 0xBEEF,
-                mesh_product_uuid: 0xCAFE,
-                mac_address: 0x10203040,
-                product_uuid: 0x9876,
-                status: 0x03,
-                device_address: 0,
-                rsv: [0x5a; 16],
-            };
-        }
-        DEVICE_ADDRESS.set(0xCCDD);
-
-        let second_entry =
-            create_rx_buffer_entry(16000, 20, [0x11, 0x22, 0x33, 0x44], [0x03, 0x15, 0x10]);
-        handle_scan_request(&second_entry, 16000);
-
-        assert_eq!(
-            read_reg_dma3_addr(),
-            first_dma_address,
-            "a later matching request must retain the same static DMA address"
-        );
-        assert_eq!(read_reg_dma3_addr(), PKT_SCAN_RSP.as_ptr() as u16);
-
-        {
-            let pkt = PKT_SCAN_RSP.lock();
-            let scan_rsp = pkt.scan_rsp();
-            let dma_len = scan_rsp.dma_len;
-            let rf_len = scan_rsp.rf_len;
-            let adv_a = scan_rsp.adv_a;
-            let handle = scan_rsp.data.handle;
-            let private = scan_rsp.data.data;
             let manufacture_id = private.manufacture_id;
             let mesh_product_uuid = private.mesh_product_uuid;
             let private_mac_address = private.mac_address;
             let product_uuid = private.product_uuid;
             let status = private.status;
             let device_address = private.device_address;
-            let rsv = private.rsv;
-
-            assert_eq!(adv_a, [0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB]);
-            assert_eq!(dma_len, 0x27);
-            assert_eq!(rf_len, 0x25);
-            assert_eq!(handle, 0xff1e);
-            assert_eq!(manufacture_id, 0xBEEF);
-            assert_eq!(mesh_product_uuid, 0xCAFE);
-            assert_eq!(private_mac_address, 0x10203040);
-            assert_eq!(product_uuid, 0x9876);
-            assert_eq!(status, 0x03);
-            assert_eq!(device_address, 0xCCDD);
-            assert_eq!(rsv, [0x5a; 16]);
+            assert_eq!(manufacture_id, 0x0211);
+            assert_eq!(mesh_product_uuid, 0x0211);
+            assert_eq!(private_mac_address, 0x44332211);
+            assert_eq!(product_uuid, 0x1234);
+            assert_eq!(status, 0x01);
+            assert_eq!(device_address, 0x2211);
         }
 
+        let second_entry =
+            create_rx_buffer_entry(16000, 20, [0x11, 0x22, 0x33, 0x44], [0x03, 0x15, 0x10]);
+        handle_scan_request::<crate::coex::TestRadioCoexistence>(&second_entry, 16000);
+
+        assert_eq!(
+            read_reg_dma3_addr(),
+            first_dma_address,
+            "a later matching request must retain the same static DMA address"
+        );
         assert_eq!(
             tlsr8266_hal::common::sync::cs_depth(),
             cs_before,
@@ -1162,17 +1047,11 @@ mod tests {
     fn test_handle_scan_request_non_matching_mac() {
         reset_global_state();
 
-        // Setup non-matching MAC addresses
-        {
-            let mut mac = MAC_ID.lock();
-            mac[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        }
-
         // Create scan request with different MAC
         let entry = create_rx_buffer_entry(15000, 20, [0xAA, 0xBB, 0xCC, 0xDD], [0x03, 0x15, 0x10]);
 
         // Execute function
-        handle_scan_request(&entry, 15000);
+        handle_scan_request::<crate::coex::TestRadioCoexistence>(&entry, 15000);
 
         // Verify no RF operation is performed at all.
         assert!(
@@ -1219,10 +1098,6 @@ mod tests {
 
         // Setup matching MAC address
         let device_mac = [0x11, 0x22, 0x33, 0x44];
-        {
-            let mut mac = MAC_ID.lock();
-            mac[0..4].copy_from_slice(&device_mac);
-        }
 
         // Create connection request entry and packet
         let rx_time = 25000u32;
@@ -1249,12 +1124,6 @@ mod tests {
     #[test]
     fn test_handle_connection_request_non_matching_mac() {
         reset_global_state();
-
-        // Setup non-matching MAC addresses
-        {
-            let mut mac = MAC_ID.lock();
-            mac[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        }
 
         // Create connection request with different MAC
         let entry = create_rx_buffer_entry(25000, 30, [0xAA, 0xBB, 0xCC, 0xDD], [0x05, 0x20, 0x15]);
@@ -1298,7 +1167,7 @@ mod tests {
 
         // The valid packet reaches the mesh RX queue.
         assert_eq!(
-            MESH_RX_CHANNEL.len(),
+            crate::coex::TestRadioCoexistence::submitted_count(),
             1,
             "a valid mesh packet must be queued for the mesh task"
         );
@@ -1329,7 +1198,7 @@ mod tests {
 
         // The timing gate rejects the packet before it can reach the queue.
         assert_eq!(
-            MESH_RX_CHANNEL.len(),
+            crate::coex::TestRadioCoexistence::submitted_count(),
             0,
             "a packet outside the connection window must not be queued"
         );
@@ -1357,39 +1226,11 @@ mod tests {
                 "the radio must ask the coexistence implementation about the frame"
             );
             assert_eq!(
-                MESH_RX_CHANNEL.len(),
+                crate::coex::TestRadioCoexistence::submitted_count(),
                 0,
                 "{verdict:?}: an unauthenticated packet must not be queued"
             );
         }
-    }
-
-    /// Tests mesh packet handling with duplicate packet detection.
-    ///
-    /// When a packet is detected as duplicate, it should be rejected.
-    #[test]
-    fn test_handle_mesh_packet_duplicate_detection() {
-        reset_global_state();
-
-        let packet = create_mesh_packet();
-
-        // Opcode 0 (`0xc0 & 0x3f`) with the packet's sequence number is already
-        // in the duplicate-detection cache.
-        let _ = RC_PKT_BUF.lock().push_front(PktBuf {
-            op: 0,
-            sno: [0; 3],
-            notify_ok_flag: false,
-        });
-
-        // Execute function
-        handle_mesh_packet::<crate::coex::TestRadioCoexistence>(&packet, 35000);
-
-        // Verify the duplicate was rejected
-        assert_eq!(
-            MESH_RX_CHANNEL.len(),
-            0,
-            "a duplicate mesh packet must not be queued"
-        );
     }
 
     // ================================================================================
@@ -1720,7 +1561,7 @@ mod tests {
             );
 
             assert_eq!(
-                MESH_RX_CHANNEL.len(),
+                crate::coex::TestRadioCoexistence::submitted_count(),
                 0,
                 "no link state may queue an invalid frame"
             );
@@ -1809,44 +1650,23 @@ mod tests {
             .count()
     }
 
-    /// Tests MAC address edge cases.
-    ///
-    /// Verifies that MAC address comparisons handle various edge cases
-    /// including all zeros, all ones, and partial matches.
+    /// Tests MAC address matching against the fixed platform identity.
     #[test]
     fn test_mac_address_edge_cases() {
         reset_global_state();
         seed_system_ticks(0, 50_000);
 
-        // Test with all-zero MAC
-        {
-            let mut mac = MAC_ID.lock();
-            mac[0..4].copy_from_slice(&[0x00, 0x00, 0x00, 0x00]);
-        }
+        let match_entry =
+            create_rx_buffer_entry(75000, 20, [0x11, 0x22, 0x33, 0x44], [0x03, 0x15, 0x10]);
+        handle_scan_request::<crate::coex::TestRadioCoexistence>(&match_entry, 75000);
+        assert_eq!(rf_mode_control_writes(0x85), 1, "the identity MAC matches");
 
-        let entry_zero =
-            create_rx_buffer_entry(75000, 20, [0x00, 0x00, 0x00, 0x00], [0x03, 0x15, 0x10]);
-        handle_scan_request(&entry_zero, 75000);
-        assert_eq!(rf_mode_control_writes(0x85), 1, "an all-zero MAC matches");
-
-        // Test with all-ones MAC
-        {
-            let mut mac = MAC_ID.lock();
-            mac[0..4].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
-        }
-
-        let entry_ones =
-            create_rx_buffer_entry(76000, 20, [0xFF, 0xFF, 0xFF, 0xFF], [0x03, 0x15, 0x10]);
-        handle_scan_request(&entry_ones, 76000);
-        assert_eq!(rf_mode_control_writes(0x85), 2, "an all-ones MAC matches");
-
-        // Test with partial match (should not match)
-        let entry_partial =
+        let partial_entry =
             create_rx_buffer_entry(77000, 20, [0xFF, 0xFF, 0xFF, 0xFE], [0x03, 0x15, 0x10]);
-        handle_scan_request(&entry_partial, 77000);
+        handle_scan_request::<crate::coex::TestRadioCoexistence>(&partial_entry, 77000);
         assert_eq!(
             rf_mode_control_writes(0x85),
-            2,
+            1,
             "a partial MAC match must not start a response"
         );
     }
@@ -1862,12 +1682,6 @@ mod tests {
 
         // Set state to advertising to trigger scan request path
         BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Advertising);
-
-        // Set up MAC to match for scan request handling
-        {
-            let mut mac = MAC_ID.lock();
-            mac[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        }
 
         // Create a buffer structure that will pass validation
         // Validation: dma_len > 0xe && dma_len == (sno[1] & 0x3f) + 0x11 && status check
@@ -2094,7 +1908,7 @@ mod tests {
         // Verify the mesh packet handler accepted and queued the frame, and that
         // the BLE data path was not reached.
         assert_eq!(
-            MESH_RX_CHANNEL.len(),
+            crate::coex::TestRadioCoexistence::submitted_count(),
             1,
             "the mesh path must queue the accepted frame"
         );
@@ -2177,7 +1991,7 @@ mod tests {
             "the BLE data handler must mark the connection active"
         );
         assert_eq!(
-            MESH_RX_CHANNEL.len(),
+            crate::coex::TestRadioCoexistence::submitted_count(),
             0,
             "a BLE data packet must not be queued for the mesh task"
         );
@@ -2205,110 +2019,6 @@ mod tests {
 
         // For node status packets (0xffff) the packet is queued for the mesh RX
         // task without opcode parsing.
-        assert_eq!(crate::queues::MESH_RX_CHANNEL.len(), 1);
-    }
-
-    /// Tests the parse failure case (line 291) in handle_mesh_packet.
-    ///
-    /// This tests the early return when parse_ble_packet_op_params fails.
-    #[test]
-    fn test_handle_mesh_packet_parse_failure_line_291() {
-        reset_global_state();
-
-        // Set connection state for timing validation
-        seed_system_ticks(30_000, 50_000);
-        BLE_PERIPHERAL_CONNECTION_ACTIVE.set(true);
-
-        // A 2-byte opcode (MSB set, 0x40 clear) is unsupported, so the real
-        // parser rejects the frame.
-        let mut packet = create_mesh_packet();
-        packet.att_write_mut().value.val[0] = 0x80;
-
-        let rx_time = 80000u32;
-
-        // Execute the function
-        handle_mesh_packet::<crate::coex::TestRadioCoexistence>(&packet, rx_time);
-
-        // Since validation returns false at the parse step, nothing is queued.
-        assert_eq!(
-            MESH_RX_CHANNEL.len(),
-            0,
-            "an unparseable mesh packet must not be queued"
-        );
-    }
-
-    /// Tests the fallthrough to handle_ble_connection_data (line 193) in process_received_packet_slow_path.
-    ///
-    /// This tests the case where:
-    /// - We pass packet validation
-    /// - We enter the Advertising state check
-    /// - We DON'T take the scan request branch (cmd != 3)
-    /// - We DON'T take the connection request branch (cmd != 5)
-    /// - We DON'T take the mesh packet branch because auxiliary RX is suspended
-    /// - We fall through to handle_ble_connection_data
-    #[test]
-    fn test_process_received_packet_slow_path_fallthrough_line_180() {
-        reset_global_state();
-
-        BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Advertising);
-        // Auxiliary RX suspended, so the mesh handler is skipped.
-        crate::coex::TestRadioCoexistence::set_allow_aux_rx_for_test(false);
-
-        // Create a buffer structure with cmd that is neither 3 nor 5
-        let test_dma_len = 25u8;
-        let sno1_for_dma = test_dma_len - 0x11; // 25 - 17 = 8 (0x08)
-        let rx_time = 120000u32;
-
-        let mut extended_buffer = [0u8; 128];
-        let entry_ptr = extended_buffer.as_mut_ptr() as *mut LightRxBuff;
-        unsafe {
-            *entry_ptr = LightRxBuff {
-                dma_len: test_dma_len,
-                unk1: [0; 3],
-                rssi: 0,
-                unk2: [0; 3],
-                rx_time,
-                sno: [0x07, sno1_for_dma, 0x10], // cmd=7 (not 3 or 5)
-                unk3: [0; 5],
-                mac: [0x11, 0x22, 0x33, 0x44],
-                unk4: [0; 40],
-            };
-        }
-
-        // Set status byte to pass validation
-        let status_offset = test_dma_len as usize + 3;
-        // Read back through `entry_ptr`; that alias is invisible to the
-        // compiler, so the write is not dead even though it looks it.
-        #[allow(unused_assignments)]
-        if status_offset < extended_buffer.len() {
-            extended_buffer[status_offset] = 0x40;
-        }
-
-        let mut light_rx_buff = [create_rx_buffer_entry(0, 0, [0; 4], [0; 3]); LIGHT_RX_BUFF_COUNT];
-        light_rx_buff[0] = unsafe { *entry_ptr };
-
-        // Execute the function
-        process_received_packet_slow_path::<crate::coex::TestRadioCoexistence>(
-            0,
-            test_dma_len,
-            &mut light_rx_buff,
-        );
-
-        // Only the BLE connection data handler ran: the other branches would
-        // have queued a mesh packet or armed a response.
-        assert_eq!(
-            MESH_RX_CHANNEL.len(),
-            0,
-            "the mesh path must be skipped while auxiliary RX is suspended"
-        );
-        assert_eq!(
-            read_reg_rf_mode_control(),
-            0,
-            "no scan/connection response may be armed"
-        );
-        assert!(
-            BLE_PERIPHERAL_CONNECTION_ACTIVE.get(),
-            "the BLE data path must adopt the new session"
-        );
+        assert_eq!(crate::coex::TestRadioCoexistence::submitted_count(), 1);
     }
 }

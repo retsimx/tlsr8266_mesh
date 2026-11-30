@@ -7,14 +7,13 @@
 //!
 //! ## Why the application edges are seams
 //!
-//! A UART frame can ask the device to do three things the transport must not
-//! implement itself — send a mesh command, enable status reporting, or announce
-//! that a host has attached — and the transport has to hand received frames
-//! back out to the same layers. Naming `mesh`, `light` or the SDK here would
-//! make the transport depend on its own consumers, so [`UartTxOps`],
-//! [`set_command_handler`] and [`on_mesh_rx_packet`] are the only edges out:
-//! `app::main_task` installs them once, right after [`init`] and before the
-//! first log line.
+//! A UART frame can ask the device to do two things the transport must not
+//! implement itself — send a mesh command or announce that a host has attached —
+//! and the transport has to hand received frames back out to the same layer.
+//! Naming `mesh`, `light` or the SDK here would make the transport depend on its
+//! own consumers, so [`UartTxOps`] and [`set_command_handler`] are the only
+//! edges out: `app::main_task` installs them once, right after [`init`] and
+//! before the first log line.
 //!
 //! ## Key Responsibilities
 //!
@@ -24,13 +23,9 @@
 //! - `uart_sender` / `uart_receiver`: the async retry/ack and validate/handle
 //!   paths, both in task context
 //! - [`send_message`] / [`send_sync_panic`]: the async and panic-path sinks
-//! - [`on_mesh_rx_packet`]: relay of a received mesh packet to the host
 
 mod protocol;
 
-use core::mem::size_of;
-use core::ptr::addr_of;
-use core::slice;
 use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use embassy_sync::channel::Channel;
@@ -47,22 +42,20 @@ use heapless::Deque;
 use portable_atomic::AtomicBool;
 
 use crate::uprintln;
-use mesh_protocol::packet_types::{AppCmdValue, Packet};
 #[cfg(test)]
-use mesh_protocol::uart::compute_crc;
-use mesh_protocol::uart::{verify_crc, UartData, UartMsg, UART_DATA_LEN};
+use mesh_protocol::uart::{compute_crc, UART_DATA_LEN};
+use mesh_protocol::uart::{verify_crc, UartData, UartMsg};
 use tlsr8266_hal::common::sync::CriticalSectionMutex;
 use tlsr8266_hal::drivers::uart::{UartDriver, UartIrqMask};
 
 pub use protocol::UartCommand;
 use protocol::{
     ack_retry_frame, build_ack, decode_command, fingerprint, outgoing_fingerprint, Fingerprint,
-    MSG_TYPE_INDEX,
 };
 #[cfg(test)]
 use protocol::{
     CRC_RANGE, CTRL_ACK_FLAG_INDEX, CTRL_DESTINATION_RANGE, CTRL_PAYLOAD_RANGE,
-    CTRL_RETRANSMIT_INDEX, OUTGOING_FINGERPRINT_RANGE, SNO_RANGE,
+    CTRL_RETRANSMIT_INDEX, MSG_TYPE_INDEX, OUTGOING_FINGERPRINT_RANGE, SNO_RANGE,
 };
 
 /// UART frames the sender task can hold.
@@ -281,55 +274,6 @@ fn dispatch_uart_cmd(cmd: UartCommand) -> [u8; 3] {
     }
 }
 
-/// Forwards one received mesh packet to the host.
-///
-/// The SDK's UART bridge and the mesh TX path both reach this through
-/// `app::uart_mesh_rx_hook`, so the transport stays free of both. `own_dev_addr`
-/// is the mesh address of this device, passed in by the caller rather than read
-/// from the SDK here.
-///
-/// Packets this device sent are skipped (the host already knows about them) and
-/// so are frames already forwarded, keyed on the `dst`..`par` fingerprint.
-pub fn on_mesh_rx_packet(pkt: &Packet, own_dev_addr: u16) {
-    // Don't report messages that we sent
-    if !started()
-        || (pkt.ll_app().value.src == own_dev_addr && pkt.ll_app().value.dst != own_dev_addr)
-    {
-        return;
-    }
-
-    let data = addr_of!(pkt.ll_app().value) as *const u8;
-    // Compute the CRC of important bits. This is from start of AppCmdValueT.dst (5) to end of AppCmdValueT.par (20)
-    // SAFETY: (4) audited packed-wire view. `data` points at the live packet's
-    // `AppCmdValue` field (20 bytes), and the 15-byte view is the `dst`..`par`
-    // span of that wire layout (offsets 5..20), so it stays inside the
-    // caller-owned packet. The offset is applied with `add`, not by casting the
-    // address to an integer: a `u32` cast truncates the pointer on a 64-bit host
-    // and reads through an address that is no longer inside the packet.
-    let msg = unsafe { slice::from_raw_parts(data.add(5), 20 - 5) };
-
-    // Check if this message is one we sent
-    if UART_SENT_DEDUP.lock().iter().any(|c| c == msg) {
-        // We did, nothing more to do here
-        return;
-    }
-
-    let mut msg: UartData = UartData {
-        len: UART_DATA_LEN as u32,
-        data: [0; UART_DATA_LEN],
-    };
-
-    msg.data[MSG_TYPE_INDEX] = u8::from(UartMsg::MeshMessage);
-    for i in 0..size_of::<AppCmdValue>() {
-        // SAFETY: (4) audited packed-wire copy. `i < size_of::<AppCmdValue>()` (20) and
-        // the destination offset `3 + i` stays below `UART_DATA_LEN` (44), so both the
-        // `msg.data` store and the `data` load stay in bounds of their buffers.
-        unsafe { *msg.data.as_mut_ptr().offset(3 + i as isize) = *data.add(i) };
-    }
-
-    let _ = send_message(&msg);
-}
-
 #[coverage(off)]
 #[embassy_executor::task]
 pub async fn uart_sender(
@@ -368,6 +312,11 @@ pub async fn uart_receiver() {
 }
 
 /// Whether the UART bridge has been started by an incoming frame.
+///
+/// Only the tests read this now: the observation path asks the platform's
+/// mirrored [`tlsr8266_platform::mesh::observations::host_started`] flag, and
+/// the sender task parks on [`UART_STARTED_SIGNAL`].
+#[cfg(test)]
 pub fn started() -> bool {
     UART_SENDER_STARTED.load(Ordering::Relaxed)
 }
@@ -672,6 +621,8 @@ fn handle_received_frame(msg: &UartData) -> Option<[u8; 3]> {
     // `uart_sender` and let the application enable the status reporting the
     // host expects (before the initial dump that enabling performs).
     if !UART_SENDER_STARTED.swap(true, Ordering::Relaxed) {
+        // The platform's observation path only relays once a host exists.
+        tlsr8266_platform::mesh::observations::set_host_started(true);
         UART_STARTED_SIGNAL.signal(());
         dispatch_uart_cmd(UartCommand::HostAttached);
     }
@@ -679,7 +630,7 @@ fn handle_received_frame(msg: &UartData) -> Option<[u8; 3]> {
     match decode_command(msg) {
         Some(cmd) => {
             // Record what we are about to relay before the mesh can echo it
-            // back through `on_mesh_rx_packet`.
+            // back through `observations::observe_frame`.
             if let UartCommand::LightCtrl { .. } = cmd {
                 record_sent_fingerprint(fingerprint(msg));
             }
@@ -701,14 +652,22 @@ async fn wait_for_outgoing_message(
 }
 
 fn record_sent_fingerprint(fingerprint: Fingerprint) {
-    let mut sent = UART_SENT_DEDUP.lock();
-    if sent.is_full() {
-        sent.pop_front();
+    {
+        let mut sent = UART_SENT_DEDUP.lock();
+        if sent.is_full() {
+            sent.pop_front();
+        }
+
+        let push_result = sent.push_back(fingerprint);
+        debug_assert!(push_result.is_ok());
+        let _ = push_result;
     }
 
-    let push_result = sent.push_back(fingerprint);
-    debug_assert!(push_result.is_ok());
-    let _ = push_result;
+    // Mirror into the platform's observation table: the platform owns the "do
+    // not relay this echo to the host" decision, and the transport keeps the
+    // same history only for its own retry bookkeeping. The guards must never
+    // nest, so the UART guard is dropped first.
+    tlsr8266_platform::mesh::observations::record_sent_fingerprint(&fingerprint);
 }
 
 fn prepare_outgoing_message(msg: &mut UartData, ack_counter: &mut u8) {
@@ -811,6 +770,7 @@ pub fn reset_for_test() {
     *UART_HW.lock() = UartDriver::default_const();
     UART_SENT_DEDUP.lock().clear();
     UART_SENDER_STARTED.store(false, Ordering::Relaxed);
+    tlsr8266_platform::mesh::observations::reset_for_test();
     UART_LAST_ACK.store(0, Ordering::Relaxed);
     UART_RX_DROPPED.store(0, Ordering::Relaxed);
     UART_TX_RETRIES.store(0, Ordering::Relaxed);
@@ -838,7 +798,6 @@ mod tests {
     use futures::executor::block_on;
     use futures::task::noop_waker;
     use mesh_protocol::crc::crc16;
-    use mesh_protocol::packet_types::{PacketL2capHead, PacketLlApp};
     use mesh_protocol::uart::{UART_CRC_OFFSET, UART_PAYLOAD_OFFSET};
     use std::sync::Mutex as StdMutex;
     use std::task::{Context, Poll};
@@ -870,40 +829,6 @@ mod tests {
     fn reset_fakes() {
         FakeMmio::reset();
         fake_clock::reset();
-    }
-
-    /// Create a test packet with the given parameters
-    fn create_test_packet(
-        sno: [u8; 3],
-        src: u16,
-        dst: u16,
-        op: u8,
-        vendor_id: u16,
-        par: [u8; 10],
-    ) -> Packet {
-        Packet {
-            ll_app: PacketLlApp {
-                head: PacketL2capHead {
-                    dma_len: 0,
-                    _type: 0,
-                    rf_len: 0,
-                    l2cap_len: 0,
-                    chan_id: 0,
-                },
-                opcode: 0,
-                handle: 0,
-                handle1: 0,
-                value: AppCmdValue {
-                    sno,
-                    src,
-                    dst,
-                    op,
-                    vendor_id,
-                    par,
-                },
-                rsv: [0; 10],
-            },
-        }
     }
 
     /// Builds a `UartData` frame with a valid CRC, matching the pattern used by
@@ -1814,248 +1739,6 @@ mod tests {
             [0; 3],
             "the registered command handler must be cleared"
         );
-    }
-
-    /// Tests the on_mesh_rx_packet function when UART is not started.
-    ///
-    /// # Algorithm
-    ///
-    /// 1. Reset the module state
-    /// 2. Create a test packet
-    /// 3. Ensure UART is not started
-    /// 4. Call on_mesh_rx_packet with the test packet
-    /// 5. Verify no message was sent to UART
-    #[test]
-    fn test_on_mesh_rx_packet_not_started() {
-        reset_for_test();
-
-        let packet = create_test_packet([1, 2, 3], 0x1234, 0x5678, 0x01, 0xABCD, [0; 10]);
-
-        on_mesh_rx_packet(&packet, 0);
-
-        assert_eq!(UART_TX_CHANNEL.len(), 0);
-    }
-
-    /// Tests the on_mesh_rx_packet function when message is from our device.
-    ///
-    /// # Algorithm
-    ///
-    /// 1. Reset the module state
-    /// 2. Create a test packet with our device address as source
-    /// 3. Start the bridge
-    /// 4. Call on_mesh_rx_packet with the test packet
-    /// 5. Verify no message was sent to UART
-    #[test]
-    fn test_on_mesh_rx_packet_from_our_device() {
-        reset_for_test();
-        let own_dev_addr = 0x1234;
-
-        let packet = create_test_packet([1, 2, 3], own_dev_addr, 0x5678, 0x01, 0xABCD, [0; 10]);
-
-        start_bridge();
-
-        on_mesh_rx_packet(&packet, own_dev_addr);
-
-        assert_eq!(UART_TX_CHANNEL.len(), 0);
-    }
-
-    /// Tests the on_mesh_rx_packet function when message is a duplicate.
-    ///
-    /// # Algorithm
-    ///
-    /// 1. Reset the module state
-    /// 2. Create a test packet
-    /// 3. Start the bridge
-    /// 4. Add the message to the sent deque
-    /// 5. Call on_mesh_rx_packet with the test packet
-    /// 6. Verify no message was sent to UART
-    #[test]
-    fn test_on_mesh_rx_packet_duplicate_message() {
-        reset_for_test();
-
-        let packet = create_test_packet([1, 2, 3], 0x1234, 0x5678, 0x01, 0xABCD, [0; 10]);
-
-        start_bridge();
-
-        // Add the message to the sent deque (simulating we sent this message)
-        // The on_mesh_rx_packet function extracts data from offset 5 (dst) for 15 bytes
-        // This corresponds to: dst(2) + op(1) + vendor_id(2) + par(10) = 15 bytes
-        let msg_data = [0x78, 0x56, 0x01, 0xCD, 0xAB, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        UART_SENT_DEDUP.lock().push_back(msg_data).unwrap();
-
-        on_mesh_rx_packet(&packet, 0);
-
-        assert_eq!(UART_TX_CHANNEL.len(), 0);
-    }
-
-    /// Tests the on_mesh_rx_packet function with a valid new message.
-    ///
-    /// This is also the 64-bit regression: the `AppCmdValue` view is taken with
-    /// pointer arithmetic (`data.add(5)`), never by truncating the address to
-    /// 32 bits, so every byte of the 20-byte wire struct arrives intact on a
-    /// host whose pointers are wider than the target's.
-    ///
-    /// # Algorithm
-    ///
-    /// 1. Reset the module state
-    /// 2. Create a test packet with valid data
-    /// 3. Start the bridge
-    /// 4. Call on_mesh_rx_packet with the test packet
-    /// 5. Verify a message was sent to UART with correct format
-    #[test]
-    fn test_on_mesh_rx_packet_valid_message() {
-        reset_for_test();
-
-        let packet = create_test_packet(
-            [1, 2, 3],
-            0x1234,
-            0x5678,
-            0x01,
-            0xABCD,
-            [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0, 0, 0, 0, 0],
-        );
-
-        start_bridge();
-
-        on_mesh_rx_packet(&packet, 0);
-
-        assert_eq!(UART_TX_CHANNEL.len(), 1);
-
-        // Get the sent message
-        let sent_msg = UART_TX_CHANNEL.try_receive().unwrap();
-
-        // Verify message format
-        assert_eq!(sent_msg.data[2], u8::from(UartMsg::MeshMessage));
-
-        // Verify the AppCmdValue data was copied correctly
-        // sno (3 bytes)
-        assert_eq!(sent_msg.data[3], 1);
-        assert_eq!(sent_msg.data[4], 2);
-        assert_eq!(sent_msg.data[5], 3);
-
-        // src (2 bytes) - little endian
-        assert_eq!(sent_msg.data[6], 0x34);
-        assert_eq!(sent_msg.data[7], 0x12);
-
-        // dst (2 bytes) - little endian
-        assert_eq!(sent_msg.data[8], 0x78);
-        assert_eq!(sent_msg.data[9], 0x56);
-
-        // op (1 byte)
-        assert_eq!(sent_msg.data[10], 0x01);
-
-        // vendor_id (2 bytes) - little endian
-        assert_eq!(sent_msg.data[11], 0xCD);
-        assert_eq!(sent_msg.data[12], 0xAB);
-
-        // par (10 bytes)
-        assert_eq!(sent_msg.data[13], 0xAA);
-        assert_eq!(sent_msg.data[14], 0xBB);
-        assert_eq!(sent_msg.data[15], 0xCC);
-        assert_eq!(sent_msg.data[16], 0xDD);
-        assert_eq!(sent_msg.data[17], 0xEE);
-        assert_eq!(sent_msg.data[18], 0);
-        assert_eq!(sent_msg.data[19], 0);
-        assert_eq!(sent_msg.data[20], 0);
-        assert_eq!(sent_msg.data[21], 0);
-        assert_eq!(sent_msg.data[22], 0);
-    }
-
-    /// The dedupe key is the `AppCmdValue` `dst`..`par` span (offsets 5..20 of
-    /// the wire struct), so a command recorded from the host suppresses exactly
-    /// that echo and nothing else.
-    #[test]
-    fn test_on_mesh_rx_packet_dedupes_on_the_dst_to_par_span() {
-        reset_for_test();
-        start_bridge();
-
-        let packet = create_test_packet(
-            [9, 8, 7],
-            0x0102,
-            0x0304,
-            0x05,
-            0x0607,
-            [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19],
-        );
-        let value = packet.ll_app().value;
-        let expected = [
-            value.dst as u8,
-            (value.dst >> 8) as u8,
-            value.op,
-            value.vendor_id as u8,
-            (value.vendor_id >> 8) as u8,
-            0x10,
-            0x11,
-            0x12,
-            0x13,
-            0x14,
-            0x15,
-            0x16,
-            0x17,
-            0x18,
-            0x19,
-        ];
-        UART_SENT_DEDUP.lock().push_back(expected).unwrap();
-
-        on_mesh_rx_packet(&packet, 0);
-
-        assert_eq!(
-            UART_TX_CHANNEL.len(),
-            0,
-            "the recorded dst..par span must suppress the echo"
-        );
-    }
-
-    /// Tests the on_mesh_rx_packet function with different message types.
-    ///
-    /// # Algorithm
-    ///
-    /// 1. Reset the module state
-    /// 2. Create test packets with different op codes and parameters
-    /// 3. Start the bridge
-    /// 4. Call on_mesh_rx_packet with each test packet
-    /// 5. Verify messages were sent to UART with correct data
-    #[test]
-    fn test_on_mesh_rx_packet_different_message_types() {
-        reset_for_test();
-
-        start_bridge();
-
-        // Test case 1: Light control message
-        let packet1 = create_test_packet(
-            [10, 20, 30],
-            0x1111,
-            0x2222,
-            0x02,
-            0x1111,
-            [0x01, 0x02, 0x03, 0x04, 0x05, 0, 0, 0, 0, 0],
-        );
-
-        on_mesh_rx_packet(&packet1, 0);
-
-        // Test case 2: Status request message
-        let packet2 = create_test_packet(
-            [40, 50, 60],
-            0x3333,
-            0x4444,
-            0x03,
-            0x2222,
-            [0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0, 0, 0, 0, 0],
-        );
-
-        on_mesh_rx_packet(&packet2, 0);
-
-        assert_eq!(UART_TX_CHANNEL.len(), 2);
-
-        // Check first message by popping and checking
-        let msg1 = UART_TX_CHANNEL.try_receive().unwrap();
-        assert_eq!(msg1.data[2], u8::from(UartMsg::MeshMessage));
-        assert_eq!(msg1.data[10], 0x02); // op code
-
-        // Check second message
-        let msg2 = UART_TX_CHANNEL.try_receive().unwrap();
-        assert_eq!(msg2.data[2], u8::from(UartMsg::MeshMessage));
-        assert_eq!(msg2.data[10], 0x03); // op code
     }
 
     /// The idle `uart_send_async` path arms DMA1 exactly once and returns.

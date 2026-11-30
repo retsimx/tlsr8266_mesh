@@ -14,55 +14,30 @@
  */
 
 use core::mem::size_of;
-use core::ops::DerefMut;
 use core::ptr::addr_of;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize};
 
-use crate::ble::connection::{
-    BLE_PERIPHERAL_LINK_COMMAND, BLE_PERIPHERAL_LINK_STATE, SLAVE_CONNECTED_TICK, SLAVE_DATA_VALID,
-    SLAVE_LINK_INTERVAL,
-};
-use crate::ble::flash_config::{dev_addr_with_mac_flag, retrieve_dev_grp_address};
-use crate::ble::status::{
-    rf_link_slave_read_status_abort, rf_link_slave_read_status_par_init,
-    rf_link_slave_read_status_stop, DEVICE_STATUS_READ_BUSY_TIMESTAMP,
-    DEVICE_STATUS_READ_UNICAST_MODE, DEVICE_STATUS_TICK_COUNTER, NOTIFICATION_REQUEST_MASK_INDEX,
-    SLAVE_READ_STATUS_BUSY,
-};
-use crate::callbacks::{on_light_data, on_light_response};
-use crate::coex::{FrameAuth, RadioCoexistence};
+// Channel spacing is a real-time requirement: only the target waits between hops.
+#[cfg(target_os = "none")]
+use embassy_time::{Duration, Timer};
+
+use crate::ble::connection::{BLE_PERIPHERAL_LINK_STATE, SLAVE_CONNECTED_TICK};
+use crate::ble::flash_config::SYS_CHN_LISTEN;
+use crate::coex::{FrameIngressTag, RadioCoexistence, RadioFrame};
 use crate::config::radio_config;
-use crate::mesh_ll::node_status::{
-    mesh_node_table_init, rf_link_match_group_mac, GENERAL_MESSAGE_SEQUENCE_NUMBER,
-    MESH_LISTEN_INTERVAL_US, PKT_LIGHT_DATA, PKT_LIGHT_STATUS, STATUS_MESSAGE_SEQUENCE_NUMBER,
-};
-use crate::mesh_ll::packet_processing::{
-    parse_ble_packet_op_params, rf_link_is_notify_req, rf_link_slave_add_status,
-};
-use crate::queues::enqueue_mesh_rx;
+use crate::irq::mesh::MESH_LISTEN_INTERVAL_US;
 use crate::rf::tables::{TBL_AGC, TBL_RF_INI, TBL_RF_POWER};
-use crate::types::{
-    LightRxBuff, RfOperationState, BRIDGE_MAX_CNT, GET_DEV_ADDR, GET_GROUP1, GET_GROUP2,
-    GET_GROUP3, GET_STATUS, GET_USER_NOTIFY, LGT_CMD_CONFIG_DEV_ADDR, LGT_CMD_DEV_ADDR_RSP,
-    LGT_CMD_LIGHT_CONFIG_GRP, LGT_CMD_LIGHT_GRP_REQ, LGT_CMD_LIGHT_GRP_RSP1,
-    LGT_CMD_LIGHT_GRP_RSP2, LGT_CMD_LIGHT_GRP_RSP3, LGT_CMD_LIGHT_ONOFF, LGT_CMD_LIGHT_READ_STATUS,
-    LGT_CMD_LIGHT_STATUS, LGT_CMD_USER_NOTIFY_REQ, LGT_CMD_USER_NOTIFY_RSP, LIGHT_RX_BUFF_COUNT,
-    MAX_GROUP_COUNT, PKT_VAL_MAC_APP_HOP_COUNT, PKT_VAL_MAC_APP_LINK_INTERVAL,
-    PKT_VAL_MAC_APP_RESPONSE_TYPE, PKT_VAL_MAC_APP_TTC,
-};
+use crate::types::{LightRxBuff, RfOperationState, LIGHT_RX_BUFF_COUNT};
 use mesh_protocol::const_assert;
 use mesh_protocol::crc::crc16;
-use mesh_protocol::mesh_types::{
-    LGT_CMD_END_OTA_REQ, LGT_CMD_END_OTA_RSP, LGT_CMD_OTA_DATA_REQ, LGT_CMD_OTA_DATA_RSP,
-};
 use mesh_protocol::packet_types::{
-    AdvPrivate, AdvRspPrivate, Packet, PacketAttErrRsp, PacketAttRawValue, PacketAttValue,
-    PacketCtrlUnknown, PacketL2capHead, PacketLlInit, RfPacketAdvIndModuleT,
+    AdvPrivate, AdvRspPrivate, Packet, PacketAttErrRsp, PacketAttRawValue, PacketCtrlUnknown,
+    PacketL2capHead, PacketLlInit, RfPacketAdvIndModuleT,
 };
 use tlsr8266_hal::common::sync::{CriticalSectionMutex, SimplifyLS};
-use tlsr8266_hal::drivers::flash::{flash_read_page, flash_write_page};
+use tlsr8266_hal::drivers::flash::flash_read_page;
 use tlsr8266_hal::mcu::analog::{analog_read, analog_write};
-use tlsr8266_hal::mcu::clock::{is_16mhz_xtal, CLOCK_SYS_CLOCK_1US};
+use tlsr8266_hal::mcu::clock::{clock_time, is_16mhz_xtal, CLOCK_SYS_CLOCK_1US};
 use tlsr8266_hal::mcu::cmd_table::{load_tbl_cmd_set, TBLCMDSET};
 use tlsr8266_hal::mcu::random::rand;
 use tlsr8266_pac::BIT;
@@ -142,15 +117,6 @@ pub(crate) fn apply_vendor_id(vendor_id: u16) {
 /// Tracks whether the device is in advertising, connected, receiving, mesh listening, or idle state.
 pub static CURRENT_RF_STATE: CriticalSectionMutex<RfOperationState> =
     CriticalSectionMutex::new(RfOperationState::Idle);
-
-/// Group addresses that this device belongs to (up to 8 groups).
-/// Used for group-based lighting control where multiple devices respond to the same command.
-pub(crate) static GROUP_ADDRESS: CriticalSectionMutex<[u16; MAX_GROUP_COUNT as usize]> =
-    CriticalSectionMutex::new([0; MAX_GROUP_COUNT as usize]);
-
-/// Device MAC address used for network identification.
-/// 6-byte IEEE MAC address uniquely identifying this device in the mesh network.
-pub(crate) static MAC_ID: CriticalSectionMutex<[u8; 6]> = CriticalSectionMutex::new([0; 6]);
 
 /// BLE advertising data payload.
 /// Contains flags and service information broadcast during BLE advertising.
@@ -264,10 +230,6 @@ pub(crate) static PKT_ERR_RSP: Packet = Packet {
 /// Points to the next available slot for storing incoming light control packets.
 pub static LIGHT_RX_BUFFER_WRITE_POINTER: AtomicUsize = AtomicUsize::new(0);
 
-/// Unique 16-bit address assigned to this device within the mesh network.
-/// Used for addressing and routing messages to/from this specific device.
-pub(crate) static DEVICE_ADDRESS: AtomicU16 = AtomicU16::new(0);
-
 /// RF transmit power base setting controlling signal strength.
 /// Hardware register value determining the baseline transmission power level.
 static RF_TP_BASE: AtomicU32 = AtomicU32::new(0x1D);
@@ -295,23 +257,9 @@ pub const MAX_MESH_NAME_LEN: usize = if 31 - ADV_PRIVATE_SIZE - 2 < 16 {
     16
 };
 
-/// Flag indicating mesh device address configuration is pending MAC validation.
-/// When true: Device address configuration requires MAC address validation before completion.
-/// When false: MAC address validation completed successfully, device address is configured.
-/// Used during mesh pairing to track the device address configuration state.
-pub(crate) static MESH_DEVICE_ADDRESS_VALIDATION_PENDING: AtomicBool = AtomicBool::new(false);
-
-/// Next position index for device group address allocation.
-/// Points to the next available slot in the group address table.
-pub(crate) static MESH_GROUP_ADDRESS_NEXT_POSITION: AtomicU16 = AtomicU16::new(0);
-
 /// Flash configuration index for persistent storage operations.
 /// Current position in flash memory for configuration data.
 pub(crate) static FLASH_CONFIGURATION_INDEX: AtomicI32 = AtomicI32::new(0);
-
-/// Next position for device address allocation in mesh network.
-/// Used for assigning unique addresses to new mesh devices.
-pub(crate) static MESH_DEVICE_ADDRESS_NEXT_POSITION: AtomicU16 = AtomicU16::new(0);
 
 /// Flag controlling BLE advertising state.
 /// When true, device actively advertises its presence for discovery.
@@ -454,6 +402,45 @@ pub fn rf_set_rxmode() {
     write_reg_rf_txrx_state(RF_TRX_OFF | BIT!(5)); // RX enable
 }
 
+/// Transmit one mesh packet on every listen channel.
+///
+/// This is the whole transmit policy the radio owns: a random start channel,
+/// one scheduled RX-to-TX burst per entry of [`SYS_CHN_LISTEN`] (wrapping), and
+/// a return to receive mode afterwards. *When* a packet is sent, and how often,
+/// is platform policy; the platform supplies the pairing access code and the
+/// packet bytes.
+///
+/// The 600 µs inter-channel spacing is a real-time RF requirement, so only the
+/// target waits: a host build has no timer driver and only exercises the
+/// register sequence.
+pub async fn transmit_mesh_packet(pkt: &mut Packet, access_code: u32) {
+    // Pick a random start channel
+    let start_chan_idx = rand() as usize;
+
+    // Send the packet on each channel
+    for channel_index in start_chan_idx..start_chan_idx + SYS_CHN_LISTEN.len() {
+        // This block needs to operate in a critical section
+        critical_section::with(|_| {
+            // Configure the BLE mode
+            rf_set_tx_rx_off();
+            rf_set_ble_access_code(access_code);
+            rf_set_ble_crc_adv();
+
+            rf_set_ble_channel(SYS_CHN_LISTEN[channel_index % SYS_CHN_LISTEN.len()]);
+            rf_start_srx2tx(
+                addr_of!(*pkt) as u32,
+                clock_time() + CLOCK_SYS_CLOCK_1US * 30,
+            );
+        });
+
+        // Let the transmission on this channel finish before hopping.
+        #[cfg(target_os = "none")]
+        Timer::after(Duration::from_micros(600)).await;
+    }
+
+    rf_set_rxmode();
+}
+
 /**
  * Disable both RF transmitter and receiver
  *
@@ -524,343 +511,6 @@ pub fn rf_clear_rx_irq() {
     write_reg_rf_irq_status(FLD_RF_IRQ_MASK::IRQ_RX.bits())
 }
 
-/**
- * Determine the appropriate response type for a command
- *
- * Maps BLE command opcodes to their corresponding response types based on the command
- * opcode and an additional parameter. This function matches opcodes to their response types,
- * with special handling for group operations where the parameter value affects the response.
- *
- * @param opcode - The command opcode to find the response type for
- * @param param_val - An additional parameter that modifies the response type in some cases (especially for group operations)
- * @return The appropriate response type code for the given command
- */
-fn rf_link_get_rsp_type(opcode: u8, param_val: u8) -> u8 {
-    match opcode {
-        LGT_CMD_LIGHT_READ_STATUS => LGT_CMD_LIGHT_STATUS,
-
-        LGT_CMD_LIGHT_GRP_REQ => match param_val {
-            GET_GROUP1 => LGT_CMD_LIGHT_GRP_RSP1,
-            GET_GROUP2 => LGT_CMD_LIGHT_GRP_RSP2,
-            GET_GROUP3 => LGT_CMD_LIGHT_GRP_RSP3,
-            _ => LGT_CMD_LIGHT_GRP_RSP1, // Default response for other values
-        },
-
-        LGT_CMD_LIGHT_CONFIG_GRP => LGT_CMD_LIGHT_GRP_RSP1,
-        LGT_CMD_CONFIG_DEV_ADDR => LGT_CMD_DEV_ADDR_RSP,
-
-        0 => 1, // No constant defined for this case
-        LGT_CMD_OTA_DATA_REQ => LGT_CMD_OTA_DATA_RSP,
-        LGT_CMD_END_OTA_REQ => LGT_CMD_END_OTA_RSP,
-        LGT_CMD_USER_NOTIFY_REQ => LGT_CMD_USER_NOTIFY_RSP,
-
-        7 => 8, // No constant defined for this case
-
-        // Default for any other opcode
-        _ => 0xff,
-    }
-}
-
-/**
- * Initializes a status read response operation for BLE mesh packets
- *
- * This function prepares the packet data structures needed to respond to a status
- * read request from a remote device. It performs the following operations:
- * 1. Records the current time as the start of the read operation
- * 2. Determines the appropriate response type based on the packet's opcode and parameters
- * 3. Sets unicast/broadcast flags based on the destination address
- * 4. Clears specific packet fields based on packet type and addressing mode
- * 5. Initializes status tracking data structures to store responses
- *
- * For unicast packets (directed to a specific device), destination-specific fields
- * are cleared. For LGT_CMD_LIGHT_READ_STATUS packets, additional fields are zeroed
- * and the status tick value is copied into the packet.
- *
- * @param pkt_light_data - The packet to prepare for status response
- */
-fn rf_link_slave_read_status_start<C: RadioCoexistence>(pkt_light_data: &mut Packet) {
-    // Record the time when the status read operation started
-    DEVICE_STATUS_READ_BUSY_TIMESTAMP.set(read_reg_system_tick());
-
-    // Extract opcode and parameter for determining response type
-    let opcode = pkt_light_data.att_cmd().value.val[0] & 0x3f;
-    let param = pkt_light_data.att_cmd().value.val[4];
-
-    // Determine the appropriate response type based on the opcode and parameter
-    SLAVE_READ_STATUS_BUSY.set(rf_link_get_rsp_type(opcode, param));
-
-    // Check if this is a unicast (directed to a specific device) or broadcast request
-    let is_unicast = (pkt_light_data.att_cmd().value.dst[1] & 0x80) == 0;
-    DEVICE_STATUS_READ_UNICAST_MODE.set(is_unicast);
-
-    // For unicast packets, clear fields for device-specific information
-    if is_unicast {
-        pkt_light_data.att_cmd_mut().value.val[8..8 + 4].fill(0);
-        pkt_light_data.att_cmd_mut().value.val[12] = 1;
-    } else {
-        pkt_light_data.att_cmd_mut().value.val[12] = 0;
-    }
-
-    // Special handling for LGT_CMD_LIGHT_READ_STATUS
-    if opcode == LGT_CMD_LIGHT_READ_STATUS {
-        // Clear parameter and destination info fields
-        pkt_light_data.att_cmd_mut().value.val[4..4 + 4 + 4].fill(0);
-
-        // Store the status tick value
-        pkt_light_data.att_cmd_mut().value.val[3] = DEVICE_STATUS_TICK_COUNTER.get();
-    }
-
-    // Initialize parameters for status response handling
-    if rf_link_slave_read_status_par_init::<C>() {
-        NOTIFICATION_REQUEST_MASK_INDEX.set(0);
-    } else {
-        rf_link_slave_read_status_abort();
-        NOTIFICATION_REQUEST_MASK_INDEX.set(0);
-    }
-}
-
-/**
- * Process an unencrypted BLE mesh packet for data transfer
- *
- * This function handles received BLE mesh packets that don't require decryption
- * (either they were already decrypted or are meant to be processed in raw form).
- * It performs packet validation, sequence number checking, parameter extraction,
- * and appropriate response handling based on the packet opcode.
- *
- * Algorithm:
- * 1. Validate packet length requirements (minimum size check)
- * 2. Check if this is a duplicate packet by comparing sequence numbers
- * 3. Extract operation parameters from the packet
- * 4. Determine if packet targets this device (by group or direct addressing)
- * 5. Process command based on opcode, with special handling for:
- *    - Device address configuration
- *    - Group operations
- *    - Status read requests
- *    - Notification commands
- * 6. Update internal state based on the received command
- * 7. Handle response packets for various command types
- * 8. Set up notification structures for asynchronous responses
- *
- * @param data - The BLE mesh packet to process
- * @return true if packet was successfully processed or is a duplicate, false otherwise
- */
-fn rf_link_slave_data_write_no_dec<C: RadioCoexistence>(data: &Packet) {
-    // Validate minimum packet size requirement
-    // RF length must be at least 0x11 bytes for valid command packets
-    if data.head().rf_len < 0x11 {
-        return;
-    }
-
-    // Extract the sequence number from the packet
-    // The sequence number is used to detect duplicate packets and prevent reprocessing
-    let sno = data.att_write().value.sno;
-
-    // Check if this is a duplicate packet (same sequence number as the last one)
-    // Return true for duplicates to avoid reprocessing the same command
-    if sno == *GENERAL_MESSAGE_SEQUENCE_NUMBER.lock() {
-        return;
-    }
-
-    // Extract operation command and parameters from the packet using the refactored function
-    let (_success, op_cmd, op_cmd_len, params, _params_len) =
-        parse_ble_packet_op_params(data, false);
-
-    // Determine if this packet targets this device by checking:
-    // 1. If it matches one of the device's configured group addresses (group_match)
-    // 2. If it directly targets this device's address (device_match)
-    let (group_match, device_match) = rf_link_match_group_mac(data);
-
-    // Extract the operation code (opcode) and destination address information
-    let op = if op_cmd_len == 3 {
-        op_cmd[0] & 0x3f // Extract the lower 6 bits as the opcode (masking out flag bits)
-    } else {
-        0 // Default opcode if no valid command found
-    };
-
-    // Extract destination address from the packet
-    // The destination high byte is at index 6 in the value array
-    let mut dst_addr = data.att_write().value.dst[1] as u32;
-
-    // Special handling for device address configuration command targeting broadcast address
-    // The high bit of destination address indicates a special broadcast configuration
-    if op == LGT_CMD_CONFIG_DEV_ADDR && (dst_addr & 0x80) != 0 {
-        // Validate mandatory parameter values for broadcast device address configuration
-        // Parameters 0 and 1 must be 0xFF for this command type
-        if params[0] != 0xff || params[1] != 0xff {
-            return;
-        }
-        // Construct 16-bit destination address from bytes 5-6
-        dst_addr = (dst_addr << 8) | data.att_write().value.dst[0] as u32;
-    } else {
-        // For non-device-address commands, construct the destination address
-        dst_addr = (dst_addr << 8) | data.att_write().value.dst[0] as u32;
-
-        // Special handling for light on/off commands with broadcast bit set
-        // The high bit of the 16-bit address indicates broadcast when set
-        let is_broadcast = ((!dst_addr << 0x10) as i32) < 0;
-        if is_broadcast && op == LGT_CMD_LIGHT_ONOFF {
-            // If destination is 0, use the device's own address for notification
-            if dst_addr == 0 {
-                dst_addr = DEVICE_ADDRESS.get() as u32;
-            }
-            // mesh_node_check_force_notify(uVar4, params[0]);
-        }
-    }
-
-    // Lock the global packet buffers for response preparation
-    let mut pkt_light_status = PKT_LIGHT_STATUS.lock();
-    let mut pkt_light_data = PKT_LIGHT_DATA.lock();
-
-    // Reset the packet value fields to prepare for new data
-    pkt_light_data.att_cmd_mut().value = PacketAttValue::default();
-    pkt_light_status.att_cmd_mut().value = PacketAttValue::default();
-
-    // Create a clone of the packet instead of using unsafe raw memory operations
-    // First clone the packet header which has the same structure
-    *pkt_light_data = *data;
-
-    // Configure the BLE packet headers for the response
-    // These values define the packet format according to the BLE specification
-    pkt_light_data.head_mut().chan_id = 0xff03; // Vendor-specific channel ID
-    pkt_light_data.head_mut().dma_len = 0x27; // DMA buffer length
-    pkt_light_data.head_mut().rf_len = 0x25; // RF packet length
-    pkt_light_data.head_mut().l2cap_len = 0x21; // L2CAP layer length
-
-    // Set the source device address in the packet using safe method
-    // This ensures the recipient knows which device sent the response
-    let device_addr = DEVICE_ADDRESS.get();
-    pkt_light_data.att_cmd_mut().opcode = device_addr as u8;
-    pkt_light_data.att_cmd_mut().value.src[0] = (device_addr & 0xFF) as u8;
-    pkt_light_data.att_cmd_mut().value.src[1] = ((device_addr >> 8) & 0xFF) as u8;
-
-    // Process the command data if this packet is intended for this device
-    // (either directly targeted or matches one of our group addresses)
-    if device_match || group_match {
-        on_light_data(&pkt_light_data);
-    }
-
-    // Update the stored sequence number with the one from this packet
-    // This prevents duplicate processing if the same packet is received again
-    *GENERAL_MESSAGE_SEQUENCE_NUMBER.lock() = sno;
-
-    // Store the command opcode for potential future reference
-    BLE_PERIPHERAL_LINK_COMMAND.set(op);
-
-    // For non-notification commands, handle the command directly
-    if !rf_link_is_notify_req::<C>(op) {
-        // If a status read operation was in progress, stop it
-        if SLAVE_READ_STATUS_BUSY.get() != 0 {
-            rf_link_slave_read_status_stop::<C>();
-        }
-
-        // Extract the destination address from the packet in a safe way
-        let dst_addr_bytes = [data.att_write().value.dst[0], data.att_write().value.dst[1]];
-        let dst_addr_u16 = u16::from_le_bytes(dst_addr_bytes);
-
-        // Set the data validity flag based on addressing mode
-        let needs_bridge_forwarding = !device_match && dst_addr_u16 != 0;
-        if needs_bridge_forwarding {
-            SLAVE_DATA_VALID.set(BRIDGE_MAX_CNT + 1); // Needs bridge forwarding
-        } else {
-            SLAVE_DATA_VALID.set(0); // No bridge forwarding needed
-        }
-        return;
-    }
-
-    // For notification request commands, prepare the status response
-    // Initialize status packet fields for the response
-    pkt_light_status.att_cmd_mut().value.val[PKT_VAL_MAC_APP_TTC] = 0;
-    pkt_light_status.att_cmd_mut().value.val[PKT_VAL_MAC_APP_HOP_COUNT] = 0;
-
-    // Store the link interval in the packet (converted from microseconds to milliseconds)
-    pkt_light_data.att_cmd_mut().value.val[PKT_VAL_MAC_APP_LINK_INTERVAL] =
-        (SLAVE_LINK_INTERVAL.get() / (CLOCK_SYS_CLOCK_1US * 1000)) as u8;
-
-    // Helper function to determine the appropriate response type for a command
-    let get_response_type = |cmd_op: u8, cmd_params: &[u8]| -> u8 {
-        match cmd_op {
-            LGT_CMD_LIGHT_GRP_REQ => cmd_params[1],
-            LGT_CMD_LIGHT_CONFIG_GRP => GET_GROUP1,
-            LGT_CMD_CONFIG_DEV_ADDR => GET_DEV_ADDR,
-            LGT_CMD_USER_NOTIFY_REQ => GET_USER_NOTIFY,
-            _ => GET_STATUS,
-        }
-    };
-
-    // Determine response timing and type based on device match and command characteristics
-    let has_mac_flag = dev_addr_with_mac_flag(&params);
-    let is_special_addr_config = dst_addr != 0 && op == LGT_CMD_CONFIG_DEV_ADDR && has_mac_flag;
-
-    // Calculate timing delay and response type
-    let (timing, response_type) = if device_match && !is_special_addr_config {
-        // Direct device match: respond immediately with standard response type
-        (0, get_response_type(op, &params))
-    } else if matches!(
-        op,
-        LGT_CMD_LIGHT_GRP_REQ | LGT_CMD_LIGHT_READ_STATUS | LGT_CMD_USER_NOTIFY_REQ
-    ) {
-        // Commands with parameter-based timing: use params[0] for slot assignment
-        (params[0] as u32 * 2 + 1, get_response_type(op, &params))
-    } else if op == LGT_CMD_CONFIG_DEV_ADDR {
-        // Device address configuration: timing depends on MAC flag presence
-        if has_mac_flag {
-            // MAC-based config uses params[3] for slot assignment
-            (params[3] as u32 * 2 + 1, GET_DEV_ADDR)
-        } else {
-            // Standard address config uses maximum bridge delay
-            (BRIDGE_MAX_CNT * 2 + 1, GET_DEV_ADDR)
-        }
-    } else {
-        // All other non-direct commands: use maximum bridge delay
-        (BRIDGE_MAX_CNT * 2 + 1, GET_GROUP1)
-    };
-
-    // Apply the calculated timing and response type
-    SLAVE_DATA_VALID.set(timing);
-    pkt_light_data.att_cmd_mut().value.val[PKT_VAL_MAC_APP_RESPONSE_TYPE] = response_type;
-    pkt_light_status.att_cmd_mut().value.val[PKT_VAL_MAC_APP_RESPONSE_TYPE] = response_type;
-
-    // Initialize the status read response operation
-    // This sets up all necessary state for generating the status response
-    rf_link_slave_read_status_start::<C>(pkt_light_data.deref_mut());
-
-    // Store the sequence number for status tracking
-    *STATUS_MESSAGE_SEQUENCE_NUMBER.lock() = sno;
-
-    // Process the response if this packet is for this device
-    if device_match || group_match {
-        // Copy command data to the status packet
-        let ptr = &pkt_light_data.att_cmd_mut().value.val[3..];
-        pkt_light_status.att_cmd_mut().value.val[3..3 + ptr.len()].copy_from_slice(ptr);
-
-        // Set the sequence number in the status packet
-        pkt_light_status.att_cmd_mut().value.sno = *GENERAL_MESSAGE_SEQUENCE_NUMBER.lock();
-
-        // Set this device's address as the source in the status packet using safe methods
-        // Instead of raw pointer casting
-        let device_addr = DEVICE_ADDRESS.get();
-        pkt_light_status.att_cmd_mut().value.src[0] = (device_addr & 0xFF) as u8;
-        pkt_light_status.att_cmd_mut().value.src[1] = ((device_addr >> 8) & 0xFF) as u8;
-
-        // Create a temporary packet for passing to the response callback
-        // Copy the original packet data to the temporary packet
-        let mut tmp_pkt = data.att_write().value;
-
-        // Set this device's address as the source in the temporary packet
-        let device_addr = DEVICE_ADDRESS.get();
-        tmp_pkt.src[0] = (device_addr & 0xFF) as u8;
-        tmp_pkt.src[1] = ((device_addr >> 8) & 0xFF) as u8;
-
-        // Call the response callback to fill in application-specific status data
-        // If the callback returns true, add the status packet to the response queue
-        if on_light_response(&mut pkt_light_status.att_cmd_mut().value, &tmp_pkt).is_ok() {
-            rf_link_slave_add_status::<C>(&pkt_light_status);
-        }
-    }
-
-    // Return true to indicate successful packet processing
-}
-
 /// True only for a paired-link handle-21 ATT Write Request or Write Command.
 ///
 /// This is deliberately a shallow shape check: the packet is not decrypted and
@@ -877,15 +527,20 @@ pub fn is_gatt_spp_write_packet(data: &Packet) -> bool {
 
 /// GATT/IRQ callback seam for handle-21 SPP ingress.
 ///
-/// The callback validates the paired link and the ATT write shape, then copies
-/// one `Packet` into the existing mesh RX channel. Full/invalid/unpaired cases
-/// return normally; decryption and the no-decrypt bridge run only in task context.
+/// The callback validates the paired link and the ATT write shape, then hands
+/// the frame to the platform's single mesh ingress. The platform owns
+/// decryption, dedup and routing and counts a full-queue drop itself, so a
+/// full queue is deliberately ignored here.
 pub fn rf_link_slave_data_write<C: RadioCoexistence>(data: &Packet) {
     if !C::session_authenticated() || !is_gatt_spp_write_packet(data) {
         return;
     }
 
-    let _ = enqueue_mesh_rx(data);
+    let _ = C::submit_aux_frame(RadioFrame {
+        tag: FrameIngressTag::GattBridge,
+        rf_validated: false,
+        packet: *data,
+    });
 }
 
 /// Direct slice adapter for handle-21 GATT writes.
@@ -913,26 +568,6 @@ pub fn rf_link_slave_data_write_payload<C: RadioCoexistence>(
         },
     };
     rf_link_slave_data_write::<C>(&packet);
-}
-
-/// Task-context SPP seam.
-///
-/// Receives a copied handle-21 packet from `MESH_RX_CHANNEL`, reuses the
-/// existing paired decryption and no-decrypt bridge path, and never executes
-/// from the GATT callback itself.
-pub fn rf_link_slave_data_write_task<C: RadioCoexistence>(data: &mut Packet) {
-    if !C::session_authenticated() || !is_gatt_spp_write_packet(data) {
-        return;
-    }
-
-    let decrypted = if C::security_enabled() {
-        C::auth_gatt_frame(data) == FrameAuth::Accepted
-    } else {
-        true
-    };
-    if decrypted {
-        rf_link_slave_data_write_no_dec::<C>(data);
-    }
 }
 
 /**
@@ -997,25 +632,13 @@ pub fn rf_link_slave_init<C: RadioCoexistence>(interval: u32) {
     // Set RF hardware configuration
     write_reg_rf_tx_wail_settle_time_lo(0x68);
 
-    // Generate a MAC address if one doesn't exist in flash. A failed read is
-    // treated like the blank slot: a zeroed buffer must not pass for a stored
-    // address.
-    let mut mac_check: [u32; 1] = [0];
-    if flash_read_page(cfg.flash_adr_mac, 4, mac_check.as_mut_ptr() as *mut u8).is_err()
-        || mac_check[0] == u32::MAX
-    {
-        // Generate random MAC address values. A failed program leaves the
-        // flash erased, so the next boot takes this same branch again.
-        let mac: [u16; 2] = [rand(), rand()];
-        let _ = flash_write_page(cfg.flash_adr_mac, 4, mac.as_ptr() as *const u8);
-    }
-
-    // Read the MAC address from flash. A failed read leaves the previous (or
-    // zeroed) MAC in place; there is no boot-time channel to report it.
-    let _ = flash_read_page(cfg.flash_adr_mac, 6, MAC_ID.lock().as_mut_ptr());
+    // The platform owns identity: MAC, device address and advertisement
+    // payloads arrive as one snapshot. The radio never reads or writes the
+    // address flash log.
+    let identity = C::link_identity();
 
     // Set the MAC address in the advertisement packet
-    PKT_ADV.lock().adv_ind_module_mut().adv_a = *MAC_ID.lock();
+    PKT_ADV.lock().adv_ind_module_mut().adv_a = identity.mac;
 
     // Configure the advertisement data
     rf_link_slave_set_adv(&ADV_DATA.lock().clone());
@@ -1029,23 +652,17 @@ pub fn rf_link_slave_init<C: RadioCoexistence>(interval: u32) {
     // This ensures the hardware is ready for mesh listening before interrupts fire
     rf_set_ble_access_code(access_code);
 
-    // Set device MAC address in packet templates for responses
-    PKT_LIGHT_DATA.lock().att_cmd_mut().value.src[0..2].copy_from_slice(&MAC_ID.lock()[0..2]);
-    PKT_LIGHT_STATUS.lock().att_cmd_mut().value.src[0..2].copy_from_slice(&MAC_ID.lock()[0..2]);
-
     // Enable advertising
     BLE_PERIPHERAL_ADVERTISING_ENABLED.set(true);
 
-    // Load device group addresses from flash memory
-    retrieve_dev_grp_address();
-
-    // Initialize mesh network node functionality
-    mesh_node_table_init();
-
     // Write device identification info to system memory
     // This includes MAC address, firmware version, and data integrity check
-    let mac_id = MAC_ID.lock();
-    let mac_as_u32 = u32::from_le_bytes([mac_id[0], mac_id[1], mac_id[2], mac_id[3]]);
+    let mac_as_u32 = u32::from_le_bytes([
+        identity.mac[0],
+        identity.mac[1],
+        identity.mac[2],
+        identity.mac[3],
+    ]);
     let build_version = cfg.build_version;
     write_reg32(SRAM_IDENT_MAC, mac_as_u32);
     write_reg32(SRAM_IDENT_VERSION, build_version);
@@ -1383,21 +1000,16 @@ pub fn rf_set_ble_access_code_adv() {
 #[coverage(off)]
 mod tests {
     use super::*;
-    use crate::coex::{STUB_ACCESS_CODE, STUB_LOGGED_IN, STUB_SECURITY_ON};
+    use crate::coex::{STUB_ACCESS_CODE, STUB_LOGGED_IN};
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../tests/fixtures/rust_parser.rs"
     ));
 
-    use crate::callbacks::{set_ble_app_hooks, BleAppHooks};
+    use crate::ble::connection::SLAVE_LINK_INTERVAL;
     use crate::config::set_radio_config;
     use crate::rf::tables::{TBL_AGC, TBL_RF_INI};
-    use core::sync::atomic::Ordering;
-    use mesh_protocol::mesh_types::DEV_ADDR_PAR_WITH_MAC;
-    use mesh_protocol::packet_types::Packet;
-    use mesh_protocol::packet_types::{
-        PacketAttCmd, PacketAttWrite, PacketL2capHead, RfPacketAdvIndModuleT,
-    };
+    use mesh_protocol::packet_types::{PacketAttWrite, PacketL2capHead, RfPacketAdvIndModuleT};
     use tlsr8266_hal::common::sync::SimplifyLS;
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
     use tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog;
@@ -1416,76 +1028,12 @@ mod tests {
         fake_clock::reset();
         tlsr8266_hal::mcu::crypto::fake_crypto::reset();
         FakeFlash::reset();
-        install_noop_hooks();
     }
 
-    /// Count of `on_light_data` dispatches recorded by the installed hook.
-    static RECORDED_LIGHT_DATA: AtomicUsize = AtomicUsize::new(0);
-    /// Device address applied by the provisioning-side test hook.
-    static RECORDED_DEVICE_ADDRESS: AtomicUsize = AtomicUsize::new(0);
-    /// Count of `on_light_response` dispatches recorded by the installed hook.
-    static RECORDED_LIGHT_RESPONSE: AtomicUsize = AtomicUsize::new(0);
-    fn noop_light_data(_pkt: &Packet) {}
-    fn noop_light_response(_rsp: &mut PacketAttValue, _src: &PacketAttValue) -> Result<(), ()> {
-        Err(())
-    }
-    fn noop_uart_mesh_rx(_pkt: &Packet) {}
-
-    /// Records a `on_light_data` dispatch so a test can prove the SDK reached
-    /// the application seam.
-    fn record_light_data(pkt: &Packet) {
-        RECORDED_LIGHT_DATA.fetch_add(1, Ordering::Relaxed);
-        let val0 = pkt.att_write().value.val[0];
-        let val3 = pkt.att_write().value.val[3];
-        let val4 = pkt.att_write().value.val[4];
-        let op = val0 & 0x3f;
-        if op == LGT_CMD_CONFIG_DEV_ADDR {
-            let address = u16::from_le_bytes([val3, val4]);
-            RECORDED_DEVICE_ADDRESS.store(address as usize, Ordering::Relaxed);
-            crate::facade::set_device_address(address);
-            crate::facade::set_dev_addr_validation_pending(false);
-        }
-    }
-
-    /// Records a `on_light_response` dispatch and answers `Ok(())`, which is the
-    /// application behaviour that makes the SDK queue a status packet.
-    fn record_light_response(_rsp: &mut PacketAttValue, _src: &PacketAttValue) -> Result<(), ()> {
-        RECORDED_LIGHT_RESPONSE.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// Installs hooks that record the two seams these tests assert on.
-    fn install_recording_hooks() {
-        RECORDED_LIGHT_DATA.store(0, Ordering::Relaxed);
-        RECORDED_LIGHT_RESPONSE.store(0, Ordering::Relaxed);
-        RECORDED_DEVICE_ADDRESS.store(0, Ordering::Relaxed);
-        set_ble_app_hooks(BleAppHooks {
-            on_light_data: record_light_data,
-            on_light_response: record_light_response,
-            on_uart_mesh_rx: noop_uart_mesh_rx,
-        });
-    }
-
-    /// Restores the neutral hook set the rest of the suite assumes.
-    fn install_noop_hooks() {
-        set_ble_app_hooks(BleAppHooks {
-            on_light_data: noop_light_data,
-            on_light_response: noop_light_response,
-            on_uart_mesh_rx: noop_uart_mesh_rx,
-        });
-    }
-
-    /// Sequence number the packet-handling fixture stores as "already seen".
-    const OLD_SNO: [u8; 3] = [1, 2, 2];
     /// Sequence number the packets under test carry, so they are not duplicates.
     const NEW_SNO: [u8; 3] = [1, 2, 3];
 
-    /// Builds an ATT-write packet the real `parse_ble_packet_op_params` decodes
-    /// as a 3-byte opcode followed by `params`.
-    ///
-    /// `rf_len` is the minimum the handler accepts and `l2cap_len` is exactly
-    /// header (10) + opcode (3) + parameters, so the parser reports
-    /// `op_cmd_len == 3` and `params_len == params.len()`.
+    /// Builds a handle-21 ATT-write frame for the SPP ingress shape check.
     fn decoded_packet(opcode: u8, params: &[u8]) -> Packet {
         let mut packet = Packet {
             att_write: PacketAttWrite {
@@ -1509,51 +1057,13 @@ mod tests {
         packet
     }
 
-    /// Puts every radio/packet global reachable from `rf_link_slave_data_write`
-    /// in the state the retired mocks assumed: a stale sequence number, no group
-    /// membership, no address match, no in-flight status read.
-    fn reset_packet_state() -> RecordingHooksGuard {
+    /// Reset the ingress double and the radio globals the SPP path touches.
+    fn reset_packet_state() {
         reset_host_fakes();
         crate::queues::reset_for_test();
         crate::facade::reset_radio_state_for_test();
-        critical_section::with(|_| {
-            *GENERAL_MESSAGE_SEQUENCE_NUMBER.lock() = OLD_SNO;
-            *STATUS_MESSAGE_SEQUENCE_NUMBER.lock() = [0; 3];
-        });
-        BLE_PERIPHERAL_LINK_COMMAND.set(0xff);
-        SLAVE_DATA_VALID.set(0);
-        crate::coex::TestRadioCoexistence::set_record_index(0);
-        crate::coex::TestRadioCoexistence::set_write_pointer(0);
-        crate::coex::TestRadioCoexistence::set_read_pointer(0);
-        NOTIFICATION_REQUEST_MASK_INDEX.set(0);
         SLAVE_LINK_INTERVAL.set(1000 * CLOCK_SYS_CLOCK_1US);
         write_reg_system_tick(0xaabbccdd);
-        install_recording_hooks();
-        RecordingHooksGuard
-    }
-
-    /// Restores the neutral hook set when a test that installed recording hooks
-    /// ends, including while unwinding from a failed assertion.
-    struct RecordingHooksGuard;
-
-    impl Drop for RecordingHooksGuard {
-        fn drop(&mut self) {
-            install_noop_hooks();
-        }
-    }
-
-    /// Asserts the status path queued exactly one responder record.
-    fn assert_status_recorded() {
-        assert_eq!(
-            crate::coex::TestRadioCoexistence::record_index(),
-            1,
-            "add_status must record one status responder"
-        );
-        assert_eq!(
-            crate::coex::TestRadioCoexistence::write_pointer(),
-            1,
-            "add_status must advance the response buffer write pointer"
-        );
     }
 
     /// A value the analog bank never legitimately holds in these tests, seeded
@@ -1567,9 +1077,6 @@ mod tests {
     const RF_INI_FIRST_VALUE: u8 = 0x02;
     const RF_INI_16MHZ_ANA: u8 = 0x99;
     const RF_INI_16MHZ_ANA_VALUE: u8 = 0x31;
-
-    /// `reg_rnd_number`, the hardware RNG word `rand()` mixes with the clock.
-    const REG_RND_NUMBER: u32 = 0x448;
 
     /// Asserts the leading command of `TBL_RF_INI` was executed.
     fn assert_rf_init_table_applied() {
@@ -1593,94 +1100,6 @@ mod tests {
                 i
             );
         }
-    }
-
-    #[test]
-    fn test_rf_link_get_rsp_type() {
-        // Group 1: Test the LGT_CMD_LIGHT_READ_STATUS opcode
-        assert_eq!(
-            rf_link_get_rsp_type(LGT_CMD_LIGHT_READ_STATUS, 0),
-            LGT_CMD_LIGHT_STATUS
-        );
-        assert_eq!(
-            rf_link_get_rsp_type(LGT_CMD_LIGHT_READ_STATUS, 100),
-            LGT_CMD_LIGHT_STATUS
-        );
-
-        // Group 2: Test the LGT_CMD_LIGHT_GRP_REQ opcode with different parameter values
-        assert_eq!(
-            rf_link_get_rsp_type(LGT_CMD_LIGHT_GRP_REQ, GET_GROUP1),
-            LGT_CMD_LIGHT_GRP_RSP1
-        );
-        assert_eq!(
-            rf_link_get_rsp_type(LGT_CMD_LIGHT_GRP_REQ, GET_GROUP2),
-            LGT_CMD_LIGHT_GRP_RSP2
-        );
-        assert_eq!(
-            rf_link_get_rsp_type(LGT_CMD_LIGHT_GRP_REQ, GET_GROUP3),
-            LGT_CMD_LIGHT_GRP_RSP3
-        );
-        assert_eq!(
-            rf_link_get_rsp_type(LGT_CMD_LIGHT_GRP_REQ, 4),
-            LGT_CMD_LIGHT_GRP_RSP1
-        ); // Default for unknown param
-
-        // Group 3: Test opcodes that return fixed response values
-        assert_eq!(
-            rf_link_get_rsp_type(LGT_CMD_LIGHT_CONFIG_GRP, 0),
-            LGT_CMD_LIGHT_GRP_RSP1
-        );
-        assert_eq!(
-            rf_link_get_rsp_type(LGT_CMD_CONFIG_DEV_ADDR, 0),
-            LGT_CMD_DEV_ADDR_RSP
-        );
-        assert_eq!(rf_link_get_rsp_type(0, 0), 1); // Special case with no constant
-        assert_eq!(
-            rf_link_get_rsp_type(LGT_CMD_OTA_DATA_REQ, 0),
-            LGT_CMD_OTA_DATA_RSP
-        );
-        assert_eq!(
-            rf_link_get_rsp_type(LGT_CMD_END_OTA_REQ, 0),
-            LGT_CMD_END_OTA_RSP
-        );
-        assert_eq!(
-            rf_link_get_rsp_type(LGT_CMD_USER_NOTIFY_REQ, 0),
-            LGT_CMD_USER_NOTIFY_RSP
-        );
-        assert_eq!(rf_link_get_rsp_type(7, 0), 8); // Special case with no constant
-
-        // Group 4: Test default case for unmapped opcodes
-        assert_eq!(rf_link_get_rsp_type(0x02, 0), 0xff);
-        assert_eq!(rf_link_get_rsp_type(0x03, 0), 0xff);
-        assert_eq!(rf_link_get_rsp_type(0x04, 0), 0xff);
-        assert_eq!(rf_link_get_rsp_type(0x05, 0), 0xff);
-        assert_eq!(rf_link_get_rsp_type(0x06, 0), 0xff);
-        assert_eq!(rf_link_get_rsp_type(0x08, 0), 0xff);
-        assert_eq!(rf_link_get_rsp_type(0x09, 0xff), 0xff);
-
-        // Group 5: Verify parameter value doesn't matter for all opcodes except LGT_CMD_LIGHT_GRP_REQ
-        assert_eq!(
-            rf_link_get_rsp_type(LGT_CMD_LIGHT_CONFIG_GRP, 100),
-            LGT_CMD_LIGHT_GRP_RSP1
-        );
-        assert_eq!(
-            rf_link_get_rsp_type(LGT_CMD_CONFIG_DEV_ADDR, 100),
-            LGT_CMD_DEV_ADDR_RSP
-        );
-        assert_eq!(rf_link_get_rsp_type(0, 100), 1);
-        assert_eq!(
-            rf_link_get_rsp_type(LGT_CMD_OTA_DATA_REQ, 100),
-            LGT_CMD_OTA_DATA_RSP
-        );
-        assert_eq!(
-            rf_link_get_rsp_type(LGT_CMD_END_OTA_REQ, 100),
-            LGT_CMD_END_OTA_RSP
-        );
-        assert_eq!(
-            rf_link_get_rsp_type(LGT_CMD_USER_NOTIFY_REQ, 100),
-            LGT_CMD_USER_NOTIFY_RSP
-        );
-        assert_eq!(rf_link_get_rsp_type(7, 100), 8);
     }
 
     #[test]
@@ -2599,599 +2018,23 @@ mod tests {
     }
 
     #[test]
-    fn test_rf_link_slave_read_status_start() {
-        reset_host_fakes();
-        // Seed the hardware tick the operation timestamps itself with
-        write_reg_system_tick(0x12345678);
-
-        // Create test packet with specific values for testing
-        let mut test_packet = Packet {
-            att_cmd: PacketAttCmd::default(),
-        };
-
-        // Set up opcode and parameters for LGT_CMD_LIGHT_READ_STATUS
-        test_packet.att_cmd_mut().value.val[0] = LGT_CMD_LIGHT_READ_STATUS;
-        test_packet.att_cmd_mut().value.val[4] = 0xAB; // Random parameter value
-
-        // Set up unicast address (non-broadcast)
-        test_packet.att_cmd_mut().value.dst[1] = 0x42; // Not broadcast (MSB not set)
-
-        // Set status tick to a known value
-        DEVICE_STATUS_TICK_COUNTER.set(0x55);
-
-        // Dirty the state the parameter initialiser must reset
-        crate::coex::TestRadioCoexistence::set_write_pointer(9);
-        crate::coex::TestRadioCoexistence::set_read_pointer(9);
-        *STATUS_MESSAGE_SEQUENCE_NUMBER.lock() = [9, 9, 9];
-
-        // Call the function under test
-        rf_link_slave_read_status_start::<crate::coex::TestRadioCoexistence>(&mut test_packet);
-
-        // Verify system tick was recorded
-        assert_eq!(DEVICE_STATUS_READ_BUSY_TIMESTAMP.get(), 0x12345678);
-
-        // Verify busy status was set from the opcode (mapped through rf_link_get_rsp_type)
-        assert_eq!(SLAVE_READ_STATUS_BUSY.get(), LGT_CMD_LIGHT_STATUS);
-
-        // Verify unicast flag is set for a non-broadcast address
-        assert!(DEVICE_STATUS_READ_UNICAST_MODE.get());
-
-        // Verify destination specific info fields have been cleared
-        assert_eq!(test_packet.att_cmd().value.val[8], 0);
-        assert_eq!(test_packet.att_cmd().value.val[9], 0);
-        assert_eq!(test_packet.att_cmd().value.val[10], 0);
-        assert_eq!(test_packet.att_cmd().value.val[11], 0);
-
-        // Verify unicast flag is copied to the packet at the right position
-        assert_eq!(test_packet.att_cmd().value.val[12], 1);
-
-        // Since this is LGT_CMD_LIGHT_READ_STATUS, check special handling
-        assert_eq!(test_packet.att_cmd().value.val[4], 0); // Should be zeroed
-        assert_eq!(test_packet.att_cmd().value.val[5], 0);
-        assert_eq!(test_packet.att_cmd().value.val[6], 0);
-        assert_eq!(test_packet.att_cmd().value.val[7], 0);
-        assert_eq!(test_packet.att_cmd().value.val[8], 0);
-        assert_eq!(test_packet.att_cmd().value.val[9], 0);
-        assert_eq!(test_packet.att_cmd().value.val[10], 0);
-        assert_eq!(test_packet.att_cmd().value.val[11], 0);
-        assert_eq!(test_packet.att_cmd().value.val[3], 0x55); // Should contain DEVICE_STATUS_TICK_COUNTER
-
-        // Verify the parameter initialiser reset the response buffer state
-        assert_eq!(crate::coex::TestRadioCoexistence::write_pointer(), 0);
-        assert_eq!(crate::coex::TestRadioCoexistence::read_pointer(), 0);
-        assert_eq!(*STATUS_MESSAGE_SEQUENCE_NUMBER.lock(), [0; 3]);
-
-        // Verify status record variables were reset
-        assert_eq!(crate::coex::TestRadioCoexistence::record_index(), 0);
-
-        // Verify notify request mask index was reset
-        assert_eq!(NOTIFICATION_REQUEST_MASK_INDEX.get(), 0);
-    }
-
-    #[test]
-    fn test_rf_link_slave_read_status_start_broadcast() {
-        reset_host_fakes();
-        // Seed the hardware tick the operation timestamps itself with
-        write_reg_system_tick(0x87654321);
-
-        // Create test packet with specific values for testing
-        let mut test_packet = Packet {
-            att_cmd: PacketAttCmd::default(),
-        };
-
-        // Set up opcode and parameters for LGT_CMD_LIGHT_GRP_REQ
-        test_packet.att_cmd_mut().value.val[0] = LGT_CMD_LIGHT_GRP_REQ;
-        test_packet.att_cmd_mut().value.val[4] = GET_GROUP2; // Using group 2 parameter
-
-        // Set up broadcast address (bit 7 set in dst[1])
-        test_packet.att_cmd_mut().value.dst[1] = 0x80; // Broadcast (MSB set)
-
-        // Dirty the state the parameter initialiser must reset
-        crate::coex::TestRadioCoexistence::set_write_pointer(9);
-        crate::coex::TestRadioCoexistence::set_read_pointer(9);
-        *STATUS_MESSAGE_SEQUENCE_NUMBER.lock() = [9, 9, 9];
-
-        // Call the function under test
-        rf_link_slave_read_status_start::<crate::coex::TestRadioCoexistence>(&mut test_packet);
-
-        // Verify system tick was recorded
-        assert_eq!(DEVICE_STATUS_READ_BUSY_TIMESTAMP.get(), 0x87654321);
-
-        // Verify busy status was set from the opcode and parameter via rf_link_get_rsp_type
-        // For LGT_CMD_LIGHT_GRP_REQ with GET_GROUP2, should be LGT_CMD_LIGHT_GRP_RSP2
-        assert_eq!(SLAVE_READ_STATUS_BUSY.get(), LGT_CMD_LIGHT_GRP_RSP2);
-
-        // Verify unicast flag is cleared for a broadcast address
-        assert!(!DEVICE_STATUS_READ_UNICAST_MODE.get());
-
-        // Broadcast packets don't have the destination fields cleared
-        // and don't have special fields set
-
-        // Verify the parameter initialiser reset the response buffer state
-        assert_eq!(crate::coex::TestRadioCoexistence::write_pointer(), 0);
-        assert_eq!(crate::coex::TestRadioCoexistence::read_pointer(), 0);
-        assert_eq!(*STATUS_MESSAGE_SEQUENCE_NUMBER.lock(), [0; 3]);
-
-        // Verify status record variables were reset
-        assert_eq!(crate::coex::TestRadioCoexistence::record_index(), 0);
-
-        // Verify notify request mask index was reset
-        assert_eq!(NOTIFICATION_REQUEST_MASK_INDEX.get(), 0);
-    }
-
-    #[test]
-    fn test_rf_link_slave_read_status_start_different_opcode() {
-        reset_host_fakes();
-        // Seed the hardware tick the operation timestamps itself with
-        write_reg_system_tick(0xAABBCCDD);
-
-        // Create test packet with specific values for testing
-        let mut test_packet = Packet {
-            att_cmd: PacketAttCmd::default(),
-        };
-
-        // Set up opcode and parameters for LGT_CMD_CONFIG_DEV_ADDR
-        test_packet.att_cmd_mut().value.val[0] = LGT_CMD_CONFIG_DEV_ADDR;
-        test_packet.att_cmd_mut().value.val[4] = 0x42; // Random parameter
-
-        // Set up unicast address
-        test_packet.att_cmd_mut().value.dst[1] = 0x12; // Not broadcast
-
-        // Fill some values to verify they aren't cleared for non-LGT_CMD_LIGHT_READ_STATUS
-        for i in 5..12 {
-            test_packet.att_cmd_mut().value.val[i] = i as u8;
-        }
-
-        // Call the function under test
-        rf_link_slave_read_status_start::<crate::coex::TestRadioCoexistence>(&mut test_packet);
-
-        // Verify system tick was recorded
-        assert_eq!(DEVICE_STATUS_READ_BUSY_TIMESTAMP.get(), 0xAABBCCDD);
-
-        // Verify busy status was set from the opcode via rf_link_get_rsp_type
-        // For LGT_CMD_CONFIG_DEV_ADDR, should be LGT_CMD_DEV_ADDR_RSP
-        assert_eq!(SLAVE_READ_STATUS_BUSY.get(), LGT_CMD_DEV_ADDR_RSP);
-
-        // Verify unicast flag is set for a non-broadcast address
-        assert!(DEVICE_STATUS_READ_UNICAST_MODE.get());
-
-        // Verify destination specific info fields have been cleared
-        assert_eq!(test_packet.att_cmd().value.val[8], 0);
-        assert_eq!(test_packet.att_cmd().value.val[9], 0);
-        assert_eq!(test_packet.att_cmd().value.val[10], 0);
-        assert_eq!(test_packet.att_cmd().value.val[11], 0);
-
-        // For non-LGT_CMD_LIGHT_READ_STATUS, values 4-7 remain unchanged
-        assert_eq!(test_packet.att_cmd().value.val[4], 0x42);
-        assert_eq!(test_packet.att_cmd().value.val[5], 5);
-        assert_eq!(test_packet.att_cmd().value.val[6], 6);
-        assert_eq!(test_packet.att_cmd().value.val[7], 7);
-
-        // Verify unicast flag is copied to the packet at the right position
-        assert_eq!(test_packet.att_cmd().value.val[12], 1);
-
-        // Verify the parameter initialiser ran (it zeroes the sequence number)
-        assert_eq!(*STATUS_MESSAGE_SEQUENCE_NUMBER.lock(), [0; 3]);
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_no_dec_invalid_length() {
-        // Create a packet with invalid length (< 0x11)
-        let packet = Packet {
-            att_write: PacketAttWrite {
-                head: PacketL2capHead {
-                    rf_len: 0x10,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        };
-
-        // Test the function
-        rf_link_slave_data_write_no_dec::<crate::coex::TestRadioCoexistence>(&packet);
-
-        // Invalid packet length should return false
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_no_dec_duplicate_packet() {
-        // Create a packet with valid length
-        let mut packet = Packet {
-            att_write: PacketAttWrite {
-                head: PacketL2capHead {
-                    rf_len: 0x11,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        };
-
-        // Set sequence number
-        let sno = [1, 2, 3];
-        critical_section::with(|_| {
-            *GENERAL_MESSAGE_SEQUENCE_NUMBER.lock() = sno;
-            packet.att_write_mut().value.sno = sno;
-        });
-
-        // Test the function
-        rf_link_slave_data_write_no_dec::<crate::coex::TestRadioCoexistence>(&packet);
-
-        // Duplicate packet should return true (successful but no processing)
-    }
-
-    /// Response type the handler wrote into the outgoing light-data packet.
-    fn light_data_response_type() -> u8 {
-        critical_section::with(|_| {
-            PKT_LIGHT_DATA.lock().att_cmd().value.val[PKT_VAL_MAC_APP_RESPONSE_TYPE]
-        })
-    }
-
-    /// Asserts the packet was dropped before the handler updated any state.
-    fn assert_packet_not_processed() {
-        assert_eq!(
-            *GENERAL_MESSAGE_SEQUENCE_NUMBER.lock(),
-            OLD_SNO,
-            "a rejected packet must not become the last accepted sequence number"
-        );
-        assert_eq!(
-            BLE_PERIPHERAL_LINK_COMMAND.get(),
-            0xff,
-            "a rejected packet must not publish a command opcode"
-        );
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_no_dec_non_notification_direct_match() {
-        let _hooks = reset_packet_state();
-        // dst == 0 is device-addressed and matches this device.
-        let packet = decoded_packet(0x01, &[0x10, 0x11, 0x12, 0x13]);
-
-        rf_link_slave_data_write_no_dec::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_eq!(
-            RECORDED_LIGHT_DATA.get(),
-            1,
-            "a device-addressed packet must reach on_light_data"
-        );
-        assert_eq!(*GENERAL_MESSAGE_SEQUENCE_NUMBER.lock(), NEW_SNO);
-        assert_eq!(BLE_PERIPHERAL_LINK_COMMAND.get(), 0x01);
-        assert_eq!(
-            SLAVE_DATA_VALID.get(),
-            0,
-            "a device match needs no bridge forwarding"
-        );
-        assert_eq!(
-            RECORDED_LIGHT_RESPONSE.get(),
-            0,
-            "a non-notification must not build a status response"
-        );
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_no_dec_non_notification_bridge() {
-        let _hooks = reset_packet_state();
-        let mut packet = decoded_packet(0x01, &[0x10, 0x11, 0x12, 0x13]);
-        // Non-zero, in the device address space, but not this device.
-        packet.att_write_mut().value.dst = 0x1234u16.to_le_bytes();
-
-        rf_link_slave_data_write_no_dec::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_eq!(
-            RECORDED_LIGHT_DATA.get(),
-            0,
-            "a packet for another device must not reach on_light_data"
-        );
-        assert_eq!(*GENERAL_MESSAGE_SEQUENCE_NUMBER.lock(), NEW_SNO);
-        assert_eq!(BLE_PERIPHERAL_LINK_COMMAND.get(), 0x01);
-        assert_eq!(
-            SLAVE_DATA_VALID.get(),
-            BRIDGE_MAX_CNT + 1,
-            "a foreign destination must be queued for bridge forwarding"
-        );
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_no_dec_invalid_op_cmd_len() {
-        let _hooks = reset_packet_state();
-        // A first opcode byte with 0x80 set and 0x40 clear is the unsupported
-        // 2-byte form, so the real parser reports `op_cmd_len == 0`.
-        let mut packet = decoded_packet(0, &[]);
-        packet.att_write_mut().value.val[0] = 0x80;
-
-        rf_link_slave_data_write_no_dec::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_eq!(
-            BLE_PERIPHERAL_LINK_COMMAND.get(),
-            0,
-            "an opcode that does not come in three bytes is stored as 0"
-        );
-        assert_eq!(
-            *GENERAL_MESSAGE_SEQUENCE_NUMBER.lock(),
-            NEW_SNO,
-            "the packet is still accepted enough to advance the sequence"
-        );
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_no_dec_device_addr_config_invalid_params() {
-        let _hooks = reset_packet_state();
-        let mut packet = decoded_packet(
-            LGT_CMD_CONFIG_DEV_ADDR,
-            &[0xFE, 0xFF, 0x12, 0x13], // params[0] != 0xFF is invalid for broadcast
-        );
-        packet.att_write_mut().value.dst = [0x56, 0x80 | 0x34]; // broadcast bit set
-        SLAVE_DATA_VALID.set(7);
-
-        rf_link_slave_data_write_no_dec::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_packet_not_processed();
-        assert_eq!(
-            RECORDED_LIGHT_DATA.get(),
-            0,
-            "an invalid broadcast device-address config is dropped before dispatch"
-        );
-        assert_eq!(
-            SLAVE_DATA_VALID.get(),
-            7,
-            "a rejected packet must leave the bridge flag untouched"
-        );
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_no_dec_device_addr_config_valid_broadcast() {
-        let _hooks = reset_packet_state();
-        let mut packet = decoded_packet(
-            LGT_CMD_CONFIG_DEV_ADDR,
-            &[0xFF, 0xFF, 0x12, 0x13], // params[0,1] == 0xFF is valid for broadcast
-        );
-        packet.att_write_mut().value.dst = [0x56, 0x80 | 0x34]; // broadcast bit set
-
-        rf_link_slave_data_write_no_dec::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_eq!(*GENERAL_MESSAGE_SEQUENCE_NUMBER.lock(), NEW_SNO);
-        assert_eq!(
-            SLAVE_DATA_VALID.get(),
-            BRIDGE_MAX_CNT * 2 + 1,
-            "a broadcast address config without the MAC flag waits the maximum bridge delay"
-        );
-        assert_eq!(light_data_response_type(), GET_DEV_ADDR);
-        assert_eq!(
-            RECORDED_LIGHT_DATA.get(),
-            0,
-            "a broadcast config is not addressed to this device"
-        );
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_no_dec_status_read_busy_stop() {
-        let _hooks = reset_packet_state();
-        let packet = decoded_packet(0x01, &[0x10, 0x11, 0x12]);
-        SLAVE_READ_STATUS_BUSY.set(1);
-        DEVICE_STATUS_READ_UNICAST_MODE.set(true);
-
-        rf_link_slave_data_write_no_dec::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_eq!(
-            SLAVE_READ_STATUS_BUSY.get(),
-            0,
-            "a non-notification must stop an in-flight status read"
-        );
-        assert!(
-            !DEVICE_STATUS_READ_UNICAST_MODE.get(),
-            "stopping the read must clear unicast mode"
-        );
-        assert_eq!(
-            RECORDED_LIGHT_DATA.get(),
-            1,
-            "the packet still reaches on_light_data"
-        );
-        assert_eq!(*GENERAL_MESSAGE_SEQUENCE_NUMBER.lock(), NEW_SNO);
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_no_dec_notification_light_grp_req() {
-        let _hooks = reset_packet_state();
-        let mut packet = decoded_packet(LGT_CMD_LIGHT_GRP_REQ, &[0x05, GET_GROUP2, 0x12, 0x13]);
-        packet.att_write_mut().value.dst = 0x1234u16.to_le_bytes();
-
-        rf_link_slave_data_write_no_dec::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_eq!(
-            SLAVE_DATA_VALID.get(),
-            11,
-            "a group request uses params[0] * 2 + 1 as its response slot"
-        );
-        assert_eq!(
-            light_data_response_type(),
-            GET_GROUP2,
-            "a group request answers with the requested group"
-        );
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_no_dec_notification_config_dev_addr_with_mac_bridge() {
-        let _hooks = reset_packet_state();
-        let mut packet = decoded_packet(
-            LGT_CMD_CONFIG_DEV_ADDR,
-            &[0xFF, 0xFF, DEV_ADDR_PAR_WITH_MAC, 0x07],
-        );
-        packet.att_write_mut().value.dst = [0x56, 0x80 | 0x34]; // broadcast bit set
-
-        rf_link_slave_data_write_no_dec::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_eq!(
-            SLAVE_DATA_VALID.get(),
-            15,
-            "with the MAC flag the address config uses params[3] * 2 + 1"
-        );
-        assert_eq!(
-            light_data_response_type(),
-            GET_DEV_ADDR,
-            "a device address config answers with GET_DEV_ADDR"
-        );
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_no_dec_notification_light_config_grp_bridge() {
-        let _hooks = reset_packet_state();
-        let mut packet = decoded_packet(LGT_CMD_LIGHT_CONFIG_GRP, &[0x05, 0x11, 0x12, 0x13]);
-        packet.att_write_mut().value.dst = 0x1234u16.to_le_bytes();
-
-        rf_link_slave_data_write_no_dec::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_eq!(
-            SLAVE_DATA_VALID.get(),
-            BRIDGE_MAX_CNT * 2 + 1,
-            "a bridged group config waits the maximum bridge delay"
-        );
-        assert_eq!(
-            light_data_response_type(),
-            GET_GROUP1,
-            "all other non-direct commands answer with GET_GROUP1"
-        );
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_no_dec_notification_light_config_grp() {
-        let _hooks = reset_packet_state();
-        crate::facade::set_device_address(0x1234);
-        let mut packet = decoded_packet(LGT_CMD_LIGHT_CONFIG_GRP, &[0x05, 0x11, 0x12, 0x13]);
-        packet.att_write_mut().value.dst = 0x1234u16.to_le_bytes();
-
-        rf_link_slave_data_write_no_dec::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_eq!(
-            SLAVE_DATA_VALID.get(),
-            0,
-            "a direct device match answers immediately"
-        );
-        assert_eq!(
-            light_data_response_type(),
-            GET_GROUP1,
-            "a group config answers with GET_GROUP1"
-        );
-        assert_eq!(RECORDED_LIGHT_DATA.get(), 1);
-        assert_eq!(RECORDED_LIGHT_RESPONSE.get(), 1);
-        assert_status_recorded();
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_no_dec_notification_user_notify_req() {
-        let _hooks = reset_packet_state();
-        let mut packet = decoded_packet(LGT_CMD_USER_NOTIFY_REQ, &[0x05, 0x11, 0x12, 0x13]);
-        packet.att_write_mut().value.dst = 0x1234u16.to_le_bytes();
-
-        rf_link_slave_data_write_no_dec::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_eq!(
-            light_data_response_type(),
-            GET_USER_NOTIFY,
-            "a user notification request answers with GET_USER_NOTIFY"
-        );
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_no_dec_notification_config_dev_addr_device_match() {
-        let _hooks = reset_packet_state();
-        crate::facade::set_device_address(0x3456);
-        let mut packet = decoded_packet(
-            LGT_CMD_CONFIG_DEV_ADDR,
-            &[0x10, 0x11, 0x12, 0x07], // params[2] != DEV_ADDR_PAR_WITH_MAC
-        );
-        packet.att_write_mut().value.dst = 0x3456u16.to_le_bytes();
-
-        rf_link_slave_data_write_no_dec::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_eq!(
-            SLAVE_DATA_VALID.get(),
-            0,
-            "a direct device match answers immediately"
-        );
-        assert_eq!(
-            light_data_response_type(),
-            GET_DEV_ADDR,
-            "a device address config answers with GET_DEV_ADDR"
-        );
-        assert_eq!(RECORDED_LIGHT_DATA.get(), 1);
-        assert_status_recorded();
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_no_dec_notification_device_match_new() {
-        let _hooks = reset_packet_state();
-        crate::facade::set_device_address(0x1234);
-        let mut packet = decoded_packet(LGT_CMD_LIGHT_READ_STATUS, &[0x08, 0x11, 0x12, 0x13]);
-        packet.att_write_mut().value.dst = 0x1234u16.to_le_bytes();
-
-        rf_link_slave_data_write_no_dec::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_eq!(
-            SLAVE_DATA_VALID.get(),
-            0,
-            "a direct device match answers immediately"
-        );
-        assert_eq!(
-            light_data_response_type(),
-            GET_STATUS,
-            "a status read answers with GET_STATUS"
-        );
-        assert_eq!(RECORDED_LIGHT_DATA.get(), 1);
-        assert_status_recorded();
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_no_dec_notification_device_match() {
-        let _hooks = reset_packet_state();
-        crate::facade::set_device_address(0x1234);
-        // A real notification opcode: the retired mock forced `is_notify_req`
-        // true for LGT_CMD_LIGHT_ONOFF, which production never treats as a
-        // notification. LGT_CMD_USER_NOTIFY_REQ reaches the same branch for real.
-        let mut packet = decoded_packet(LGT_CMD_USER_NOTIFY_REQ, &[0x05, 0x11, 0x12, 0x13]);
-        packet.att_write_mut().value.dst = 0x1234u16.to_le_bytes();
-
-        rf_link_slave_data_write_no_dec::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_eq!(
-            RECORDED_LIGHT_DATA.get(),
-            1,
-            "a device-matched packet reaches on_light_data"
-        );
-        assert_eq!(*GENERAL_MESSAGE_SEQUENCE_NUMBER.lock(), NEW_SNO);
-        assert_eq!(
-            *STATUS_MESSAGE_SEQUENCE_NUMBER.lock(),
-            NEW_SNO,
-            "the notification path records the sequence number for the status reply"
-        );
-        assert_eq!(
-            RECORDED_LIGHT_RESPONSE.get(),
-            1,
-            "the application response hook runs for a notification"
-        );
-        assert_status_recorded();
-        assert_eq!(
-            SLAVE_DATA_VALID.get(),
-            0,
-            "a direct device match answers immediately"
-        );
-    }
-
-    #[test]
     fn test_rf_link_slave_data_write_pair_login_false() {
         // Arrange: pairing is absent, so even a valid handle-21 frame stays inert.
-        let _hooks = reset_packet_state();
+        reset_packet_state();
         let packet = decoded_packet(0x01, &[0x10, 0x11, 0x12, 0x13]);
 
         rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&packet);
 
-        assert_packet_not_processed();
-        assert_eq!(RECORDED_LIGHT_DATA.get(), 0);
-        assert_eq!(crate::queues::MESH_RX_CHANNEL.len(), 0);
-        assert_eq!(crate::queues::dropped_mesh_rx(), 0);
+        assert_eq!(
+            crate::coex::TestRadioCoexistence::submitted_count(),
+            0,
+            "an unpaired link must not reach the platform ingress"
+        );
     }
 
     #[test]
     fn test_rf_link_slave_data_write_rejects_invalid_spp_shape() {
-        let _hooks = reset_packet_state();
+        reset_packet_state();
         STUB_LOGGED_IN.set(true);
 
         let mut wrong_handle = decoded_packet(0x01, &[0x10, 0x11]);
@@ -3206,16 +2049,19 @@ mod tests {
         wrong_channel.att_write_mut().head.chan_id = 0xff03;
         rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&wrong_channel);
 
-        assert_eq!(crate::queues::MESH_RX_CHANNEL.len(), 0);
-        assert_eq!(crate::queues::dropped_mesh_rx(), 0);
+        assert_eq!(
+            crate::coex::TestRadioCoexistence::submitted_count(),
+            0,
+            "a malformed SPP write must not reach the platform ingress"
+        );
     }
 
     #[test]
     fn test_rf_link_slave_data_write_payload_builds_the_handle_21_frame() {
         // The platform's SPP binding hands the ATT payload to this slice
         // adapter, not to a pre-built `Packet`. The adapter must reconstruct the
-        // exact handle-21 frame the deployed firmware queued.
-        let _hooks = reset_packet_state();
+        // exact handle-21 frame and submit it as an unvalidated GATT bridge frame.
+        reset_packet_state();
         STUB_LOGGED_IN.set(true);
 
         let payload = [
@@ -3230,10 +2076,18 @@ mod tests {
 
         rf_link_slave_data_write_payload::<crate::coex::TestRadioCoexistence>(0x52, 23, &payload);
 
-        let queued = crate::queues::MESH_RX_CHANNEL
-            .try_receive()
-            .expect("an authenticated handle-21 write must enter mesh RX");
+        let submitted = crate::coex::TestRadioCoexistence::last_submitted()
+            .expect("an authenticated handle-21 write must enter the platform ingress");
+        assert!(matches!(
+            submitted.tag,
+            crate::coex::FrameIngressTag::GattBridge
+        ));
+        assert!(
+            !submitted.rf_validated,
+            "a GATT bridge frame is not RF validated"
+        );
 
+        let queued = submitted.packet;
         let rf_len = queued.head().rf_len;
         let dma_len = queued.head().dma_len;
         let l2cap_len = queued.head().l2cap_len;
@@ -3256,259 +2110,15 @@ mod tests {
 
     #[test]
     fn test_rf_link_slave_data_write_full_queue_drops_without_side_effects() {
-        let _hooks = reset_packet_state();
+        reset_packet_state();
         STUB_LOGGED_IN.set(true);
+        crate::coex::TestRadioCoexistence::set_submit_full_for_test(true);
         let packet = decoded_packet(0x01, &[0x10, 0x11, 0x12, 0x13]);
 
-        for _ in 0..crate::queues::MESH_RX_QUEUE_CAPACITY {
-            assert!(crate::queues::enqueue_mesh_rx(&packet));
-        }
+        // The platform counts the drop; the radio ignores QueueFull.
         rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&packet);
 
-        assert_eq!(
-            crate::queues::MESH_RX_CHANNEL.len(),
-            crate::queues::MESH_RX_QUEUE_CAPACITY
-        );
-        assert_eq!(crate::queues::dropped_mesh_rx(), 1);
-        assert_packet_not_processed();
-        assert_eq!(RECORDED_LIGHT_DATA.get(), 0);
-        assert_eq!(RECORDED_LIGHT_RESPONSE.get(), 0);
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_callback_defers_product_and_admin_side_effects() {
-        let _hooks = reset_packet_state();
-        STUB_LOGGED_IN.set(true);
-        let packet = decoded_packet(0x01, &[0x10, 0x11, 0x12, 0x13]);
-
-        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_eq!(crate::queues::MESH_RX_CHANNEL.len(), 1);
-        assert_packet_not_processed();
-        assert_eq!(RECORDED_LIGHT_DATA.get(), 0);
-        assert_eq!(RECORDED_LIGHT_RESPONSE.get(), 0);
-        assert_eq!(SLAVE_DATA_VALID.get(), 0);
-        assert_eq!(BLE_PERIPHERAL_LINK_COMMAND.get(), 0xff);
-    }
-
-    #[test]
-    fn test_typed_provisioning_address_reaches_device_in_simple_mode() {
-        let _hooks = reset_packet_state();
-        STUB_LOGGED_IN.set(true);
-        STUB_SECURITY_ON.set(false);
-        crate::facade::set_dev_addr_validation_pending(true);
-
-        let packet = decoded_packet(LGT_CMD_CONFIG_DEV_ADDR, &[31, 0]);
-        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&packet);
-
-        let mut queued = crate::queues::MESH_RX_CHANNEL
-            .try_receive()
-            .expect("paired provisioning write must be queued");
-        rf_link_slave_data_write_task::<crate::coex::TestRadioCoexistence>(&mut queued);
-
-        assert_eq!(RECORDED_LIGHT_DATA.get(), 1);
-        assert_eq!(RECORDED_DEVICE_ADDRESS.load(Ordering::Relaxed), 31);
-        assert_eq!(crate::facade::device_address(), 31);
-        assert!(!crate::facade::dev_addr_validation_pending());
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_task_decryption_fails() {
-        // Arrange: pairing is up and security is on, but the coexistence
-        // implementation rejects the frame.
-        let _hooks = reset_packet_state();
-        STUB_LOGGED_IN.set(true);
-        STUB_SECURITY_ON.set(true);
-        crate::coex::TestRadioCoexistence::set_auth_gatt_for_test(crate::coex::FrameAuth::Rejected);
-        let packet = decoded_packet(0x01, &[0x10, 0x11, 0x12, 0x13]);
-
-        // Callback: enqueue only; no decryption or product-side work.
-        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&packet);
-        assert_eq!(crate::queues::MESH_RX_CHANNEL.len(), 1);
-        assert_packet_not_processed();
-        assert_eq!(RECORDED_LIGHT_DATA.get(), 0);
-
-        // Task context: a rejected frame drops the copied packet.
-        let mut queued = crate::queues::MESH_RX_CHANNEL
-            .try_receive()
-            .expect("paired handle-21 frame must be queued");
-        rf_link_slave_data_write_task::<crate::coex::TestRadioCoexistence>(&mut queued);
-
-        assert_eq!(
-            crate::coex::TestRadioCoexistence::security_calls(
-                crate::coex::TestSecurityCall::AuthGatt
-            ),
-            1,
-            "the radio asks the coexistence implementation to authenticate"
-        );
-        assert_packet_not_processed();
-        assert_eq!(RECORDED_LIGHT_DATA.get(), 0);
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_task_deferred_frame_is_dropped() {
-        let _hooks = reset_packet_state();
-        STUB_LOGGED_IN.set(true);
-        STUB_SECURITY_ON.set(true);
-        crate::coex::TestRadioCoexistence::set_auth_gatt_for_test(crate::coex::FrameAuth::Deferred);
-        let mut packet = decoded_packet(0x02, &[]);
-        packet.att_write_mut().value.sno = NEW_SNO;
-        packet.att_write_mut().value.val[0..3].copy_from_slice(&[0x80 | 0x40 | 0x02, 0x02, 0x03]);
-
-        rf_link_slave_data_write_task::<crate::coex::TestRadioCoexistence>(&mut packet);
-
-        assert_packet_not_processed();
-        assert_eq!(RECORDED_LIGHT_DATA.get(), 0);
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_task_consumes_accepted_frame() {
-        // Arrange: pair the device. The coexistence stub accepts the frame, so
-        // the packet reaches the no-decrypt bridge as plaintext. The real
-        // AES-CCM open/seal is covered by the platform security tests.
-        let _hooks = reset_packet_state();
-        STUB_LOGGED_IN.set(true);
-        STUB_SECURITY_ON.set(true);
-        crate::coex::TestRadioCoexistence::set_auth_gatt_for_test(crate::coex::FrameAuth::Accepted);
-
-        // Plaintext: dst 0 (device match) followed by a 3-byte opcode 0x02.
-        let mut packet = decoded_packet(0x02, &[]);
-        packet.att_write_mut().value.sno = NEW_SNO;
-        packet.att_write_mut().value.dst = [0x00, 0x00];
-        packet.att_write_mut().value.val[0..3].copy_from_slice(&[0x80 | 0x40 | 0x02, 0x02, 0x03]);
-        *GENERAL_MESSAGE_SEQUENCE_NUMBER.lock() = OLD_SNO;
-        BLE_PERIPHERAL_LINK_COMMAND.set(0xff);
-        RECORDED_LIGHT_DATA.store(0, Ordering::Relaxed);
-
-        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&packet);
-        assert_eq!(
-            crate::queues::MESH_RX_CHANNEL.len(),
-            1,
-            "callback must queue exactly one copied Packet"
-        );
-        assert_packet_not_processed();
-        assert_eq!(RECORDED_LIGHT_DATA.get(), 0);
-
-        let mut queued = crate::queues::MESH_RX_CHANNEL
-            .try_receive()
-            .expect("task context must receive the copied Packet");
-        rf_link_slave_data_write_task::<crate::coex::TestRadioCoexistence>(&mut queued);
-
-        // Assert: the accepted frame reached no-dec bridge work.
-        assert_eq!(BLE_PERIPHERAL_LINK_COMMAND.get(), 0x02);
-        assert_eq!(*GENERAL_MESSAGE_SEQUENCE_NUMBER.lock(), NEW_SNO);
-        assert_eq!(
-            RECORDED_LIGHT_DATA.get(),
-            1,
-            "the accepted packet is device-addressed and reaches on_light_data"
-        );
-        assert_eq!(crate::queues::MESH_RX_CHANNEL.len(), 0);
-    }
-
-    #[test]
-    fn test_rf_link_slave_init_mac_not_set() {
-        reset_host_fakes();
-        crate::facade::reset_radio_state_for_test();
-        let cfg = radio_config();
-
-        // Arrange - MAC address not set (u32::MAX); a blank device reads 0xFFFFFFFF.
-        let test_interval = 1000;
-
-        crate::facade::set_mac_id([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
-
-        // The seed the driver reports and the clock `rand()` mixes in.
-        write_reg_system_tick(0x12345678);
-
-        // The generated MAC is `[rand(), rand()]`, and `rand()` is
-        // `clock_time() as u16 ^ read_reg_rnd_number()`; clock_time() is the
-        // seeded system tick, the RNG register is seeded here.
-        FakeMmio::set_reg16(REG_RND_NUMBER, 0x1234);
-        let expected_rand = 0x1234u16 ^ (0x1234_5678u32 as u16);
-
-        // Act
-        rf_link_slave_init::<crate::coex::TestRadioCoexistence>(test_interval);
-
-        // Assert - the generated MAC really landed in flash.
-        let expected_mac_bytes = [
-            (expected_rand & 0xff) as u8,
-            (expected_rand >> 8) as u8,
-            (expected_rand & 0xff) as u8,
-            (expected_rand >> 8) as u8,
-        ];
-        let mut written_mac = [0u8; 4];
-        FakeFlash::read_slice(cfg.flash_adr_mac, &mut written_mac);
-        assert_eq!(
-            written_mac, expected_mac_bytes,
-            "both rand() calls must feed the generated MAC"
-        );
-
-        // The subsequent 6-byte read takes the freshly written MAC, and the
-        // trailing bytes are the still-blank 0xFF tail of the page.
-        assert_eq!(
-            *MAC_ID.lock(),
-            [
-                expected_mac_bytes[0],
-                expected_mac_bytes[1],
-                expected_mac_bytes[2],
-                expected_mac_bytes[3],
-                0xFF,
-                0xFF,
-            ],
-            "the MAC read-back must consume what the driver just wrote"
-        );
-
-        // Calculate expected CRC for assertion
-        let expected_mac_u32 = u32::from_le_bytes(expected_mac_bytes);
-        let crc_data = [
-            (expected_mac_u32 & 0xFF) as u8,
-            ((expected_mac_u32 >> 8) & 0xFF) as u8,
-            ((expected_mac_u32 >> 16) & 0xFF) as u8,
-            ((expected_mac_u32 >> 24) & 0xFF) as u8,
-            (cfg.build_version & 0xFF) as u8,
-            ((cfg.build_version >> 8) & 0xFF) as u8,
-            ((cfg.build_version >> 16) & 0xFF) as u8,
-            ((cfg.build_version >> 24) & 0xFF) as u8,
-        ];
-        let expected_crc = crc16(&crc_data);
-        assert_eq!(register_writes(0x808004), vec![expected_mac_u32]);
-        assert_eq!(register_writes(0x808008), vec![cfg.build_version]);
-        assert_eq!(register_writes(0x80800c), vec![expected_crc as u32]);
-
-        // `rf_link_slave_set_adv` copied the advertising payload into PKT_ADV;
-        // pairing then appends the mesh name and manufacturer data after it.
-        assert_eq!(
-            PKT_ADV.lock().adv_ind_module().data[..ADV_DATA_INIT.len()],
-            ADV_DATA_INIT,
-            "the advertisement must start with ADV_DATA"
-        );
-        assert!(
-            PKT_ADV.lock().head().rf_len >= ADV_DATA_INIT.len() as u8 + 6,
-            "the advertisement must carry at least the ADV_DATA payload"
-        );
-
-        // `retrieve_dev_grp_address` derived the default address from the MAC.
-        assert_eq!(
-            DEVICE_ADDRESS.get(),
-            u16::from_le_bytes([expected_mac_bytes[0], expected_mac_bytes[1]]),
-            "the address table load must fall back to the MAC prefix"
-        );
-
-        // `mesh_node_table_init` registered exactly this device.
-        assert_eq!(
-            crate::mesh_ll::node_status::MESH_NODE_MAX.get(),
-            1,
-            "the mesh node table must be re-initialised with self only"
-        );
-
-        // the credential reload regenerated the access code and the radio took it.
-        assert_eq!(
-            FakeMmio::reg32(0x408),
-            STUB_ACCESS_CODE.get().swap_bytes(),
-            "the access code must be the one pairing just derived"
-        );
-
-        // `blc_ll_init_basic_mcu` ran for real.
-        assert_eq!(FakeMmio::reg16(REG_RF_TIMING_CONFIG), 0xc00);
+        assert_eq!(crate::coex::TestRadioCoexistence::submitted_count(), 0);
     }
 
     #[test]
@@ -3517,23 +2127,13 @@ mod tests {
         crate::facade::reset_radio_state_for_test();
         let cfg = radio_config();
 
-        // Arrange - MAC set, pairing already configured
+        // Arrange - the platform supplies one identity snapshot.
         let test_interval = 2000;
-
-        // Seed a real MAC in flash so the check reads a non-MAX word and the
-        // 6-byte read returns the stored address.
-        let stored_mac = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66];
-        FakeFlash::write_slice(cfg.flash_adr_mac, &stored_mac);
-
-        // Set MAC_ID to known value for testing
-        crate::facade::set_mac_id(stored_mac);
 
         // Seed the system tick the connection deadline is based on.
         write_reg_system_tick(0xAABBCCDD);
 
-        // Register writes for device identification
-        let expected_mac_u32 = 0x44332211u32; // From MAC_ID [0x11, 0x22, 0x33, 0x44]
-                                              // CRC of the 8 bytes: [0x11, 0x22, 0x33, 0x44, cfg.build_version bytes...]
+        let expected_mac_u32 = 0x44332211u32; // From the identity MAC [0x11, 0x22, 0x33, 0x44]
         let crc_data = [
             0x11,
             0x22,
@@ -3549,24 +2149,25 @@ mod tests {
         // Act
         rf_link_slave_init::<crate::coex::TestRadioCoexistence>(test_interval);
 
-        // Assert - normal initialization path
-        // The stored MAC was not replaced.
+        // The radio never writes the address/MAC flash log any more.
         let mut written_mac = [0u8; 6];
         FakeFlash::read_slice(cfg.flash_adr_mac, &mut written_mac);
         assert_eq!(
-            written_mac, stored_mac,
-            "an existing MAC must not be rewritten"
+            written_mac, [0xFF; 6],
+            "the radio must not generate or persist a MAC"
         );
-        assert_eq!(*MAC_ID.lock(), stored_mac);
 
         // `blc_ll_init_basic_mcu` ran for real.
         assert_eq!(FakeMmio::reg16(REG_RF_TIMING_CONFIG), 0xc00);
 
-        // The advertisement was rebuilt from ADV_DATA (pairing then appends the
-        // mesh name and manufacturer data, so only the prefix is pinned here).
+        // The advertisement was rebuilt from ADV_DATA and carries the identity MAC.
         assert_eq!(
             PKT_ADV.lock().adv_ind_module().data[..ADV_DATA_INIT.len()],
             ADV_DATA_INIT
+        );
+        assert_eq!(
+            PKT_ADV.lock().adv_ind_module().adv_a,
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
         );
 
         // The access code comes from the pairing keys and reached the radio.
@@ -3575,12 +2176,6 @@ mod tests {
             STUB_ACCESS_CODE.get().swap_bytes(),
             "the access code must be the one pairing derived"
         );
-
-        // `retrieve_dev_grp_address` used the MAC prefix when flash had none.
-        assert_eq!(DEVICE_ADDRESS.get(), 0x2211);
-
-        // `mesh_node_table_init` registered exactly this device.
-        assert_eq!(crate::mesh_ll::node_status::MESH_NODE_MAX.get(), 1);
 
         assert_eq!(register_writes(0x808004), vec![expected_mac_u32]);
         assert_eq!(register_writes(0x808008), vec![cfg.build_version]);
@@ -3602,10 +2197,6 @@ mod tests {
         injected.build_version = 0x1234_5678;
         set_radio_config(injected);
 
-        // A stored MAC keeps the driver on the read-only flash path.
-        let stored_mac = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66];
-        FakeFlash::write_slice(injected.flash_adr_mac, &stored_mac);
-        crate::facade::set_mac_id(stored_mac);
         write_reg_system_tick(0xAABBCCDD);
 
         rf_link_slave_init::<crate::coex::TestRadioCoexistence>(2000);

@@ -27,10 +27,11 @@ use core::cmp::min;
 use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_read_page, flash_write_page};
 use tlsr8266_hal::mcu::crypto::{decode_password, encode_password};
 use tlsr8266_radio::{
-    access_code, dev_addr_validation_pending, flash_config_index, publish_advertised_identity,
-    radio_config, set_dev_addr_validation_pending, set_flash_config_index, MAX_MESH_NAME_LEN,
+    access_code, flash_config_index, publish_advertised_identity, radio_config,
+    set_flash_config_index, MAX_MESH_NAME_LEN,
 };
 
+use super::addressing::{set_validation_pending, validation_pending};
 use super::pairing::{
     is_mesh_pair_enabled, pair_name_and_password, pair_record_credentials, store_loaded_credentials,
 };
@@ -181,7 +182,7 @@ pub fn pair_save_key() {
 
     // The address-validation flag is stored only when mesh pairing is enabled.
     if is_mesh_pair_enabled() {
-        header[1] = u8::from(dev_addr_validation_pending());
+        header[1] = u8::from(validation_pending());
     }
 
     // Copy the credentials out: no lock may be held across the flash writes or
@@ -242,7 +243,7 @@ pub fn write_out_of_mesh_credentials() -> bool {
 
     // Only write the rejoin flag when mesh pairing is enabled.
     if is_mesh_pair_enabled() {
-        set_dev_addr_validation_pending(true);
+        set_validation_pending(true);
         flags[1] = 1;
     }
 
@@ -331,7 +332,7 @@ fn read_record(
             1,
             validation_flag.as_mut_ptr(),
         )?;
-        set_dev_addr_validation_pending(validation_flag[0] != 0);
+        set_validation_pending(validation_flag[0] != 0);
     }
 
     // Encoded-password flag (offset 0x0F): decode in place when set.
@@ -669,7 +670,7 @@ mod tests {
         ltk: [u8; 16],
     ) {
         set_mesh_pair_enabled(mesh_pair_enable);
-        set_dev_addr_validation_pending(device_addr_validation_pending);
+        set_validation_pending(device_addr_validation_pending);
         let mut pair_state = pair_state_lock();
         pair_state.pair_nn = nn;
         pair_state.pair_pass = pass;

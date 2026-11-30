@@ -75,7 +75,7 @@ pub fn handle_ble_system_timer_irq<C: RadioCoexistence>() {
     let state = { *CURRENT_RF_STATE.lock() };
     match state {
         RfOperationState::Advertising => {
-            handle_ble_advertisement_state(); // Advertisement state
+            handle_ble_advertisement_state::<C>(); // Advertisement state
         }
         RfOperationState::Connected => handle_ble_connected_state::<C>(), // Connected bridge state
         RfOperationState::Receiving => {
@@ -96,7 +96,7 @@ mod tests {
     use crate::ble::connection::{
         BLE_PERIPHERAL_CONNECTION_TIMEOUT_US, BLE_PERIPHERAL_LINK_STATE, SLAVE_CONNECTED_TICK,
     };
-    use crate::mesh_ll::node_status::MESH_DEVICE_ONLINE_STATUS;
+    use crate::irq::advertisement::MESH_DEVICE_ONLINE_STATUS;
     use crate::rf::drv_8266::{BLE_ADVERTISING_ENABLED, LIGHT_RX_BUFFER_WRITE_POINTER};
     use crate::types::BlePeripheralLinkState;
     use tlsr8266_hal::common::sync::SimplifyLS;

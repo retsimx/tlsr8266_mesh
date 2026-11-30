@@ -23,7 +23,9 @@ use mesh_protocol::packet_types::{
 use tlsr8266_hal::common::sync::{CriticalSectionMutex, SimplifyLS};
 use tlsr8266_hal::mcu::clock::clock_time;
 use tlsr8266_hal::mcu::crypto::{aes_att_decryption_packet, aes_att_encryption_packet};
-use tlsr8266_radio::{mac_id, FrameAuth, RadioConfig};
+use tlsr8266_radio::{FrameAuth, RadioConfig};
+
+use crate::mesh::addressing::mac_id;
 
 use super::pairing::{mesh_ltk as pair_mesh_ltk, session_key as pair_session_key};
 
@@ -637,13 +639,13 @@ pub fn login_ok() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::addressing::set_mac_id;
     use crate::mesh::pairing::{pair_credentials_snapshot, set_pair_credentials};
     use crate::reset_radio_state_for_test;
     use mesh_protocol::packet_types::{MeshPkt, PacketL2capData, PacketL2capHead, PacketLlApp};
     use tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog;
     use tlsr8266_hal::mcu::clock::fake_clock;
     use tlsr8266_hal::mcu::crypto::MicMismatch;
-    use tlsr8266_radio::set_mac_id;
 
     /// Reset the PAC/HAL host fakes and the radio's pairing state so a test
     /// never inherits another test's register bank, clock, AES transport or

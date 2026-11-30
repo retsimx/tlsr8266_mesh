@@ -31,8 +31,19 @@ impl<'a> MeshRequest<'a> {
 }
 
 /// Fixed-size mesh dispatch response.
+///
+/// A product answers a locally addressed mesh request by filling this and
+/// returning [`ProductResult::Reply`]. `command` selects the reply's operation
+/// and `payload[..len]` carries its bytes; `len == 0` means "no reply", so a
+/// product that only wants to handle the request fills nothing.
+///
+/// The product never stamps the envelope: source, destination, vendor id,
+/// sequence, ACK and retry are platform policy, applied when the platform
+/// envelopes the reply for transmission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeshResponse {
+    /// Reply operation selector; the platform stamps the vendor frame around it.
+    pub command: [u8; 3],
     pub payload: [u8; 32],
     pub len: u8,
 }
@@ -40,6 +51,7 @@ pub struct MeshResponse {
 impl MeshResponse {
     pub const fn new() -> Self {
         Self {
+            command: [0; 3],
             payload: [0; 32],
             len: 0,
         }

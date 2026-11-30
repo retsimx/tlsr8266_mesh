@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub(crate) mod events;
+pub mod legacy;
 pub mod pairing;
 pub mod persistence;
 pub mod repair;

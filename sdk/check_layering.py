@@ -66,7 +66,7 @@ single module file, declared in ``SUBSYSTEM_ROOT_OVERRIDES``) gets that row's
 ``<name>-upward-dep`` and ``<name>-forbidden-crate`` rules.  A subsystem that is
 *not* listed keeps the edge legal — ``light``, ``uart`` and ``mesh`` may all
 name ``crate::logging`` because ``logging`` is absent from their rows, and
-``mesh`` is the only row allowed ``tlsr8266_radio``.
+``mesh`` and ``product`` are the only rows allowed ``tlsr8266_radio``.
 
 ``logging-macro`` bans ``uprintln!`` / ``uprint!`` in the leaf subsystems
 ``diagnostics``, ``factory_reset`` and ``ota``; the transport (``uart``), the
@@ -255,7 +255,8 @@ CARGO_MANIFEST_LABEL = os.path.join("rust", "Cargo.toml")
 # Every row bans `tlsr8266_pac`: peripheral registers arrive through
 # `tlsr8266_hal`, never by poking the PAC from a subsystem.  `tlsr8266_radio`
 # is banned everywhere except `mesh`, which owns the node table and drives the
-# radio glue.  `app` and `irq` are the composition root and its ISR layer, so
+# radio glue, and `product`, which hands platform events to it.  `app` and
+# `irq` are the composition root and its ISR layer, so
 # they are forbidden in every row — the subsystem docs' "it never names `app`"
 # is a checked claim, not a comment.
 SUBSYSTEM_PURITY = {
@@ -311,10 +312,22 @@ SUBSYSTEM_PURITY = {
     ),
     # The lamp: PWM, persistence, LED indication and the light-domain wire
     # protocol.  It publishes its status through a hook `app.rs` registers, so
-    # it never needs the node table.
+    # it never needs the node table — nor the product that wraps it, which is
+    # the other end of the same edge.
     "light": (
-        frozenset({"diagnostics", "factory_reset", "ota", "uart", "mesh", "app", "irq"}),
+        frozenset(
+            {"diagnostics", "factory_reset", "ota", "product", "uart", "mesh", "app", "irq"}
+        ),
         frozenset({"tlsr8266_pac", "tlsr8266_radio"}),
+    ),
+    # The concrete lamp product: the typed `LightProduct` adapter that drives
+    # `light`, its status/GATT/UART ingress and its indication UX.  It sits
+    # above the lamp and the platform crates, so the layers above it and the
+    # composition root stay out; `tlsr8266_radio` arrives through the platform
+    # contracts, so only this row and `mesh` may name it.
+    "product": (
+        frozenset({"diagnostics", "factory_reset", "ota", "uart", "mesh", "app", "irq"}),
+        frozenset({"tlsr8266_pac"}),
     ),
     # The UART bridge: framing, ACK/retry and its two embassy tasks.  The mesh
     # relay and host command execution arrive through seams, so `mesh` and
@@ -389,7 +402,10 @@ MAX_PRODUCTION_UNSAFE_BY_CRATE = {
 
 # `tlsr8266-platform` is product-neutral.  Its production code may implement
 # the platform contracts, but may not reach back into the PAC or firmware
-# package or name concrete light/opcode/product implementations.
+# package or name concrete light/opcode/product implementations.  A module body
+# declared as `#[cfg(test)] mod name;` is test code, exactly like an inline
+# `#[cfg(test)] mod`, so it is exempt from this rule: a rejection test has to
+# name what it rejects.
 _PLATFORM_PURITY_TERMS = (
     re.compile(r"\btlsr8266_pac\b"),
     re.compile(r"\btlsr8266_mesh\b"),
@@ -408,6 +424,13 @@ _PLATFORM_PURITY_TERMS = (
 _CRATE_ROOT_FILES = frozenset({"lib.rs", "main.rs"})
 
 _CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+# A module body in its own file is declared from the parent, so the body file
+# carries no `#[cfg(test)]` of its own.  Resolving the declaration keeps
+# `#[cfg(test)] mod tests;` on the same footing as an inline test module.
+_CFG_TEST_MOD_RE = re.compile(
+    r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*;"
+)
 # `#[cfg(not(target_os = "none"))]` marks code that only builds for the host.
 # `mask_source` blanks the `"none"` literal, so this pattern can never match the
 # masked `code`; it is matched against the raw `text` instead (see
@@ -995,6 +1018,40 @@ def production_code(text: str) -> str:
     return blank_copy(text, strip_test_code(text, mask_source(text)))
 
 
+def test_only_module_files(paths: list[str]) -> set[str]:
+    """Resolve every module body declared as ``#[cfg(test)] mod name;``.
+
+    ``strip_test_code`` blanks an inline ``#[cfg(test)] mod tests { .. }``, but a
+    module whose body lives in its own file is declared from the *parent*: the
+    body file carries no test attribute of its own. Resolving the declaration
+    here keeps both test layouts on the same footing for rules that read
+    ``production_code()``. The set is closed transitively so a test module may
+    declare further test modules.
+    """
+    known = {os.path.normpath(path) for path in paths}
+    found: set[str] = set()
+    pending = sorted(known)
+    while pending:
+        path = pending.pop()
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        code = blank_copy(text, mask_source(text))
+        for match in _CFG_TEST_MOD_RE.finditer(code):
+            directory = os.path.dirname(path)
+            for candidate in (
+                os.path.join(directory, f"{match.group(1)}.rs"),
+                os.path.join(directory, match.group(1), "mod.rs"),
+            ):
+                candidate = os.path.normpath(candidate)
+                if candidate in known and candidate not in found:
+                    found.add(candidate)
+                    pending.append(candidate)
+    return found
+
+
 def strip_host_only_code(text: str, stripped: bytearray) -> bytearray:
     """Zero the mask over every ``#[cfg(not(target_os = "none"))]`` span.
 
@@ -1554,6 +1611,9 @@ def audit_universal(
     violations: list[Violation] = []
     unsafe_total = 0
     roots = dict(purity_roots or {})
+    test_modules = (
+        test_only_module_files(paths) if name == "tlsr8266-platform" else set()
+    )
     for path in paths:
         with open(path, "r", encoding="utf-8") as handle:
             text = handle.read()
@@ -1565,7 +1625,7 @@ def audit_universal(
             composition_root=_is_composition_root(path, root),
         )
         violations.extend(found)
-        if name == "tlsr8266-platform":
+        if name == "tlsr8266-platform" and os.path.normpath(path) not in test_modules:
             violations.extend(
                 audit_platform_purity_source(text, _display_path(path))
             )

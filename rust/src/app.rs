@@ -16,12 +16,9 @@ use crate::diagnostics::{
 use crate::factory_reset::{self, KickoutAction, KickoutReason, ResetAction};
 use crate::light::effects::{
     adv_private_to_bytes, build_vendor_adv_data, config_led_event, led_indicate_step,
-    LED_EVENT_FLASH_1HZ_4S, LED_EVENT_FLASH_2HZ_2S,
+    LED_EVENT_FLASH_1HZ_4S,
 };
-use crate::light::{
-    decode_mesh_command, device_status_update, send_light_message, LightCommandAction,
-    LightFlashStore, PMW_MAX_TICK,
-};
+use crate::light::{device_status_update, LightFlashStore, PMW_MAX_TICK};
 use crate::mesh::{mesh_security_enable, set_mesh_event_hooks, MeshEventHooks};
 use crate::product::{LightPlatform, LightPlatformGatt, LightPlatformRadio, LightProduct};
 use crate::uart::{self, uart_receiver, uart_sender, UartCommand, UartTxOps};
@@ -40,11 +37,10 @@ use tlsr8266_hal::mcu::dma::dma_init;
 use tlsr8266_hal::mcu::gpio::{gpio_init, gpio_set_func, AS_GPIO};
 use tlsr8266_hal::mcu::irq_i::{irq_disable, irq_enable, irq_init};
 use tlsr8266_hal::mcu::watchdog::wd_clear;
-use tlsr8266_hal::pm::{blink_ota_led_ok, light_sw_reboot, usb_dp_pullup_en};
-use tlsr8266_platform::api::{
-    AdminAction, CredentialChange, FactoryResult, PairingEvent, PairingPhase,
-};
+use tlsr8266_hal::pm::{light_sw_reboot, usb_dp_pullup_en};
+use tlsr8266_platform::api::PlatformEvent;
 use tlsr8266_platform::mesh::admin::{complete_factory_reset, complete_kick_out};
+use tlsr8266_platform::mesh::legacy::{self, AdminCommand};
 use tlsr8266_platform::mesh::repair::{
     mesh_device_address_validation_completed, mesh_pair_cb, mesh_pair_init, mesh_pair_proc_effect,
 };
@@ -504,17 +500,27 @@ pub fn rf_link_response_callback(
     ppp: &mut PacketAttValue,
     p_req: &PacketAttValue,
 ) -> Result<(), ()> {
-    // The five light-domain opcodes are the light subsystem's own protocol; it
-    // builds the whole answer, including the shared response prologue.
-    if crate::light::build_light_status_response(
+    // The administration queries are the platform codec's own protocol: it
+    // builds the whole answer, including the shared response prologue, and
+    // refuses everything else before touching `ppp`. The vendor id is passed in
+    // so the codec stays radio-free: this runs in IRQ state and must not take
+    // the radio-config lock.
+    if legacy::build_admin_response(
         ppp,
         p_req,
         device_address(),
         &group_addresses(),
         mac_id(),
+        VENDOR_ID,
     )
     .is_ok()
     {
+        return Ok(());
+    }
+
+    // The lamp answers its own status query. Every other opcode is refused
+    // without mutating `ppp`, so the OTA seam below still builds its answer.
+    if crate::light::build_light_status_response(ppp, p_req, device_address()).is_ok() {
         return Ok(());
     }
 
@@ -566,6 +572,72 @@ pub fn rf_link_response_callback(
     Ok(())
 }
 
+/// Execute one decoded legacy administration command.
+///
+/// The decode belongs to `tlsr8266_platform::mesh::legacy`; the effects stay in
+/// this composition root because they touch flash, the mesh node table, the
+/// pairing state machine and the reboot path. Only the indication is delegated:
+/// the product reacts to the typed event and flashes its own indicator.
+fn execute_admin(command: AdminCommand) {
+    match command {
+        AdminCommand::AddGroup(group) => {
+            if add_group(group).is_ok() {
+                LightPlatform::on_event(PlatformEvent::GroupChanged { added: true, group });
+            }
+        }
+        AdminCommand::RemoveGroup(group) => {
+            if remove_group(group).is_ok() {
+                LightPlatform::on_event(PlatformEvent::GroupChanged {
+                    added: false,
+                    group,
+                });
+            }
+        }
+        AdminCommand::AssignAddress { addr, params } => {
+            if (!dev_addr_with_mac_flag(&params) || dev_addr_with_mac_match(&params))
+                && add_device_address(addr).is_ok()
+            {
+                mesh_device_address_validation_completed();
+                LightPlatform::on_event(PlatformEvent::AddressAssigned { addr });
+            }
+        }
+        AdminCommand::SetMac(mac) => {
+            // The reboot below happens either way, so a failed program is not
+            // observable in this path; the MAC is regenerated on the next boot
+            // when flash still reads erased.
+            let _ = flash_erase_sector(FLASH_ADR_MAC);
+            let _ = flash_write_page(FLASH_ADR_MAC, mac.len() as u32, addr_of!(mac) as *const u8);
+            light_sw_reboot();
+        }
+        AdminCommand::KickOut(kick_out_param) => {
+            irq_disable();
+            // Unknown reasons fall back to a full out-of-mesh kick-out, as before.
+            let reason =
+                KickoutReason::try_from(kick_out_param as u32).unwrap_or(KickoutReason::OutOfMesh);
+            let action = factory_reset::plan_kick_out(reason);
+
+            // The erase must come first: the out-of-mesh credentials are written
+            // into the sector it clears.
+            factory_reset::erase_config_sectors();
+            // The platform rewrites the out-of-mesh record when the policy asks
+            // for it and reports the outcome; the product indicates it from its
+            // event handler.
+            complete_kick_out::<LightProduct>(matches!(
+                action,
+                KickoutAction::WriteOutOfMeshCredentialsAndReboot
+            ));
+            light_sw_reboot();
+        }
+        AdminCommand::MeshPair(pair_params) => {
+            // The parameter array always fits; a failure would only mean the
+            // pairing broadcast is skipped.
+            if let Ok(params) = Vec::from_slice(&pair_params) {
+                mesh_pair_cb(&params)
+            }
+        }
+    }
+}
+
 /*@brief: This function is called in IRQ state, use IRQ stack.
 Called to handle messages sent to us that don't require a response
 */
@@ -586,105 +658,36 @@ pub fn rf_link_data_callback(p: &Packet) {
 
     let op = op_cmd[0] & 0x3F;
 
-    // The light subsystem decodes the opcode; everything below needs the flash,
-    // the mesh node table, the pairing state machine or the radio, so it stays
-    // in this layer.
-    match decode_mesh_command(op, &params) {
-        LightCommandAction::None => {}
-        LightCommandAction::EnqueueLight(message) => {
-            send_light_message(message.cmd, message.params)
-        }
-        LightCommandAction::ConfigGroup { add, group } => {
-            let applied = if add {
-                add_group(group)
-            } else {
-                remove_group(group)
-            };
-            if applied.is_ok() {
-                config_led_event(LED_EVENT_FLASH_1HZ_4S);
-            }
-        }
-        LightCommandAction::ConfigDevAddr { addr, params } => {
-            if (!dev_addr_with_mac_flag(&params) || dev_addr_with_mac_match(&params))
-                && add_device_address(addr).is_ok()
-            {
-                mesh_device_address_validation_completed();
-            }
-        }
-        LightCommandAction::SetMacAddr(mac) => {
-            // The reboot below happens either way, so a failed program is not
-            // observable in this path; the MAC is regenerated on the next boot
-            // when flash still reads erased.
-            let _ = flash_erase_sector(FLASH_ADR_MAC);
-            let _ = flash_write_page(FLASH_ADR_MAC, mac.len() as u32, addr_of!(mac) as *const u8);
-            light_sw_reboot();
-        }
-        LightCommandAction::KickOut(kick_out_param) => {
-            irq_disable();
-            // Unknown reasons fall back to a full out-of-mesh kick-out, as before.
-            let reason =
-                KickoutReason::try_from(kick_out_param as u32).unwrap_or(KickoutReason::OutOfMesh);
-            let action = factory_reset::plan_kick_out(reason);
-
-            // The erase must come first: the out-of-mesh credentials are written
-            // into the sector it clears.
-            factory_reset::erase_config_sectors();
-            // The platform rewrites the out-of-mesh record when the policy asks
-            // for it and reports the outcome; the product indicates it from its
-            // event handler.
-            complete_kick_out::<LightProduct>(matches!(
-                action,
-                KickoutAction::WriteOutOfMeshCredentialsAndReboot
-            ));
-            light_sw_reboot();
-        }
-        LightCommandAction::MeshPair(pair_params) => {
-            // The parameter array always fits; a failure would only mean the
-            // pairing broadcast is skipped.
-            if let Ok(params) = Vec::from_slice(&pair_params) {
-                mesh_pair_cb(&params)
-            }
-        }
+    // The administration opcodes are the platform codec's own protocol: it
+    // decodes them into typed commands, and this composition root keeps
+    // executing the effects until F-11 moves them.
+    if let Some(admin) = legacy::decode_admin(op, &params) {
+        execute_admin(admin);
+        return;
     }
+
+    // Everything else is the product's: the canonical payload is the operation
+    // byte plus its sixteen parameters, and the product decodes it into a lamp
+    // command. It never sees an administration opcode.
+    let mut payload = [0_u8; 17];
+    payload[0] = op;
+    payload[1..].copy_from_slice(&params);
+    let mut response = tlsr8266_platform::api::MeshResponse::new();
+    let _ = crate::product::LightPlatform::on_mesh(
+        tlsr8266_platform::api::MeshRequest::new(&payload),
+        &mut response,
+    );
 }
 
 /// The radio's own event seam: only the device-address change is still raised
-/// there. Pairing and credential changes arrive as typed platform events
-/// through [`on_pairing_event`].
+/// there. Pairing and credential changes arrive as typed platform events, which
+/// the product handles itself.
 #[inline(never)]
 pub fn rf_link_light_event_callback(status: u8) {
     if status == LGT_CMD_SET_DEV_ADDR {
         mesh_node_table_init();
         device_status_update();
         config_led_event(LED_EVENT_FLASH_1HZ_4S);
-    }
-}
-
-/// React to a pairing event from the platform: the only way the application
-/// learns that credentials, the pairing or the device configuration changed.
-///
-/// The platform never asks the product to read pairing state; each event says
-/// what the product must indicate or republish.
-pub fn on_pairing_event(event: PairingEvent) {
-    match event {
-        PairingEvent::CredentialsChanged(CredentialChange::Provisioned) => {
-            // The old network's nodes are gone: rebuild the table, republish and
-            // flash the indicator.
-            mesh_node_table_init();
-            device_status_update();
-            config_led_event(LED_EVENT_FLASH_1HZ_4S);
-        }
-        PairingEvent::CredentialsChanged(CredentialChange::Reloaded) => device_status_update(),
-        PairingEvent::AdminAction(AdminAction::PairingDeleted) => {
-            config_led_event(LED_EVENT_FLASH_1HZ_4S)
-        }
-        PairingEvent::StateChanged(PairingPhase::TimedOut) => {
-            config_led_event(LED_EVENT_FLASH_2HZ_2S)
-        }
-        PairingEvent::FactoryResult(FactoryResult::FactoryReset)
-        | PairingEvent::FactoryResult(FactoryResult::KickedOut { .. }) => {
-            blink_ota_led_ok(OTA_LED as u32)
-        }
     }
 }
 
@@ -758,9 +761,14 @@ async fn report_panic_info() {
 mod tests {
     use super::*;
     use crate::diagnostics::{CRUMB_PANIC, PANIC_LOG_BODY_MAX, PANIC_READ_MAX};
-    use crate::light::effects::{pending_event, reset_for_test as reset_led_controller};
+    use crate::light::effects::{
+        pending_event, reset_for_test as reset_led_controller, LED_EVENT_FLASH_2HZ_2S,
+    };
     use crate::light::status_probe;
-    use crate::light::transitions::{begin_transition, LIGHT_CMD_CHANNEL};
+    use crate::light::transitions::{
+        begin_transition, is_light_off, light_onoff_hw, LIGHT_CMD_CHANNEL,
+    };
+    use crate::light::LightCommand;
     use crate::uart::reset_for_test;
     use futures::executor::block_on;
     use mesh_protocol::mesh_types::{
@@ -774,6 +782,9 @@ mod tests {
     use tlsr8266_hal::mcu::crypto::{encode_password, fake_crypto};
     use tlsr8266_pac::fake_mmio::FakeMmio;
     use tlsr8266_pac::{FLD_IRQ, FLD_MASTER_SPI, FLD_TMR};
+    // The pairing types are only named by the event-path tests below: the
+    // composition root no longer owns that handler.
+    use tlsr8266_platform::api::{AdminAction, CredentialChange, PairingEvent, PairingPhase};
     use tlsr8266_platform::ota::engine::reset_for_test as reset_ota;
     use tlsr8266_platform::{
         is_mesh_pair_enabled, is_security_enabled, pair_setting_flag, reset_radio_state_for_test,
@@ -815,6 +826,22 @@ mod tests {
         let mut got = [0u8; 1];
         FakeFlash::read_slice(addr, &mut got);
         got[0]
+    }
+
+    /// How many lamp transitions the fake device saw started.
+    ///
+    /// `tmr1_start` zeroes the 32-bit TMR1 tick counter (0x634) once per
+    /// `begin_transition_inner` / `light_onoff_inner`, so the count of those
+    /// writes is the count of lamp transitions.
+    fn transition_starts() -> usize {
+        FakeMmio::writes()
+            .into_iter()
+            .filter(|write| {
+                write.addr == (0x634 | tlsr8266_pac::REG_BASE_ADDR)
+                    && write.width == 4
+                    && write.value == 0
+            })
+            .count()
     }
 
     /// Start a mesh OTA session exactly the way `rf_link_response_callback`
@@ -1121,6 +1148,101 @@ mod tests {
         assert!(
             MESH_NODE_REPORT_ENABLE.load(core::sync::atomic::Ordering::Relaxed),
             "the SDK call ran and enabled mesh reporting"
+        );
+    }
+
+    /// A UART `LightCtrl` frame is a mesh command, never a local lamp command:
+    /// the platform mesh bridge sends it and the lamp command channel stays
+    /// empty, so host traffic can never become an in-process lamp transition.
+    #[test]
+    fn test_uart_light_ctrl_bridges_to_the_mesh_and_never_queues_a_lamp_command() {
+        reset_for_test();
+        crate::light::reset_for_test();
+        set_device_address(0x1234);
+        fake_clock::set_ticks(0x5000);
+        FakeMmio::clear_writes();
+
+        // Byte 0 is the operation and bytes 3..13 are its parameters; bytes 1-2
+        // are overwritten with the vendor id on the way out. This payload would
+        // decode as a lamp on/off frame if it reached the product, but the
+        // bridge treats it as an opaque mesh command.
+        let mut payload = [0_u8; 13];
+        payload[0] = LGT_CMD_LIGHT_ONOFF;
+        payload[3] = LIGHT_ON_PARAM;
+
+        let sno = uart_command_hook(UartCommand::LightCtrl {
+            dst: 0x1234,
+            payload,
+            retransmit: 3,
+            ack: true,
+        });
+
+        assert_ne!(sno, [0; 3], "the mesh bridge assigned a sequence number");
+        let local = queues::MESH_RX_CHANNEL
+            .try_receive()
+            .expect("a device-addressed bridge frame is delivered locally");
+        let local_dst = local.ll_app().value.dst;
+        assert_eq!(
+            local_dst, 0x1234,
+            "the bridge frame keeps the host's destination"
+        );
+        let local_op = local.ll_app().value.op & 0x3f;
+        let local_param = local.ll_app().value.par[0];
+        assert_eq!(
+            local_op, LGT_CMD_LIGHT_ONOFF,
+            "the bridge keeps the host's operation byte"
+        );
+        assert_eq!(
+            local_param, LIGHT_ON_PARAM,
+            "the bridge keeps the host's parameter bytes, uninterpreted"
+        );
+        assert!(
+            LIGHT_CMD_CHANNEL.is_empty(),
+            "a UART bridge frame must never become a local lamp command"
+        );
+        assert_eq!(
+            transition_starts(),
+            0,
+            "the bridge drives no lamp transition"
+        );
+        assert!(is_light_off(), "the lamp keeps its state");
+    }
+
+    /// The UART command handler must reach the platform mesh bridge and nothing
+    /// else: its body may not name a product UART ingress, and `main_task` must
+    /// install exactly this handler. A product that wants a UART opcode needs a
+    /// platform-owned command, not a call from the bridge.
+    #[test]
+    fn test_uart_command_handler_never_reaches_the_product_uart_ingress() {
+        let src = include_str!("app.rs");
+
+        let hook_start = src
+            .find("fn uart_command_hook(cmd: UartCommand) -> [u8; 3] {")
+            .expect("app.rs must define the UART command handler");
+        // Search only the handler body: later tests in this file contain the
+        // needles as string literals.
+        let hook_tail = &src[hook_start..];
+        let hook_body = &hook_tail[..hook_tail
+            .find("\n}\n")
+            .expect("uart_command_hook must be a well-formed body")];
+
+        for needle in ["on_uart(", "LightPlatform::on_uart"] {
+            assert!(
+                !hook_body.contains(needle),
+                "the UART bridge must not call a product's `{needle}`: a host \
+                 frame becomes a mesh command, never a product command"
+            );
+        }
+        assert!(
+            hook_body.contains("crate::mesh::send_mesh_message("),
+            "the light-control arm must hand the frame to the platform mesh bridge"
+        );
+
+        // The handler `main_task` installs is this function, not a product seam.
+        let head = &src[..hook_start];
+        assert!(
+            head.contains("uart::set_command_handler(uart_command_hook)"),
+            "main_task must install this handler as the transport's command edge"
         );
     }
 
@@ -1592,10 +1714,11 @@ mod tests {
 
     // --- Tests for rf_link_data_callback ---
 
-    /// `LGT_CMD_LIGHT_ONOFF` is decoded from the real wire bytes and reaches the
-    /// light task with the parsed parameters.
+    /// `LGT_CMD_LIGHT_ONOFF` is decoded from the real wire bytes into the lamp
+    /// queue, and the frame does not drive the lamp inline.
     #[test]
     fn test_rf_link_data_callback_light_onoff() {
+        reset_fakes();
         crate::light::reset_for_test();
 
         let params = [LIGHT_ON_PARAM, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -1603,17 +1726,53 @@ mod tests {
 
         rf_link_data_callback(&packet);
 
-        let msg = LIGHT_CMD_CHANNEL
+        let batch = LIGHT_CMD_CHANNEL
             .try_receive()
             .expect("LGT_CMD_LIGHT_ONOFF must be queued");
-        assert_eq!(msg.cmd, LGT_CMD_LIGHT_ONOFF);
-        let mut expected = [0u8; 16];
-        expected[..params.len()].copy_from_slice(&params);
-        assert_eq!(msg.params, expected);
+        assert_eq!(
+            batch,
+            [Some(LightCommand::OnOff(true)), None, None],
+            "the decoded frame is one queued batch"
+        );
         assert!(
             LIGHT_CMD_CHANNEL.try_receive().is_err(),
             "exactly one command must be queued"
         );
+    }
+
+    /// The mesh callback runs in IRQ state, so a light frame must only enqueue:
+    /// the lamp transition starts when the light task applies the batch.
+    #[test]
+    fn test_rf_link_data_callback_does_not_drive_the_lamp_inline() {
+        reset_fakes();
+        crate::light::reset_for_test();
+        light_onoff_hw(false);
+        FakeMmio::clear_writes();
+
+        let params = [LIGHT_ON_PARAM, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let packet = mesh_packet(LGT_CMD_LIGHT_ONOFF, VENDOR_ID, &params);
+
+        rf_link_data_callback(&packet);
+
+        assert_eq!(
+            transition_starts(),
+            0,
+            "the interrupt must not start a lamp transition"
+        );
+        assert!(is_light_off(), "the lamp is untouched until the task runs");
+
+        crate::light::apply(
+            LIGHT_CMD_CHANNEL
+                .try_receive()
+                .expect("the batch must be queued"),
+        );
+
+        assert_eq!(
+            transition_starts(),
+            1,
+            "the queued batch is applied once in task context"
+        );
+        assert!(!is_light_off(), "the task-driven batch lights the lamp");
     }
 
     /// Group deletion removes the stored address and blinks the indicator.
@@ -1685,11 +1844,13 @@ mod tests {
     }
 
     /// Device address configuration accepts the new address, consumes the
-    /// validation flag and clears the stored header byte.
+    /// validation flag, clears the stored header byte and raises the typed
+    /// event the product indicates.
     #[test]
     fn test_rf_link_data_callback_config_dev_addr() {
         reset_radio_state_for_test();
         reset_fakes();
+        reset_led_controller();
         set_flash_config_index(0);
         set_dev_addr_validation_pending(true);
         set_mesh_pair_enabled(true);
@@ -1710,30 +1871,74 @@ mod tests {
             0x00,
             "byte [1] of the config header is programmed to zero"
         );
+        assert_eq!(
+            pending_event(),
+            LED_EVENT_FLASH_1HZ_4S,
+            "the product flashes the indicator for the assigned address"
+        );
 
         set_mesh_pair_enabled(false);
     }
 
-    /// `LGT_CMD_SET_LIGHT` is queued with its parameters.
+    /// `LGT_CMD_SET_LIGHT` is decoded and queued as its typed batch.
     #[test]
     fn test_rf_link_data_callback_set_light() {
+        reset_fakes();
         crate::light::reset_for_test();
 
-        let params = [0x10, 0x30, 0, 0, 0, 0, 0, 0, 0, 0];
+        // Brightness mask bit set, brightness = 0x3010.
+        let params = [0x10, 0x30, 0, 0, 0, 0, 0, 0, 0x1, 0];
         let packet = mesh_packet(LGT_CMD_SET_LIGHT, VENDOR_ID, &params);
 
         rf_link_data_callback(&packet);
 
-        let msg = LIGHT_CMD_CHANNEL
+        let batch = LIGHT_CMD_CHANNEL
             .try_receive()
             .expect("LGT_CMD_SET_LIGHT must be queued");
-        assert_eq!(msg.cmd, LGT_CMD_SET_LIGHT);
-        let mut expected = [0u8; 16];
-        expected[..params.len()].copy_from_slice(&params);
-        assert_eq!(msg.params, expected);
+        assert_eq!(batch, [Some(LightCommand::SetLevel(0x3010)), None, None]);
         assert!(
             LIGHT_CMD_CHANNEL.try_receive().is_err(),
             "exactly one command must be queued"
+        );
+    }
+
+    /// A combined-mask `SET_LIGHT` frame stays one batch, and one transition
+    /// once the lamp task applies it.
+    #[test]
+    fn test_rf_link_data_callback_set_light_combined_mask_is_one_transition() {
+        reset_fakes();
+        crate::light::reset_for_test();
+        light_onoff_hw(true);
+        FakeMmio::clear_writes();
+
+        let params = [0x34, 0x12, 0x78, 0x56, 0x34, 0x12, 0, 0, 0x7, 0];
+        let packet = mesh_packet(LGT_CMD_SET_LIGHT, VENDOR_ID, &params);
+
+        rf_link_data_callback(&packet);
+
+        let batch = LIGHT_CMD_CHANNEL
+            .try_receive()
+            .expect("LGT_CMD_SET_LIGHT must be queued");
+        assert_eq!(
+            batch,
+            [
+                Some(LightCommand::SetLevel(0x1234)),
+                Some(LightCommand::SetTemperature(0x5678)),
+                Some(LightCommand::SetChannels {
+                    cw: 0x5678,
+                    ww: 0x1234
+                }),
+            ],
+            "one slot per set mask bit"
+        );
+        assert_eq!(transition_starts(), 0, "the interrupt only queues");
+
+        crate::light::apply(batch);
+
+        assert_eq!(
+            transition_starts(),
+            1,
+            "one frame is one transition, however many mask bits it sets"
         );
     }
 

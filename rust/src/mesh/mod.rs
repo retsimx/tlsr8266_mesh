@@ -828,16 +828,13 @@ mod tests {
         //         With the fix: vendor_id passes → LGT_CMD_LIGHT_ONOFF dispatched correctly.
         crate::app::rf_link_data_callback(&packet);
 
-        let msg = LIGHT_CMD_CHANNEL
+        let batch = LIGHT_CMD_CHANNEL
             .try_receive()
             .expect("LGT_CMD_LIGHT_ONOFF must be queued for the light task");
         assert_eq!(
-            msg.cmd, LGT_CMD_LIGHT_ONOFF,
-            "the parsed command must reach the light task"
-        );
-        assert_eq!(
-            msg.params[0], LIGHT_ON_PARAM,
-            "the UART payload must be passed through unchanged"
+            batch,
+            [Some(crate::light::LightCommand::OnOff(true)), None, None],
+            "the parsed frame must reach the light task as one batch"
         );
     }
 

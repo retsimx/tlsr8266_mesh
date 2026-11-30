@@ -14,7 +14,7 @@
 //! Module map (normative, issue #72 / design 032 §3):
 //!
 //! - [`ble`] — link-layer connection, pairing, status and flash configuration
-//! - [`gatt`] — attribute server and the light service table
+//! - [`gatt`] — the generic attribute server, ATT codec and profile model
 //! - [`mesh_ll`] — mesh node status, packet processing and advertisements
 //! - [`rf`] — the RF driver, its register tables and the register-level `rf_drv`
 //!   helpers
@@ -35,10 +35,7 @@ pub mod ble {
     pub mod status;
 }
 
-pub mod gatt {
-    pub mod attribute;
-    pub mod service_table;
-}
+pub mod gatt;
 
 pub mod mesh_ll {
     pub mod adv;
@@ -61,12 +58,10 @@ pub use coex::{
     RadioCoexistence, RadioFrame, RxContext, StatusEnqueueOutcome,
 };
 
-pub use gatt::attribute::{l2cap_att_handler_with, AttRequest, AttResponse, GattOp, GattServer};
-pub use gatt::service_table::{
-    AttError, AttrPermissions, AttrRole, AttrUuid, CompiledAttr, GattBackend, GattReadKind,
-    GattReadOutcome, GattReadRequest, GattWriteKind, GattWriteOutcome, GattWriteRequest,
-    LegacyBinding, LegacyGattBackend, ProfileView, ValueLength, LEGACY_PROFILE,
-    LEGACY_PROFILE_ATTRS,
+pub use gatt::{
+    AttError, AttRequest, AttResponse, AttrPermissions, AttrRole, AttrUuid, CompiledAttr,
+    GattBackend, GattOp, GattReadKind, GattReadOutcome, GattReadRequest, GattServer, GattWriteKind,
+    GattWriteOutcome, GattWriteRequest, ProfileView, ValueLength,
 };
 /// Host-only access to the fake MMIO bank the radio runs against, for the
 /// tests of the crates above it (they may not name the PAC themselves).

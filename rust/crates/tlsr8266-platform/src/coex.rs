@@ -103,6 +103,14 @@ impl<P: Product> RadioCoexistence for PlatformRadio<P> {
         crate::ota::gatt::on_read();
     }
 
+    #[inline(never)]
+    fn handle_att(packet: &Packet) -> Option<Packet> {
+        tlsr8266_radio::GattServer::<crate::gatt::PlatformGatt<P>>::new(
+            crate::gatt::PlatformGatt::<P>::legacy_profile(),
+        )
+        .handle_packet(packet)
+    }
+
     fn start_status_window() -> bool {
         crate::window::start_status_window()
     }

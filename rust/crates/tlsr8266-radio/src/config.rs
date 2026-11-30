@@ -86,8 +86,8 @@ pub fn radio_config() -> RadioConfig {
 ///
 /// Also pushes the vendor id into both private advertising payloads. Call this
 /// before the radio starts advertising. The firmware installs a configuration
-/// through `tlsr8266_platform::set_radio_config`, which also seeds the default
-/// mesh credentials the platform owns.
+/// through `tlsr8266_platform::set_radio_config`, which also seeds the GATT
+/// identity buffers and the default mesh credentials the platform owns.
 pub fn set_radio_config(cfg: RadioConfig) {
     *RADIO_CONFIG.lock() = cfg;
     apply_vendor_id(cfg.vendor_id);

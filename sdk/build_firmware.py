@@ -119,8 +119,8 @@ OPT_PRESERVE_ROOTS = (
     #
     # `tlsr8266_dispatch_ota_write` and `tlsr8266_l2cap_att_handler` are retired:
     # F-7 (#118) replaced the OTA hook seam with static monomorphisation and the
-    # ATT entry point with `l2cap_att_handler_with::<C>` (a generic
-    # monomorphisation reached directly, so it needs no root).
+    # ATT entry point with `RadioCoexistence::handle_att`, a static associated
+    # function reached directly by `packet_processing`, so it needs no root.
     #
     # `tlsr8266_pair_write`, `tlsr8266_pair_read` and
     # `tlsr8266_rf_link_slave_data_write` are retired too: F-8 (#119) moved the

@@ -509,9 +509,12 @@ normative — design 018 §5):
     `rf_drv_init(true)`: `set_ota_radio_ops()`, `set_ota_hooks()`,
     `set_light_event_handler()`, `set_ble_app_hooks()`, `set_mesh_event_hooks()`
     and `light::set_status_update_hook()`.
-12. **Radio config and GATT profile** — `set_radio_config(RADIO_CONFIG)` then
-    `init_gatt_profile(&RADIO_CONFIG)`, so the first advertisement carries the
-    vendor id and the first GATT read the configured names and version.
+12. **Radio config and GATT identity** — `tlsr8266_platform::set_radio_config(RADIO_CONFIG)`
+    seeds the radio config, the pairing credentials and the platform-owned GATT
+    identity buffers, so the first advertisement carries the vendor id and the
+    first GATT read the configured names and version. There is no separate GATT
+    profile initialisation call: the 28-handle profile is a compile-time
+    `.rodata` constant.
 13. **RF driver init** — `rf_drv_init(true)`:
     1. Read deep-sleep flag from analog register 0x3F, mask with 0x40.
     2. Load the `TBL_RF_INI` entries — all 61 on a 16 MHz part, the first 57 on a 12 MHz part (selected by `is_16mhz_xtal()`); each entry is an `(address, data, command)` tuple written to the appropriate register or analog address (command 0xC3 = digital register write, command 0xC8 = analog register write).
@@ -1452,52 +1455,120 @@ rf_start_stx(&pkt, get_system_tick() + TX_DELAY_TICKS);
 
 ### 12.1 Attribute Structure
 
-```c
-struct AttributeT {
-    u8  att_num;       // Attribute count (sentinel only)
-    u8  uuid_len;      // 2 (16-bit UUID) or 16 (128-bit UUID)
-    u8  attr_len;      // Current value length
-    u8  attr_max_len;  // Maximum value length
-    u8* uuid;          // Pointer to UUID
-    u8* p_attr_value;  // Pointer to value buffer
-    fn  w;             // Write callback (optional)
-    fn  r;             // Read callback (optional)
-};
+The deployed profile is a compile-time Rust constant, not a C table. Every row is
+a `CompiledAttr<AttrBinding<Id>>` from
+`rust/crates/tlsr8266-radio/src/gatt/model.rs`:
+
+```rust
+pub struct CompiledAttr<B: 'static> {
+    pub role: AttrRole,
+    pub uuid: AttrUuid,   // Uuid16(u16) or Uuid128(&'static [u8; 16])
+    pub len: u8,          // default value length
+    pub max_len: u8,      // largest value the row may serve
+    pub binding: B,       // AttrBinding<Id>
+}
 ```
 
-### 12.2 Full Attribute Table (29 entries)
+`AttrRole` is the row's type; the server derives discovery responses from it:
 
-| Handle | UUID | Type | Len | Description | Write CB | Read CB |
+| Role | Carries | Used for |
+|------|---------|----------|
+| `PrimaryService { end_handle }` | Group end handle | Service rows (ends 6, 9, 28) |
+| `CharacteristicDecl { properties, value_handle }` | Property byte and value handle | 0x2803 rows |
+| `CharacteristicValue { permissions }` | Read/write/command permissions | Value rows |
+| `Descriptor { permissions }` | Read/write/command permissions | 0x2901 / 0x2902 rows |
+
+The profile is a `ProfileView { platform, product }` holding two `'static` slices.
+Handles are one-based: handles 1..=28 are the platform slice and the product slice
+starts at handle 29. `ProfileView::get(0)` returns `None`, and an empty product
+slice (`LightProduct::PROFILE`, today) leaves only the 28 platform handles.
+
+All dispatch data is one typed enum. There are no raw value pointers and no
+read/write function pointers in the profile:
+
+```rust
+pub enum AttrBinding<Id: Copy + 'static> {
+    Static,                    // characteristic declaration
+    ConstValue(&'static [u8]), // service UUIDs, appearance, user descriptions
+    Cccd,                      // the one mutable CCCD
+    Platform(PlatformAttrId),  // platform value, matched directly
+    Product(Id),               // dispatched to P::on_gatt_*
+}
+
+pub enum PlatformAttrId {
+    DeviceName,
+    ManufacturerName,
+    FirmwareVersion,
+    ModelNumber,
+    MeshStatus,
+    SppCommand,
+    Ota,
+    Pair,
+}
+```
+
+The 28 rows are written once in `legacy_telink.rs` as a literal array (expanded
+by `legacy_attrs!`, so the table stays generic over the product id type) and
+referenced as `PlatformGatt::<P>::LEGACY_ATTRS`, a promoted const in `.rodata`.
+The profile adds no GATT SRAM; the only mutable GATT bytes are the identity,
+CCCD, status and SPP buffers in `tlsr8266-platform/src/gatt/base.rs`, seeded by
+`tlsr8266_platform::set_radio_config` from `RadioConfig`.
+
+There is no sentinel row at runtime. `tests/fixtures/gatt_compat.txt` keeps 29
+rows because F-3 pins the legacy table including row 0; row 0's `span = 28` is a
+compatibility datum (and `span` on a service row is its group length), not an
+attribute the device serves.
+
+### 12.2 Full Attribute Table (28 handles)
+
+| Handle | UUID | Type | Len (default/max) | Description | Read binding | Write binding |
 |--------|------|------|-----|-------------|----------|---------|
-| 0 | — | sentinel | 0 | Count = 28 | — | — |
-| 1 | 0x2800 | Primary Service | 2 | GAP Service (0x1800) | — | — |
-| 2 | 0x2803 | Characteristic | 1 | Device Name properties | — | — |
-| 3 | 0x2A00 | Char Value | var | Device Name string | — | — |
-| 4 | 0x2901 | User Desc | 7 | "DevName" | — | — |
-| 5 | 0x2803 | Characteristic | 1 | Appearance properties | — | — |
-| 6 | 0x2A01 | Char Value | 2 | Appearance (0x0000) | — | — |
-| 7 | 0x2800 | Primary Service | 2 | Device Info Service (0x180A) | — | — |
-| 8 | 0x2803 | Characteristic | 1 | FW Revision properties | — | — |
-| 9 | 0x2A26 | Char Value | 4 | Firmware version (BUILD_VERSION) | — | — |
-| 10 | 0x2803 | Characteristic | 1 | Manufacturer Name properties | — | — |
-| 11 | 0x2A29 | Char Value | var | Manufacturer name (MESH_NAME) | — | — |
-| 12 | 0x2803 | Characteristic | 1 | Model Number properties | — | — |
-| 13 | 0x2A24 | Char Value | 12 | "model id 123" | — | — |
-| 14 | 0x2803 | Characteristic | 1 | HW Revision properties | — | — |
-| 15 | 0x2A27 | Char Value | 4 | 0x22222222 | — | — |
-| 16 | 128-bit | Primary Service | 16 | Telink SPP Service | — | — |
-| 17 | 0x2803 | Characteristic | 1 | Server→Client (R\|W\|Notify) | — | — |
-| 18 | 128-bit | Char Value | 4 | Status data (4 bytes) | `mesh_status_write` | — |
-| 19 | 0x2902 | CCC Descriptor | 2 | Notification enable (0x01, 0x00) | — | — |
-| 20 | 0x2803 | Characteristic | 1 | Client→Server (R\|W\|W_NoRsp) | — | — |
-| 21 | 128-bit | Char Value | 16 | Command buffer | `rf_link_slave_data_write` | — |
-| 22 | 0x2901 | User Desc | 7 | "Command" | — | — |
-| 23 | 0x2803 | Characteristic | 1 | OTA (R\|W_NoRsp) | — | — |
-| 24 | 128-bit | Char Value | 16 | OTA data buffer | `on_gatt_ota_packet` | — |
-| 25 | 0x2901 | User Desc | 3 | "OTA" | — | — |
-| 26 | 0x2803 | Characteristic | 1 | Pair (R\|W) | — | — |
-| 27 | 128-bit | Char Value | 16 | Pairing data buffer | `pair_write` | `pair_read` |
-| 28 | 0x2901 | User Desc | 4 | "Pair" | — | — |
+| 1 | 0x2800 | Primary Service | 2/2 | GAP Service (0x1800) | `ConstValue` | — |
+| 2 | 0x2803 | Characteristic | 1/1 | Device Name properties (0x02) | `Static` | — |
+| 3 | 0x2A00 | Char Value | 13/19 | Device Name string | `Platform(DeviceName)` | — |
+| 4 | 0x2901 | User Desc | 7/7 | "DevName" | `ConstValue` | — |
+| 5 | 0x2803 | Characteristic | 1/1 | Appearance properties (0x02) | `Static` | — |
+| 6 | 0x2A01 | Char Value | 2/2 | Appearance (0x0000) | `ConstValue` | — |
+| 7 | 0x2800 | Primary Service | 2/2 | Device Info Service (0x180A) | `ConstValue` | — |
+| 8 | 0x2803 | Characteristic | 1/1 | FW Revision properties (0x02) | `Static` | — |
+| 9 | 0x2A26 | Char Value | 4/4 | Firmware version (BUILD_VERSION) | `Platform(FirmwareVersion)` | — |
+| 10 | 0x2803 | Characteristic | 1/1 | Manufacturer Name properties (0x02) | `Static` | — |
+| 11 | 0x2A29 | Char Value | 11/16 | Manufacturer name (MESH_NAME) | `Platform(ManufacturerName)` | — |
+| 12 | 0x2803 | Characteristic | 1/1 | Model Number properties (0x02) | `Static` | — |
+| 13 | 0x2A24 | Char Value | 12/12 | "model id 123" | `Platform(ModelNumber)` | — |
+| 14 | 0x2803 | Characteristic | 1/1 | HW Revision properties (0x02) | `Static` | — |
+| 15 | 0x2A27 | Char Value | 4/4 | 0x22222222 | `ConstValue` | — |
+| 16 | 128-bit | Primary Service | 16/16 | Telink SPP Service | `ConstValue` | — |
+| 17 | 0x2803 | Characteristic | 1/1 | Server→Client (R\|W\|Notify) | `Static` | — |
+| 18 | 128-bit | Char Value | 1/1 | Status data (1 byte, write-gated) | `Platform(MeshStatus)` | `Platform(MeshStatus)` |
+| 19 | 0x2902 | CCC Descriptor | 2/2 | Notification enable (0x01, 0x00) | `Cccd` | `Cccd` |
+| 20 | 0x2803 | Characteristic | 1/1 | Client→Server (R\|W\|W_NoRsp) | `Static` | — |
+| 21 | 128-bit | Char Value | 16/16 | Command buffer (consume on read) | `Platform(SppCommand)` | `Platform(SppCommand)` |
+| 22 | 0x2901 | User Desc | 7/7 | "Command" | `ConstValue` | — |
+| 23 | 0x2803 | Characteristic | 1/1 | OTA (R\|W_NoRsp) | `Static` | — |
+| 24 | 128-bit | Char Value | 16/16 | OTA data buffer (16 × `0xe0`) | `Platform(Ota)` | `Platform(Ota)` |
+| 25 | 0x2901 | User Desc | 3/3 | "OTA" | `ConstValue` | — |
+| 26 | 0x2803 | Characteristic | 1/1 | Pair (R\|W) | `Static` | — |
+| 27 | 128-bit | Char Value | 16/16 | Pairing data buffer (read deferred) | `Platform(Pair)` | `Platform(Pair)` |
+| 28 | 0x2901 | User Desc | 4/4 | "Pair" | `ConstValue` | — |
+
+Declarations are synthesised by the server, and a write to a declaration or
+service row never mutates anything: write requests are acknowledged without
+mutation (handle 1 is silent) and write commands are silent, matching the
+deployed firmware. The notable platform bindings are:
+
+- `Platform(DeviceName)`, `Platform(ManufacturerName)`, `Platform(FirmwareVersion)`
+  and `Platform(ModelNumber)` are read-only; the first two serve the clamped
+  dynamic lengths above.
+- `Platform(MeshStatus)` writes are gated by
+  `PlatformRadio::<P>::session_authenticated()`; a short write sets the enable
+  flag and a longer one applies the node mask.
+- `Platform(SppCommand)` writes go to the SPP bridge (`0x12`/`0x52`); an
+  ordinary Read consumes (zeros) the buffer, while Read By Type does not.
+- `Platform(Ota)` plain reads return 16 × `0xe0` and then call
+  `on_bulk_gatt_read`; writes go to `on_bulk_gatt_write`.
+- `Platform(Pair)` plain reads call `on_pair_read` and return `Deferred`;
+  Read By Type returns 16 × `0xe0`; writes call `on_pair_write`.
 
 ### 12.3 Telink SPP Service UUIDs (128-bit)
 
@@ -1509,19 +1580,32 @@ struct AttributeT {
 | OTA | 0x13 | Firmware updates |
 | Pair | 0x14 | Pairing protocol |
 
-### 12.4 GATT Request Handling (`l2cap_att_handler`)
+### 12.4 GATT Request Handling (`RadioCoexistence::handle_att`)
 
-| ATT Opcode | Name | Handler |
-|------------|------|---------|
-| 0x02 | Exchange MTU Request | Returns MTU=23 |
-| 0x04 | Find Information Request | Returns handle-UUID pairs |
-| 0x06 | Find By Type Value Request | Returns matching handles |
-| 0x08 | Read By Type Request | Returns typed attribute values |
-| 0x0A | Read Request | Returns attribute value (or calls read CB) |
-| 0x10 | Read By Group Type Request | Returns service groups |
-| 0x12 / 0x52 | Write Request / Write Command | Writes attribute (or calls write CB) |
+`rf_link_slave_data` routes in a fixed order: type-3/extended packet checks, then
+LL control, then ATT. `C::handle_att(packet)` is `PlatformRadio<P>`'s
+implementation; it builds
+`GattServer::<PlatformGatt<P>>::new(PlatformGatt::<P>::legacy_profile())` and
+calls `handle_packet`. `AttRequest::parse` rejects any frame whose L2CAP channel
+is not 4, validates the L2CAP length against the opcode, and returns the typed
+request. The server produces a typed `AttResponse` (reads and writes run through
+`GattReadOutcome` / `GattWriteOutcome`), and `encode_att_response` returns the
+frame — or `None` for a silent or deferred reply. `packet_processing` queues the
+result best-effort: a full TX FIFO drops it, because the peer retries the ATT
+request.
 
-LL Control packets (type=3) are handled in `handle_mtu_exchange_response`:
+| ATT Opcode | Name | Direct behaviour |
+|------------|------|------------------|
+| 0x02 | Exchange MTU Request | `AttResponse::ExchangeMtu` → server MTU 23 (`0x17 0x00`) |
+| 0x04 | Find Information Request | Walks both profile slices, 16- or 128-bit UUID format; stamps the discovery timeout; start 0, start > end or no match → ATT error `0x0a` |
+| 0x06 | Find By Type Value Request | Matches the service UUID plus target value and returns the matching handles; no match → ATT error `0x0a` |
+| 0x08 | Read By Type Request | `0x2803` synthesises declarations from `AttrRole::CharacteristicDecl` (properties, value handle, value UUID); other UUIDs call `B::read(..., ReadByType)`; deferred/error rows are skipped; no match → ATT error `0x0a` |
+| 0x0A | Read Request | Permission gate; a declaration returns its property byte; value/descriptor rows call `B::read(..., Read)`; `Deferred` → no response; `Error` → ATT error; handle 0, high byte or unknown handle → silent |
+| 0x10 | Read By Group Type Request | `AttrRole::PrimaryService` rows only; the value comes from the binding (service UUIDs); end handles 6 / 9 / 28; no match → ATT error `0x0a` |
+| 0x12 / 0x52 | Write Request / Write Command | Permission gate (`0x12` runs on `write \|\| write_without_rsp`, `0x52` needs `write_without_rsp`), then `B::write`; `Accepted` → `0x13` for a request and no response for a command, `Error` → ATT error for a request and silent for a command |
+
+LL Control packets (type=3) are handled by `handle_ll_control_pdu` before the ATT
+dispatcher:
 - Handle 0x08 → Feature Response (opcode 0x09).
 - Handle 0x0C → Version Indication (opcode 0x0C).
 - Handle 0x02 → Set supervision timeout to 1 s.

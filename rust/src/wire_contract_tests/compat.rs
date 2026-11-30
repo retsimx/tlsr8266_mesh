@@ -8,20 +8,27 @@ mod compat_fixture {
 }
 
 use crate::light::effects::{adv_private_to_bytes, build_vendor_adv_data};
+use crate::product::LightProduct;
 use compat_fixture::Parser;
 use mesh_protocol::crc::crc16;
 use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
-use tlsr8266_radio::{AttrRole, AttrUuid, LEGACY_PROFILE};
+use tlsr8266_platform::gatt::PlatformGatt;
+use tlsr8266_radio::{AttrRole, AttrUuid};
 
 #[test]
 fn gatt_fixture_rows_match_the_compiled_profile() {
     // The fixture is the *declared* wire contract for the 28 deployed handles,
-    // yet nothing compared it to `LEGACY_PROFILE`: editing a production UUID,
-    // length or value, or editing a fixture row, left every suite green
+    // yet nothing compared it to the compiled profile: editing a production
+    // UUID, length or value, or editing a fixture row, left every suite green
     // (epic #111 audit, F-3 / #114). This pins the fields that have one
-    // unambiguous meaning per row.
+    // unambiguous meaning per row against the composed platform profile.
     let source = include_str!("../../../tests/fixtures/gatt_compat.txt");
     let mut p = Parser::parse(source).unwrap();
+    let profile = PlatformGatt::<LightProduct>::legacy_profile();
+    assert!(
+        profile.product.is_empty(),
+        "the current product appends no characteristic"
+    );
 
     for handle in 1..=28u8 {
         let prefix = format!("gatt.row.{handle:02}");
@@ -30,7 +37,7 @@ fn gatt_fixture_rows_match_the_compiled_profile() {
         let max_len = p.u8(&format!("{prefix}.max_len")).unwrap();
         let span = p.u8(&format!("{prefix}.span")).unwrap();
 
-        let attr = LEGACY_PROFILE
+        let attr = profile
             .get(handle as u16)
             .unwrap_or_else(|| panic!("handle {handle} is missing from the compiled profile"));
 
@@ -52,9 +59,8 @@ fn gatt_fixture_rows_match_the_compiled_profile() {
         );
 
         // `span` has no single meaning in this fixture (rows 01/07 hold the
-        // service end handle, row 16 holds the handle count), so only its
-        // presence is asserted here. F-9 / #120 re-composes the profile and owns
-        // making that field unambiguous.
+        // service end handle, row 16 holds the handle count), and the runtime
+        // profile stores no span at all, so only its presence is asserted here.
         let is_service = matches!(attr.role, AttrRole::PrimaryService { .. });
         assert_eq!(
             span != 0,
@@ -65,6 +71,20 @@ fn gatt_fixture_rows_match_the_compiled_profile() {
 
     // Foreign-characteristic check for a supplied part of the contract.
     assert_eq!(p.u8("gatt.att.mtu").unwrap(), 23);
+
+    // The deployed services end where the fixture says they do, so a discovery
+    // response's group rows stay pinned.
+    let group_end = |handle: u16| match profile.get(handle).map(|attr| attr.role) {
+        Some(AttrRole::PrimaryService { end_handle }) => end_handle,
+        other => panic!("handle {handle} is not a service declaration: {other:?}"),
+    };
+    assert_eq!(group_end(1), 6, "GAP service ends at handle 6");
+    assert_eq!(
+        group_end(7),
+        9,
+        "Device Information service ends at handle 9"
+    );
+    assert_eq!(group_end(16), 28, "Telink SPP service ends at handle 28");
 }
 
 #[test]

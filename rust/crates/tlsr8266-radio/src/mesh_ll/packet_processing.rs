@@ -87,7 +87,6 @@ use crate::ble::connection::{
 use crate::ble::flash_config::rf_update_conn_para;
 use crate::callbacks::{on_light_data, on_light_response, on_uart_mesh_rx};
 use crate::facade::radio_config;
-use crate::gatt::attribute::l2cap_att_handler_with;
 use crate::rf::drv_8266::{DEVICE_ADDRESS, PKT_EMPTY};
 use crate::types::*;
 use mesh_protocol::mesh_types::*;
@@ -1212,7 +1211,7 @@ pub fn rf_link_slave_data<C: RadioCoexistence>(packet: &Packet, time: u32) {
     }
 
     // L2CAP/ATT PROTOCOL PROCESSING: Route packet through protocol stack
-    if let Some(res_pkt) = l2cap_att_handler_with::<C>(packet) {
+    if let Some(res_pkt) = C::handle_att(packet) {
         // Queue the generated response for transmission. A full TX FIFO drops
         // it: this path is best-effort and the peer retries the ATT request, so
         // there is no recovery action and no logging seam in this crate.

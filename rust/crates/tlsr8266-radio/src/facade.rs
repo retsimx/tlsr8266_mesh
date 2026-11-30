@@ -207,13 +207,13 @@ pub fn try_send_terminate_packet<C: RadioCoexistence>() -> bool {
 
 /// Restore every radio static the facade exposes to its power-on value.
 ///
-/// The config-driven GATT profile is process-wide too, so it is re-seeded from
-/// the factory config here: a test that injects a name or version and forgets
-/// to restore it would otherwise leak into every later test in the run.
+/// The platform owns the GATT identity buffers now; its reset re-seeds them
+/// from the factory configuration after this one runs, because a test that
+/// injects a name or version and forgets to restore it would otherwise leak
+/// into every later test in the run.
 #[cfg(not(target_os = "none"))]
 pub fn reset_radio_state_for_test() {
     set_radio_config(crate::config::DEFAULT);
-    crate::gatt::service_table::init_gatt_profile(&crate::config::DEFAULT);
     DEVICE_ADDRESS.set(0);
     *MAC_ID.lock() = [0; 6];
     *GROUP_ADDRESS.lock() = [0; MAX_GROUP_COUNT as usize];

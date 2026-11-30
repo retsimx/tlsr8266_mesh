@@ -3211,6 +3211,50 @@ mod tests {
     }
 
     #[test]
+    fn test_rf_link_slave_data_write_payload_builds_the_handle_21_frame() {
+        // The platform's SPP binding hands the ATT payload to this slice
+        // adapter, not to a pre-built `Packet`. The adapter must reconstruct the
+        // exact handle-21 frame the deployed firmware queued.
+        let _hooks = reset_packet_state();
+        STUB_LOGGED_IN.set(true);
+
+        let payload = [
+            0x01, 0x02, 0x03, // header id
+            0xaa, 0xbb, // MIC placeholder
+            0x00, 0x00, // direct-to-device destination
+            0xe0, // set mesh address command
+            0x11, 0x02, // Telink vendor ID
+            0x1f, 0x00, // requested mesh address 31
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+
+        rf_link_slave_data_write_payload::<crate::coex::TestRadioCoexistence>(0x52, 23, &payload);
+
+        let queued = crate::queues::MESH_RX_CHANNEL
+            .try_receive()
+            .expect("an authenticated handle-21 write must enter mesh RX");
+
+        let rf_len = queued.head().rf_len;
+        let dma_len = queued.head().dma_len;
+        let l2cap_len = queued.head().l2cap_len;
+        let opcode = queued.att_write().opcode;
+        let handle = queued.att_write().handle;
+        let dst = queued.att_write().value.dst;
+        let val0 = queued.att_write().value.val[0];
+        let val3 = queued.att_write().value.val[3];
+        let val4 = queued.att_write().value.val[4];
+        assert_eq!(rf_len, 27, "adapter must provide RF packet length");
+        assert_eq!(dma_len, 29, "adapter must provide the DMA length");
+        assert_eq!(l2cap_len, 23, "adapter must preserve ATT L2CAP length");
+        assert_eq!(opcode, 0x52, "adapter must preserve the write opcode");
+        assert_eq!(handle, 21);
+        assert_eq!(dst, [0, 0]);
+        assert_eq!(val0 & 0x3f, 0x20);
+        assert_eq!(val3, 31);
+        assert_eq!(val4, 0);
+    }
+
+    #[test]
     fn test_rf_link_slave_data_write_full_queue_drops_without_side_effects() {
         let _hooks = reset_packet_state();
         STUB_LOGGED_IN.set(true);

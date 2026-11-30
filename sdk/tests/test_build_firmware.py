@@ -809,7 +809,6 @@ class TestManifestAndCache(_RepoCase):
         # of that name must not be kept alive by the preserve list.
         self.assertNotIn("tlsr8266_dispatch_ota_write", resolved)
         self.assertNotIn("tlsr8266_l2cap_att_handler", resolved)
-        self.assertNotIn("_RNvNtNtCs7TpBKVb4AXc_14tlsr8266_radio4gatt9attribute17l2cap_att_handler", resolved)
         self.assertNotIn("_RNvNtCsgudHjhsztDx_4core9panicking23unreachable_default_msg", resolved)
         self.assertNotIn("_RNvNtNtCsgudHjhsztDx_4core9panicking11panic_const23panic_const_rem_by_zero", resolved)
         self.assertNotIn("unrelated_public_symbol", resolved)

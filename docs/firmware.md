@@ -119,6 +119,14 @@ their own implementations through the same functions.
 | `set_ble_app_hooks` / `set_ota_hooks` | `tlsr8266_radio::callbacks` | Replace the remaining light/mesh-RX and OTA entry points (pairing is no longer a hook: it is the `RadioCoexistence` trait, implemented by `tlsr8266-platform`) with recording or scripted hooks; `reset_for_test()` restores the host-build defaults. |
 | `reset_for_test` | `tlsr8266_radio::queues` | Clear the mesh RX/TX and UART TX queues, flags and drop counters. |
 
+The boot-time configuration seam is `tlsr8266_platform::set_radio_config(cfg)`:
+it installs the radio configuration and derives the rest of the boot state from
+it — the pairing credentials and the platform-owned GATT identity (device name,
+manufacturer/mesh name and firmware version, clamped into the buffers in
+`tlsr8266-platform/src/gatt/base.rs`). There is no separate GATT profile
+initialisation call; the 28-handle profile is a compile-time `.rodata` constant
+reached through `PlatformGatt::<P>::legacy_profile()`.
+
 All of these fakes are process-global singletons (one array or map per test
 binary), which is why the suite runs with `--test-threads=1`: each test resets
 the fakes it owns in its fixture (`FakeMmio::reset()`, `FakeFlash::reset()`,

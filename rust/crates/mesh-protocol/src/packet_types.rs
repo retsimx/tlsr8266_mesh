@@ -629,13 +629,13 @@ impl Packet {
     }
 
     pub fn l2cap_data(&self) -> &PacketL2capData {
-        // SAFETY: (4) audited `Packet`-union view. `PacketL2capData` - read by `l2cap_att_handler` for
+        // SAFETY: (4) audited `Packet`-union view. `PacketL2capData` - read by the ATT codec for
         // any ATT PDU on chan_id 4; the view is packed and all-integer, so every bit pattern is valid.
         unsafe { &self.l2cap_data }
     }
 
     pub fn l2cap_data_mut(&mut self) -> &mut PacketL2capData {
-        // SAFETY: (4) audited `Packet`-union view. `PacketL2capData` - read by `l2cap_att_handler` for
+        // SAFETY: (4) audited `Packet`-union view. `PacketL2capData` - read by the ATT codec for
         // any ATT PDU on chan_id 4; the view is packed and all-integer, so every bit pattern is valid;
         // `&mut self` additionally proves exclusive access to the union.
         unsafe { &mut self.l2cap_data }

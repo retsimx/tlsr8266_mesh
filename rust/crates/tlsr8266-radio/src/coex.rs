@@ -200,6 +200,15 @@ pub trait RadioCoexistence: 'static {
     /// happened.
     fn on_bulk_gatt_read();
 
+    /// Dispatch one received ATT frame through the platform-owned composed
+    /// profile.
+    ///
+    /// The radio sees only the encoded response; every value binding and the
+    /// profile itself belong to the platform. Implementations must mark this
+    /// function `#[inline(never)]` so the ATT stack frame stays isolated from
+    /// the non-ATT RF branch.
+    fn handle_att(packet: &Packet) -> Option<Packet>;
+
     fn start_status_window() -> bool;
 
     fn stop_status_window();
@@ -287,9 +296,7 @@ mod test_window {
     static TEST_AUTH_AUX: AtomicU8 = AtomicU8::new(0);
     static TEST_AUTH_GATT: AtomicU8 = AtomicU8::new(0);
     /// Per-method call counters, indexed by [`TestSecurityCall`].
-    static TEST_SECURITY_CALLS: [AtomicUsize; 9] = [
-        AtomicUsize::new(0),
-        AtomicUsize::new(0),
+    static TEST_SECURITY_CALLS: [AtomicUsize; 7] = [
         AtomicUsize::new(0),
         AtomicUsize::new(0),
         AtomicUsize::new(0),
@@ -316,9 +323,6 @@ mod test_window {
     /// The packet `poll_deferred_att` hands out once.
     static TEST_DEFERRED_ATT: CriticalSectionMutex<Option<Packet>> =
         CriticalSectionMutex::new(None);
-    /// The last pair-write payload the stub received (length, bytes).
-    static TEST_PAIR_WRITE: CriticalSectionMutex<(usize, [u8; 32])> =
-        CriticalSectionMutex::new((0, [0; 32]));
     static TEST_STATUS_PACKETS: CriticalSectionMutex<[Packet; 16]> = CriticalSectionMutex::new(
         [Packet {
             att_data: PacketAttData {
@@ -353,9 +357,7 @@ mod test_window {
         ConnectionInit = 3,
         ConnectionReset = 4,
         Reload = 5,
-        PairWrite = 6,
-        PairRead = 7,
-        ServicePairing = 8,
+        ServicePairing = 6,
     }
 
     fn record_test_security_call(call: TestSecurityCall) {
@@ -386,12 +388,7 @@ mod test_window {
             *TEST_DEFERRED_ATT.lock() = packet;
         }
 
-        /// The payload of the last `on_pair_write`, as received.
-        pub(crate) fn last_pair_write() -> ([u8; 32], usize) {
-            let (len, bytes) = *TEST_PAIR_WRITE.lock();
-            (bytes, len)
-        }
-
+        /// Restore every test hook to its default.
         pub(crate) fn reset() {
             TEST_STATUS_ACTIVE.store(false, core::sync::atomic::Ordering::Relaxed);
             TEST_STATUS_READ.store(0, core::sync::atomic::Ordering::Relaxed);
@@ -411,7 +408,6 @@ mod test_window {
             STUB_SECURITY_ON.store(false, core::sync::atomic::Ordering::Relaxed);
             STUB_PAIRING_UNSETTLED.store(false, core::sync::atomic::Ordering::Relaxed);
             *TEST_DEFERRED_ATT.lock() = None;
-            *TEST_PAIR_WRITE.lock() = (0, [0; 32]);
             TEST_STATUS_PACKETS.lock().fill(Packet {
                 att_data: PacketAttData::default(),
             });
@@ -576,6 +572,12 @@ mod test_window {
 
         fn on_bulk_gatt_read() {}
 
+        fn handle_att(_packet: &Packet) -> Option<Packet> {
+            // Radio unit tests exercise coexistence and codec mechanics, not
+            // the platform profile: the radio owns no profile to dispatch.
+            None
+        }
+
         fn start_status_window() -> bool {
             TEST_STATUS_ACTIVE.store(true, core::sync::atomic::Ordering::Relaxed);
             TEST_STATUS_READ.store(0, core::sync::atomic::Ordering::Relaxed);
@@ -693,17 +695,9 @@ mod test_window {
             STUB_LOGGED_IN.load(core::sync::atomic::Ordering::Relaxed)
         }
 
-        fn on_pair_write(payload: &[u8]) {
-            record_test_security_call(TestSecurityCall::PairWrite);
-            let mut bytes = [0u8; 32];
-            let len = payload.len().min(bytes.len());
-            bytes[..len].copy_from_slice(&payload[..len]);
-            *TEST_PAIR_WRITE.lock() = (payload.len(), bytes);
-        }
+        fn on_pair_write(_payload: &[u8]) {}
 
-        fn on_pair_read() {
-            record_test_security_call(TestSecurityCall::PairRead);
-        }
+        fn on_pair_read() {}
 
         fn service_pairing() {
             record_test_security_call(TestSecurityCall::ServicePairing);
@@ -898,6 +892,10 @@ mod tests {
         fn on_bulk_gatt_write(_l2cap_len: u16, _payload: &[u8]) {}
 
         fn on_bulk_gatt_read() {}
+
+        fn handle_att(_packet: &Packet) -> Option<Packet> {
+            None
+        }
 
         fn start_status_window() -> bool {
             false

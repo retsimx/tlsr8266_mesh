@@ -1,336 +1,24 @@
+//! The profile-agnostic GATT server: discovery, reads, writes and the
+//! best-effort response policy.
+//!
+//! The server is generic over [`GattBackend`], so it serves whatever compiled
+//! profile it is handed. Discovery handlers stamp
+//! [`GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP`] exactly as the deployed firmware
+//! did, and every handler returns a typed [`AttResponse`] that the codec turns
+//! into a frame (or nothing, for a deferred or silent reply).
+
 use core::marker::PhantomData;
 
-use crate::ble::connection::GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP;
-use crate::coex::RadioCoexistence;
-use crate::gatt::service_table::{
-    AttError, AttrRole, AttrUuid, GattBackend, GattReadKind, GattReadOutcome, GattReadRequest,
-    GattWriteKind, GattWriteOutcome, GattWriteRequest, LegacyGattBackend, ProfileView,
-    LEGACY_PROFILE,
-};
-use crate::rf::drv_8266::PKT_ERR_RSP;
-use mesh_protocol::packet_types::{
-    Packet, PacketAttMtu, PacketAttReadRsp, PacketAttWriteRsp, PacketL2capHead,
-};
+use mesh_protocol::packet_types::Packet;
 use tlsr8266_hal::common::sync::SimplifyLS;
 use tlsr8266_pac::read_reg_system_tick;
 
-/// Legacy numeric opcode names kept for compatibility with existing host fixtures.
-/// New packet dispatch is typed and matches the complete opcode byte directly.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum GattOp {
-    AttOpErrorRsp = 0x01,
-    AttOpExchangeMtuReq = 0x02,
-    AttOpExchangeMtuRsp = 0x03,
-    AttOpFindInfoReq = 0x04,
-    AttOpFindInfoRsp = 0x05,
-    AttOpFindByTypeValueReq = 0x06,
-    AttOpFindByTypeValueRsp = 0x07,
-    AttOpReadByTypeReq = 0x08,
-    AttOpReadByTypeRsp = 0x09,
-    AttOpReadReq = 0x0a,
-    AttOpReadRsp = 0x0b,
-    AttOpReadBlobReq = 0x0c,
-    AttOpReadBlobRsp = 0x0d,
-    AttOpReadMultiReq = 0x0e,
-    AttOpReadMultiRsp = 0x0f,
-    AttOpReadByGroupTypeReq = 0x10,
-    AttOpReadByGroupTypeRsp = 0x11,
-    AttOpWriteReq = 0x12,
-    AttOpWriteRsp = 0x13,
-    AttOpPrepareWriteReq = 0x16,
-    AttOpPrepareWriteRsp = 0x17,
-    AttOpExecuteWriteReq = 0x18,
-    AttOpExecuteWriteRsp = 0x19,
-    AttOpHandleValueNoti = 0x1b,
-    AttOpHandleValueInd = 0x1d,
-    AttOpHandleValueCfm = 0x1e,
-    AttOpWriteCmd = 0x52,
-}
-
-impl TryFrom<u8> for GattOp {
-    type Error = ();
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            0x01 => Ok(Self::AttOpErrorRsp),
-            0x02 => Ok(Self::AttOpExchangeMtuReq),
-            0x03 => Ok(Self::AttOpExchangeMtuRsp),
-            0x04 => Ok(Self::AttOpFindInfoReq),
-            0x05 => Ok(Self::AttOpFindInfoRsp),
-            0x06 => Ok(Self::AttOpFindByTypeValueReq),
-            0x07 => Ok(Self::AttOpFindByTypeValueRsp),
-            0x08 => Ok(Self::AttOpReadByTypeReq),
-            0x09 => Ok(Self::AttOpReadByTypeRsp),
-            0x0a => Ok(Self::AttOpReadReq),
-            0x0b => Ok(Self::AttOpReadRsp),
-            0x0c => Ok(Self::AttOpReadBlobReq),
-            0x0d => Ok(Self::AttOpReadBlobRsp),
-            0x0e => Ok(Self::AttOpReadMultiReq),
-            0x0f => Ok(Self::AttOpReadMultiRsp),
-            0x10 => Ok(Self::AttOpReadByGroupTypeReq),
-            0x11 => Ok(Self::AttOpReadByGroupTypeRsp),
-            0x12 => Ok(Self::AttOpWriteReq),
-            0x13 => Ok(Self::AttOpWriteRsp),
-            0x16 => Ok(Self::AttOpPrepareWriteReq),
-            0x17 => Ok(Self::AttOpPrepareWriteRsp),
-            0x18 => Ok(Self::AttOpExecuteWriteReq),
-            0x19 => Ok(Self::AttOpExecuteWriteRsp),
-            0x1b => Ok(Self::AttOpHandleValueNoti),
-            0x1d => Ok(Self::AttOpHandleValueInd),
-            0x1e => Ok(Self::AttOpHandleValueCfm),
-            0x52 => Ok(Self::AttOpWriteCmd),
-            _ => Err(()),
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum AttRequest<'a> {
-    ExchangeMtu,
-    FindInfo {
-        start: u16,
-        end: u16,
-    },
-    FindByTypeValue {
-        start: u16,
-        end: u16,
-        uuid: [u8; 2],
-        target_value: u16,
-    },
-    ReadByType {
-        start: u16,
-        end: u16,
-        uuid: &'a [u8],
-        uuid128: bool,
-    },
-    Read {
-        handle: u16,
-    },
-    ReadByGroupType {
-        start: u16,
-        end: u16,
-        uuid: [u8; 2],
-    },
-    Write {
-        handle: u16,
-        kind: GattWriteKind,
-        l2cap_len: u16,
-        payload: &'a [u8],
-    },
-}
-
-impl<'a> AttRequest<'a> {
-    pub fn parse(packet: &'a Packet) -> Option<Self> {
-        if packet.head().chan_id != 4 {
-            return None;
-        }
-
-        let att = packet.att_val();
-        let l2cap_len = packet.head().l2cap_len;
-
-        match att.opcode {
-            0x02 if l2cap_len >= 3 => Some(Self::ExchangeMtu),
-            0x04 if l2cap_len >= 5 => {
-                let start = u16::from_le_bytes([att.handle, att.handle1]);
-                let end = u16::from_le_bytes([att.value[0], att.value[1]]);
-                if start == 0 || start > end {
-                    return Some(Self::FindInfo { start, end });
-                }
-                Some(Self::FindInfo { start, end })
-            }
-            0x06 if l2cap_len >= 9 => {
-                let start = u16::from_le_bytes([att.handle, att.handle1]);
-                let end = u16::from_le_bytes([att.value[0], att.value[1]]);
-                let uuid = [att.value[2], att.value[3]];
-                let target_value = u16::from_le_bytes([att.value[4], att.value[5]]);
-                Some(Self::FindByTypeValue {
-                    start,
-                    end,
-                    uuid,
-                    target_value,
-                })
-            }
-            0x08 if l2cap_len >= 7 => {
-                let start = u16::from_le_bytes([att.handle, att.handle1]);
-                let end = u16::from_le_bytes([att.value[0], att.value[1]]);
-                let uuid128 = l2cap_len >= 21;
-                let uuid_len = if uuid128 { 16 } else { 2 };
-                let uuid = att.value.get(2..2 + uuid_len)?;
-                Some(Self::ReadByType {
-                    start,
-                    end,
-                    uuid,
-                    uuid128,
-                })
-            }
-            0x0a if l2cap_len >= 3 => {
-                let handle = u16::from_le_bytes([att.handle, att.handle1]);
-                if handle == 0 {
-                    return None;
-                }
-                Some(Self::Read { handle })
-            }
-            0x10 if l2cap_len >= 7 => {
-                let start = u16::from_le_bytes([att.handle, att.handle1]);
-                let end = u16::from_le_bytes([att.value[0], att.value[1]]);
-                let uuid = [att.value[2], att.value[3]];
-                Some(Self::ReadByGroupType { start, end, uuid })
-            }
-            0x12 | 0x52 => {
-                let handle = u16::from_le_bytes([att.handle, att.handle1]);
-                let kind = if att.opcode == 0x12 {
-                    GattWriteKind::Request
-                } else {
-                    GattWriteKind::Command
-                };
-                if l2cap_len < 3 {
-                    return None;
-                }
-                let payload_len = (l2cap_len as usize).saturating_sub(3).min(att.value.len());
-                let payload = att.value.get(..payload_len)?;
-                Some(Self::Write {
-                    handle,
-                    kind,
-                    l2cap_len,
-                    payload,
-                })
-            }
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum AttResponse {
-    Silent,
-    Deferred,
-    ExchangeMtu,
-    FindInfo {
-        payload: [u8; 22],
-        payload_len: u8,
-    },
-    FindByTypeValue {
-        payload: [u8; 22],
-        payload_len: u8,
-    },
-    ReadByType {
-        payload: [u8; 22],
-        payload_len: u8,
-    },
-    Read {
-        payload: [u8; 22],
-        payload_len: u8,
-    },
-    ReadByGroupType {
-        payload: [u8; 22],
-        payload_len: u8,
-    },
-    Write,
-    Error {
-        request_opcode: u8,
-        handle: u16,
-        error: AttError,
-    },
-}
-
-fn response_template() -> Packet {
-    Packet {
-        att_read_rsp: PacketAttReadRsp {
-            head: PacketL2capHead {
-                dma_len: 0,
-                _type: 0,
-                rf_len: 0,
-                l2cap_len: 0,
-                chan_id: 0,
-            },
-            opcode: 0,
-            value: [0; 22],
-        },
-    }
-}
-
-fn encode_discovery_response(opcode: u8, payload: &[u8]) -> Option<Packet> {
-    if payload.len() > 22 {
-        return None;
-    }
-    let mut response = response_template();
-    let payload_len = payload.len();
-    response.att_read_rsp_mut().value[..payload_len].copy_from_slice(payload);
-    let l2cap_len = (payload_len as u16).saturating_add(1);
-    {
-        let head = response.head_mut();
-        head.dma_len = l2cap_len as u32 + 6;
-        head._type = 2;
-        head.rf_len = (l2cap_len as u8).saturating_add(4);
-        head.l2cap_len = l2cap_len;
-        head.chan_id = 4;
-    }
-    response.att_read_rsp_mut().opcode = opcode;
-    Some(response)
-}
-
-fn encode_att_response(response: AttResponse) -> Option<Packet> {
-    match response {
-        AttResponse::Silent | AttResponse::Deferred => None,
-        AttResponse::ExchangeMtu => Some(Packet {
-            att_mtu: PacketAttMtu {
-                head: PacketL2capHead {
-                    dma_len: 0x09,
-                    _type: 2,
-                    rf_len: 0x07,
-                    l2cap_len: 0x03,
-                    chan_id: 4,
-                },
-                opcode: 0x03,
-                mtu: [0x17, 0x00],
-            },
-        }),
-        AttResponse::FindInfo {
-            payload,
-            payload_len,
-        } => encode_discovery_response(0x05, &payload[..payload_len as usize]),
-        AttResponse::FindByTypeValue {
-            payload,
-            payload_len,
-        } => encode_discovery_response(0x07, &payload[..payload_len as usize]),
-        AttResponse::ReadByType {
-            payload,
-            payload_len,
-        } => encode_discovery_response(0x09, &payload[..payload_len as usize]),
-        AttResponse::Read {
-            payload,
-            payload_len,
-        } => encode_discovery_response(0x0b, &payload[..payload_len as usize]),
-        AttResponse::ReadByGroupType {
-            payload,
-            payload_len,
-        } => encode_discovery_response(0x11, &payload[..payload_len as usize]),
-        AttResponse::Write => Some(Packet {
-            att_write_rsp: PacketAttWriteRsp {
-                head: PacketL2capHead {
-                    dma_len: 0x07,
-                    _type: 2,
-                    rf_len: 0x05,
-                    l2cap_len: 0x01,
-                    chan_id: 4,
-                },
-                opcode: 0x13,
-            },
-        }),
-        AttResponse::Error {
-            request_opcode,
-            handle,
-            error,
-        } => {
-            let mut packet = PKT_ERR_RSP;
-            packet.att_err_rsp_mut().err_opcode = request_opcode;
-            packet.att_err_rsp_mut().err_handle = handle;
-            packet.att_err_rsp_mut().err_reason = error as u8;
-            Some(packet)
-        }
-    }
-}
+use crate::ble::connection::GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP;
+use crate::gatt::codec::{encode_att_response, AttRequest, AttResponse};
+use crate::gatt::model::{
+    AttError, AttrRole, AttrUuid, GattBackend, GattReadKind, GattReadOutcome, GattReadRequest,
+    GattWriteKind, GattWriteOutcome, GattWriteRequest, ProfileView,
+};
 
 pub struct GattServer<B: GattBackend> {
     profile: ProfileView<B::Binding>,
@@ -896,26 +584,20 @@ impl<B: GattBackend> GattServer<B> {
     }
 }
 
-/// Dispatches one received ATT frame through the legacy profile.
-///
-/// `#[inline(never)]` is load-bearing: ATT frames must stay isolated from the
-/// non-ATT RF stack branches, so the ATT stack frame never folds into the
-/// packet-reception path.
-///
-/// A generic function cannot carry an `export_name`, so there is no forced
-/// symbol here; the caller names the coexistence implementation that owns the
-/// policy the legacy bindings delegate to.
-#[inline(never)]
-pub fn l2cap_att_handler_with<C: RadioCoexistence>(packet: &Packet) -> Option<Packet> {
-    GattServer::<LegacyGattBackend<C>>::new(LEGACY_PROFILE).handle_packet(packet)
-}
-
 #[cfg(test)]
 #[coverage(off)]
 mod tests {
     use super::*;
-    use crate::gatt::service_table::{AttrPermissions, CompiledAttr};
-    use mesh_protocol::packet_types::PacketAttRawValue;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use mesh_protocol::packet_types::{PacketAttRawValue, PacketL2capHead};
+
+    use crate::gatt::model::{AttrPermissions, CompiledAttr, ValueLength};
+
+    const READ_ONLY: AttrPermissions = AttrPermissions {
+        read: true,
+        write: false,
+        write_without_rsp: false,
+    };
 
     fn att_packet(opcode: u8, l2cap_len: u16, handle: u16, value: &[u8]) -> Packet {
         let mut raw = [0u8; 30];
@@ -941,7 +623,14 @@ mod tests {
     #[derive(Clone, Copy)]
     enum TestBinding {
         Bytes(&'static [u8]),
+        Deferred,
+        Error(AttError),
+        Overlong(ValueLength),
     }
+
+    /// Backend writes that actually reached the binding. The permission gate
+    /// answers without calling the backend, so the counter proves it.
+    static BACKEND_WRITES: AtomicUsize = AtomicUsize::new(0);
 
     struct TestBackend;
 
@@ -955,12 +644,31 @@ mod tests {
                     request.out[..len as usize].copy_from_slice(&value[..len as usize]);
                     GattReadOutcome::Value(len)
                 }
+                TestBinding::Deferred => GattReadOutcome::Deferred,
+                TestBinding::Error(error) => GattReadOutcome::Error(error),
+                TestBinding::Overlong(len) => GattReadOutcome::Value(len),
             }
         }
 
         fn write(_binding: Self::Binding, _request: GattWriteRequest<'_>) -> GattWriteOutcome {
+            BACKEND_WRITES.fetch_add(1, Ordering::Relaxed);
             GattWriteOutcome::Accepted
         }
+    }
+
+    fn server(attrs: &'static [CompiledAttr<TestBinding>]) -> GattServer<TestBackend> {
+        GattServer::new(ProfileView {
+            platform: attrs,
+            product: &[],
+        })
+    }
+
+    fn reset_backend_writes() {
+        BACKEND_WRITES.store(0, Ordering::Relaxed);
+    }
+
+    fn backend_writes() -> usize {
+        BACKEND_WRITES.load(Ordering::Relaxed)
     }
 
     static PROFILE_A_ATTRS: [CompiledAttr<TestBinding>; 2] = [
@@ -1009,45 +717,146 @@ mod tests {
         },
     ];
 
-    #[test]
-    fn table_driven_typed_parser_supported_operations() {
-        let packets = [
-            att_packet(0x02, 3, 0, &[]),
-            att_packet(0x04, 5, 1, &[29, 0]),
-            att_packet(0x06, 9, 1, &[29, 0, 0, 0x28, 0, 0x18]),
-            att_packet(0x08, 7, 1, &[28, 0, 0x03, 0x28]),
-            att_packet(0x0a, 3, 3, &[]),
-            att_packet(0x10, 7, 1, &[28, 0, 0, 0x28]),
-            att_packet(0x12, 5, 19, &[0x01, 0x00]),
-            att_packet(0x52, 5, 19, &[0x01, 0x00]),
-        ];
-        for packet in &packets {
-            assert!(AttRequest::parse(packet).is_some());
-        }
-    }
+    /// Two services in one profile, so the group encoder emits more than one row.
+    static GROUPED_ATTRS: [CompiledAttr<TestBinding>; 3] = [
+        CompiledAttr {
+            role: AttrRole::PrimaryService { end_handle: 2 },
+            uuid: AttrUuid::Uuid16(0x2800),
+            len: 2,
+            max_len: 2,
+            binding: TestBinding::Bytes(&[0x00, 0x18]),
+        },
+        CompiledAttr {
+            role: AttrRole::CharacteristicValue {
+                permissions: READ_ONLY,
+            },
+            uuid: AttrUuid::Uuid16(0x2a00),
+            len: 2,
+            max_len: 2,
+            binding: TestBinding::Bytes(&[0xaa, 0xbb]),
+        },
+        CompiledAttr {
+            role: AttrRole::PrimaryService { end_handle: 3 },
+            uuid: AttrUuid::Uuid16(0x2800),
+            len: 2,
+            max_len: 2,
+            binding: TestBinding::Bytes(&[0x0a, 0x18]),
+        },
+    ];
 
-    #[test]
-    fn invalid_channel_and_malformed_requests_are_silent() {
-        let mut packet = att_packet(0x02, 3, 0, &[]);
-        packet.head_mut().chan_id = 5;
-        assert!(AttRequest::parse(&packet).is_none());
+    static DECL_ATTRS: [CompiledAttr<TestBinding>; 2] = [
+        CompiledAttr {
+            role: AttrRole::CharacteristicDecl {
+                properties: 0x1a,
+                value_handle: 2,
+            },
+            uuid: AttrUuid::Uuid16(0x2803),
+            len: 1,
+            max_len: 1,
+            binding: TestBinding::Bytes(&[]),
+        },
+        CompiledAttr {
+            role: AttrRole::CharacteristicValue {
+                permissions: READ_ONLY,
+            },
+            uuid: AttrUuid::Uuid16(0x2a00),
+            len: 1,
+            max_len: 1,
+            binding: TestBinding::Bytes(&[0xaa]),
+        },
+    ];
 
-        assert!(AttRequest::parse(&att_packet(0x04, 1, 1, &[])).is_none());
-        assert!(AttRequest::parse(&att_packet(0xff, 3, 0, &[])).is_none());
-    }
+    static UUID_128: [u8; 16] = [
+        0xa3, 0x8b, 0x10, 0x20, 0x0a, 0x1e, 0x4a, 0x71, 0x8d, 0xf6, 0x2b, 0x6d, 0x3d, 0x3c, 0x27,
+        0x21,
+    ];
+
+    static UUID_128_ATTRS: [CompiledAttr<TestBinding>; 1] = [CompiledAttr {
+        role: AttrRole::CharacteristicValue {
+            permissions: READ_ONLY,
+        },
+        uuid: AttrUuid::Uuid128(&UUID_128),
+        len: 3,
+        max_len: 3,
+        binding: TestBinding::Bytes(&[1, 2, 3]),
+    }];
+
+    static GATED_ATTRS: [CompiledAttr<TestBinding>; 4] = [
+        CompiledAttr {
+            role: AttrRole::PrimaryService { end_handle: 4 },
+            uuid: AttrUuid::Uuid16(0x2800),
+            len: 2,
+            max_len: 2,
+            binding: TestBinding::Bytes(&[0x00, 0x18]),
+        },
+        CompiledAttr {
+            role: AttrRole::CharacteristicValue {
+                permissions: AttrPermissions {
+                    read: false,
+                    write: true,
+                    write_without_rsp: false,
+                },
+            },
+            uuid: AttrUuid::Uuid16(0x2a00),
+            len: 1,
+            max_len: 1,
+            binding: TestBinding::Bytes(&[0xaa]),
+        },
+        CompiledAttr {
+            role: AttrRole::Descriptor {
+                permissions: READ_ONLY,
+            },
+            uuid: AttrUuid::Uuid16(0x2901),
+            len: 1,
+            max_len: 1,
+            binding: TestBinding::Bytes(&[0xbb]),
+        },
+        CompiledAttr {
+            role: AttrRole::CharacteristicDecl {
+                properties: 0x02,
+                value_handle: 2,
+            },
+            uuid: AttrUuid::Uuid16(0x2803),
+            len: 1,
+            max_len: 1,
+            binding: TestBinding::Bytes(&[]),
+        },
+    ];
+
+    static OUTCOME_ATTRS: [CompiledAttr<TestBinding>; 3] = [
+        CompiledAttr {
+            role: AttrRole::CharacteristicValue {
+                permissions: READ_ONLY,
+            },
+            uuid: AttrUuid::Uuid16(0x2a00),
+            len: 0,
+            max_len: 0,
+            binding: TestBinding::Deferred,
+        },
+        CompiledAttr {
+            role: AttrRole::CharacteristicValue {
+                permissions: READ_ONLY,
+            },
+            uuid: AttrUuid::Uuid16(0x2a01),
+            len: 0,
+            max_len: 0,
+            binding: TestBinding::Error(AttError::InvalidAttributeValueLength),
+        },
+        CompiledAttr {
+            role: AttrRole::CharacteristicValue {
+                permissions: READ_ONLY,
+            },
+            uuid: AttrUuid::Uuid16(0x2a02),
+            len: 0,
+            max_len: 0,
+            binding: TestBinding::Overlong(23),
+        },
+    ];
 
     #[test]
     fn independent_test_backends_do_not_share_profile_state() {
-        let profile_a = ProfileView {
-            platform: &PROFILE_A_ATTRS,
-            product: &[],
-        };
-        let profile_b = ProfileView {
-            platform: &PROFILE_B_ATTRS,
-            product: &[],
-        };
-        let server_a = GattServer::<TestBackend>::new(profile_a);
-        let server_b = GattServer::<TestBackend>::new(profile_b);
+        let server_a = server(&PROFILE_A_ATTRS);
+        let server_b = server(&PROFILE_B_ATTRS);
 
         let read_a = att_packet(0x0a, 3, 2, &[]);
         let read_b = att_packet(0x0a, 3, 2, &[]);
@@ -1062,230 +871,106 @@ mod tests {
         assert!(server_b.handle_packet(&find_b).is_some());
     }
 
-    #[test]
-    fn legacy_profile_is_28_handles_and_mtu_is_23() {
-        assert_eq!(LEGACY_PROFILE.total_handles(), 28);
-        assert!(LEGACY_PROFILE.get(1).is_some());
-        assert!(LEGACY_PROFILE.get(28).is_some());
-        assert!(LEGACY_PROFILE.get(29).is_none());
-
-        let mtu = att_packet(0x02, 3, 0, &[]);
-        let response = l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&mtu).unwrap();
-        assert_eq!(response.att_mtu().mtu, [0x17, 0x00]);
-    }
-
-    #[test]
-    fn provisioning_address_command_reaches_typed_mesh_rx_packet() {
-        crate::facade::reset_radio_state_for_test();
-        crate::queues::reset_for_test();
-        crate::coex::STUB_LOGGED_IN.set(true);
-
-        let payload = [
-            0x01, 0x02, 0x03, // header id
-            0xaa, 0xbb, // MIC placeholder
-            0x00, 0x00, // direct-to-device destination
-            0xe0, // set mesh address command
-            0x11, 0x02, // Telink vendor ID
-            0x1f, 0x00, // requested mesh address 31
-            0, 0, 0, 0, 0, 0, 0, 0,
-        ];
-        let packet = att_packet(0x52, 23, 21, &payload);
-
-        assert!(l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&packet).is_none());
-        let queued = crate::queues::MESH_RX_CHANNEL
-            .try_receive()
-            .expect("typed handle-21 provisioning write must enter mesh RX");
-
-        let rf_len = queued.head().rf_len;
-        let l2cap_len = queued.head().l2cap_len;
-        let handle = queued.att_write().handle;
-        let dst = queued.att_write().value.dst;
-        let val0 = queued.att_write().value.val[0];
-        let val3 = queued.att_write().value.val[3];
-        let val4 = queued.att_write().value.val[4];
-        assert_eq!(rf_len, 27, "adapter must provide RF packet length");
-        assert_eq!(l2cap_len, 23, "adapter must preserve ATT L2CAP length");
-        assert_eq!(handle, 21);
-        assert_eq!(dst, [0, 0]);
-        assert_eq!(val0 & 0x3f, 0x20);
-        assert_eq!(val3, 31);
-        assert_eq!(val4, 0);
-    }
-
-    #[test]
-    fn legacy_read_write_and_invalid_cases() {
-        let device_name = att_packet(0x0a, 3, 3, &[]);
-        let response =
-            l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&device_name).unwrap();
-        assert_eq!(response.att_read_rsp().opcode, 0x0b);
-
-        assert!(
-            l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&att_packet(
-                0x0a,
-                3,
-                0,
-                &[]
-            ))
-            .is_none()
-        );
-        assert!(
-            l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&att_packet(
-                0x0a,
-                3,
-                29,
-                &[]
-            ))
-            .is_none()
-        );
-        assert!(
-            l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&att_packet(
-                0x12,
-                3,
-                1,
-                &[]
-            ))
-            .is_none()
-        );
-
-        let cccd = att_packet(0x12, 5, 19, &[0x01, 0x00]);
-        let response = l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&cccd).unwrap();
-        assert_eq!(response.att_write_rsp().opcode, 0x13);
-
-        let command = att_packet(0x52, 5, 21, &[0; 2]);
-        assert!(l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&command).is_none());
-    }
-
     /// Every ATT opcode the server accepts must reach its handler and answer
     /// with the deployed response opcode.
-    ///
-    /// The discovery encoders in this file were previously reached by no test
-    /// at all — the ATT core sat at 42% line coverage while well-exercised
-    /// modules were above 97% (epic #111 audit).
     #[test]
     fn att_opcode_matrix_reaches_every_dispatch_arm() {
-        // MTU exchange -> Exchange MTU Response.
-        let mtu = l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&att_packet(
-            0x02,
-            3,
-            0,
-            &[],
-        ))
-        .expect("mtu response");
-        assert_eq!(mtu.att_read_rsp().opcode, 0x03);
+        let server = server(&PROFILE_A_ATTRS);
+
+        // MTU exchange -> Exchange MTU Response (MTU 23).
+        let mtu = server
+            .handle_packet(&att_packet(0x02, 3, 0, &[]))
+            .expect("mtu response");
+        assert_eq!(mtu.att_mtu().opcode, 0x03);
+        assert_eq!(mtu.att_mtu().mtu, [0x17, 0x00]);
 
         // Read -> Read Response.
-        let read = l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&att_packet(
-            0x0a,
-            3,
-            3,
-            &[],
-        ))
-        .expect("read response");
+        let read = server
+            .handle_packet(&att_packet(0x0a, 3, 2, &[]))
+            .expect("read response");
         assert_eq!(read.att_read_rsp().opcode, 0x0b);
+        assert_eq!(&read.att_read_rsp().value[..2], &[0xaa, 0xbb]);
 
-        // Read By Type -> Read By Type Response. The start handle rides in the
-        // ATT header; the value carries end handle + UUID.
+        // Read By Type -> Read By Type Response.
         let mut by_type = [0u8; 4];
-        by_type[0..2].copy_from_slice(&28u16.to_le_bytes());
+        by_type[0..2].copy_from_slice(&2u16.to_le_bytes());
         by_type[2..4].copy_from_slice(&0x2a00u16.to_le_bytes());
-        let found = l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&att_packet(
-            0x08, 7, 1, &by_type,
-        ))
-        .expect("read by type");
+        let found = server
+            .handle_packet(&att_packet(0x08, 7, 1, &by_type))
+            .expect("read by type");
         assert_eq!(found.att_read_rsp().opcode, 0x09);
+        assert_eq!(found.att_read_rsp().value[0], 4);
 
         // Find Information -> Find Information Response.
         let mut info = [0u8; 2];
-        info[0..2].copy_from_slice(&28u16.to_le_bytes());
-        let entries = l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&att_packet(
-            0x04, 5, 1, &info,
-        ))
-        .expect("find info");
+        info[0..2].copy_from_slice(&2u16.to_le_bytes());
+        let entries = server
+            .handle_packet(&att_packet(0x04, 5, 1, &info))
+            .expect("find info");
         assert_eq!(entries.att_read_rsp().opcode, 0x05);
+
+        // Find By Type Value -> Find By Type Value Response.
+        let mut find = [0u8; 6];
+        find[0..2].copy_from_slice(&2u16.to_le_bytes());
+        find[2..4].copy_from_slice(&0x2800u16.to_le_bytes());
+        find[4..6].copy_from_slice(&0x1800u16.to_le_bytes());
+        let found = server
+            .handle_packet(&att_packet(0x06, 9, 1, &find))
+            .expect("find by type");
+        assert_eq!(found.att_read_rsp().opcode, 0x07);
 
         // Read By Group Type -> Read By Group Type Response.
         let mut group = [0u8; 4];
-        group[0..2].copy_from_slice(&28u16.to_le_bytes());
+        group[0..2].copy_from_slice(&2u16.to_le_bytes());
         group[2..4].copy_from_slice(&0x2800u16.to_le_bytes());
-        let services = l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&att_packet(
-            0x10, 7, 1, &group,
-        ))
-        .expect("read by group");
+        let services = server
+            .handle_packet(&att_packet(0x10, 7, 1, &group))
+            .expect("read by group");
         assert_eq!(services.att_read_rsp().opcode, 0x11);
 
-        // Write Request to a writable descriptor -> Write Response.
-        let acked = l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&att_packet(
-            0x12,
-            5,
-            19,
-            &[0x01, 0x00],
-        ))
-        .expect("write response");
+        // Write Request to a writable characteristic -> Write Response.
+        let acked = server
+            .handle_packet(&att_packet(0x12, 5, 2, &[0x01, 0x00]))
+            .expect("write response");
         assert_eq!(acked.att_write_rsp().opcode, 0x13);
 
         // Write Command -> never a response.
-        assert!(
-            l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&att_packet(
-                0x52,
-                5,
-                19,
-                &[0x01, 0x00]
-            ))
-            .is_none()
-        );
+        assert!(server
+            .handle_packet(&att_packet(0x52, 5, 2, &[0x01, 0x00]))
+            .is_none());
 
         // An opcode the server does not implement is silent, not a panic.
-        assert!(
-            l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&att_packet(
-                0x1e,
-                3,
-                0,
-                &[]
-            ))
-            .is_none()
-        );
+        assert!(server.handle_packet(&att_packet(0x1e, 3, 0, &[])).is_none());
 
-        // A truncated Write Request carries no payload to parse. The deployed
-        // firmware still answered 0x13; today it is silent. Pinned so the
-        // difference is visible rather than implicit — #120 owns the full
-        // per-operation response matrix.
-        assert!(
-            l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&att_packet(
-                0x12,
-                2,
-                19,
-                &[]
-            ))
-            .is_none()
-        );
+        // A truncated Write Request carries no payload to parse.
+        assert!(server.handle_packet(&att_packet(0x12, 2, 2, &[])).is_none());
     }
 
     /// The Read By Group Type encoder must lay out real service rows, not just
-    /// report a length. Mutating the field extraction used to change no test.
+    /// report a length.
     #[test]
     fn read_by_group_type_encodes_service_rows() {
         let mut req = [0u8; 4];
         req[0..2].copy_from_slice(&0xffffu16.to_le_bytes());
         req[2..4].copy_from_slice(&0x2800u16.to_le_bytes());
 
-        let response = l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&att_packet(
-            0x10, 7, 1, &req,
-        ))
-        .expect("group response");
+        let response = server(&GROUPED_ATTRS)
+            .handle_packet(&att_packet(0x10, 7, 1, &req))
+            .expect("group response");
         assert_eq!(response.att_read_rsp().opcode, 0x11);
         let value = &response.att_read_rsp().value;
 
         // Entry length: start(2) + end(2) + uuid16(2).
         assert_eq!(value[0], 6, "entry length byte must describe the entry");
 
-        // First entry: GAP service covers handles 1..=6 with uuid 0x1800.
+        // First entry: handles 1..=2 with uuid 0x1800.
         assert_eq!(u16::from_le_bytes([value[1], value[2]]), 1);
-        assert_eq!(u16::from_le_bytes([value[3], value[4]]), 6);
+        assert_eq!(u16::from_le_bytes([value[3], value[4]]), 2);
         assert_eq!(u16::from_le_bytes([value[5], value[6]]), 0x1800);
 
-        // Second entry: Device Information covers 7..=9 with uuid 0x180a.
-        assert_eq!(u16::from_le_bytes([value[7], value[8]]), 7);
-        assert_eq!(u16::from_le_bytes([value[9], value[10]]), 9);
+        // Second entry: handle 3 with uuid 0x180a.
+        assert_eq!(u16::from_le_bytes([value[7], value[8]]), 3);
+        assert_eq!(u16::from_le_bytes([value[9], value[10]]), 3);
         assert_eq!(u16::from_le_bytes([value[11], value[12]]), 0x180a);
     }
 
@@ -1295,10 +980,9 @@ mod tests {
         let mut req = [0u8; 2];
         req[0..2].copy_from_slice(&2u16.to_le_bytes());
 
-        let response = l2cap_att_handler_with::<crate::coex::TestRadioCoexistence>(&att_packet(
-            0x04, 5, 1, &req,
-        ))
-        .expect("find info response");
+        let response = server(&PROFILE_A_ATTRS)
+            .handle_packet(&att_packet(0x04, 5, 1, &req))
+            .expect("find info response");
         assert_eq!(response.att_read_rsp().opcode, 0x05);
         let value = &response.att_read_rsp().value;
 
@@ -1307,25 +991,256 @@ mod tests {
         assert_eq!(value[0], 1, "format byte selects 16-bit UUIDs");
         assert_eq!(u16::from_le_bytes([value[1], value[2]]), 1);
         assert_eq!(u16::from_le_bytes([value[3], value[4]]), 0x2800);
-        // Two handles were requested, so a second pair must follow.
         assert_eq!(u16::from_le_bytes([value[5], value[6]]), 2);
+        assert_eq!(u16::from_le_bytes([value[7], value[8]]), 0x2a00);
+    }
+
+    /// A characteristic-declaration discovery row carries the property byte and
+    /// the value handle, and a plain read of the declaration serves the
+    /// property byte alone.
+    #[test]
+    fn characteristic_declaration_discovery_and_read() {
+        let server = server(&DECL_ATTRS);
+        let mut req = [0u8; 4];
+        req[0..2].copy_from_slice(&2u16.to_le_bytes());
+        req[2..4].copy_from_slice(&0x2803u16.to_le_bytes());
+
+        let response = server
+            .handle_packet(&att_packet(0x08, 7, 1, &req))
+            .expect("declaration discovery");
+        let value = &response.att_read_rsp().value;
+        assert_eq!(value[0], 7, "entry length: props + value handle + uuid16");
+        assert_eq!(value[1], 1, "declaration handle");
+        assert_eq!(value[3], 0x1a, "properties");
+        assert_eq!(u16::from_le_bytes([value[4], value[5]]), 2);
+        assert_eq!(u16::from_le_bytes([value[6], value[7]]), 0x2a00);
+
+        let read = server
+            .handle_packet(&att_packet(0x0a, 3, 1, &[]))
+            .expect("declaration read");
+        assert_eq!(read.att_read_rsp().opcode, 0x0b);
+        assert_eq!(&read.att_read_rsp().value[..1], &[0x1a]);
     }
 
     #[test]
-    fn gatt_compat_fixture_profile_parity() {
-        let source = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../tests/fixtures/gatt_compat.txt"
-        ));
-        let mut row_count = 0;
-        for line in source.lines() {
-            if line.starts_with("gatt.row.") && line.contains(".uuid_len =") {
-                row_count += 1;
-            }
-        }
-        assert_eq!(row_count, 29);
-        assert_eq!(LEGACY_PROFILE.platform.len(), 28);
-        assert!(source.contains("gatt.att.mtu = 23"));
-        assert!(source.contains("gatt.att.write_rsp_opcode = 13"));
+    fn read_by_type_serves_a_128_bit_uuid() {
+        let mut req = [0u8; 18];
+        req[0..2].copy_from_slice(&1u16.to_le_bytes());
+        req[2..18].copy_from_slice(&UUID_128);
+
+        let response = server(&UUID_128_ATTRS)
+            .handle_packet(&att_packet(0x08, 21, 1, &req))
+            .expect("128-bit read by type");
+        let value = &response.att_read_rsp().value;
+        assert_eq!(value[0], 5, "entry length: handle + three value bytes");
+        assert_eq!(u16::from_le_bytes([value[1], value[2]]), 1);
+        assert_eq!(&value[3..6], &[1, 2, 3]);
+    }
+
+    #[test]
+    fn discovery_rejects_invalid_ranges_and_unmatched_uuids() {
+        let server = server(&PROFILE_A_ATTRS);
+
+        assert_att_error(server.handle_packet(&att_packet(0x04, 5, 0, &[2, 0])), 0x04);
+        assert_att_error(server.handle_packet(&att_packet(0x04, 5, 2, &[1, 0])), 0x04);
+        assert_att_error(server.handle_packet(&att_packet(0x04, 5, 5, &[9, 0])), 0x04);
+
+        assert_att_error(
+            server.handle_packet(&att_packet(0x06, 9, 0, &[2, 0, 0x00, 0x28, 0, 0x18])),
+            0x06,
+        );
+        // No service value matches 0x180a in this profile.
+        assert_att_error(
+            server.handle_packet(&att_packet(0x06, 9, 1, &[2, 0, 0x00, 0x28, 0x0a, 0x18])),
+            0x06,
+        );
+
+        assert_att_error(
+            server.handle_packet(&att_packet(0x08, 7, 0, &[2, 0, 0, 0x28])),
+            0x08,
+        );
+        assert_att_error(
+            server.handle_packet(&att_packet(0x08, 7, 3, &[2, 0, 0, 0x28])),
+            0x08,
+        );
+        assert_att_error(
+            server.handle_packet(&att_packet(0x08, 7, 1, &[2, 0, 0x34, 0x12])),
+            0x08,
+        );
+
+        assert_att_error(
+            server.handle_packet(&att_packet(0x10, 7, 0, &[2, 0, 0, 0x28])),
+            0x10,
+        );
+        assert_att_error(
+            server.handle_packet(&att_packet(0x10, 7, 1, &[2, 0, 0x34, 0x12])),
+            0x10,
+        );
+    }
+
+    fn assert_att_error(response: Option<Packet>, request_opcode: u8) {
+        let packet = response.expect("an ATT error response");
+        assert_eq!(packet.att_err_rsp().opcode, 0x01);
+        assert_eq!(packet.att_err_rsp().err_opcode, request_opcode);
+        assert_eq!(
+            packet.att_err_rsp().err_reason,
+            AttError::AttributeNotFound as u8
+        );
+    }
+
+    #[test]
+    fn permission_gates_refuse_reads_and_ack_writes_without_reaching_the_backend() {
+        reset_backend_writes();
+        let server = server(&GATED_ATTRS);
+
+        // A write-only characteristic refuses a read.
+        let denied = server
+            .handle_packet(&att_packet(0x0a, 3, 2, &[]))
+            .expect("read-not-permitted error");
+        assert_eq!(denied.att_err_rsp().opcode, 0x01);
+        assert_eq!(denied.att_err_rsp().err_opcode, 0x0a);
+        assert_eq!(
+            denied.att_err_rsp().err_reason,
+            AttError::ReadNotPermitted as u8
+        );
+
+        // A read-only descriptor still answers a Write Request, but the write
+        // is dropped before the backend (the deployed legacy response).
+        let acked = server
+            .handle_packet(&att_packet(0x12, 5, 3, &[0x01, 0x00]))
+            .expect("write response");
+        assert_eq!(acked.att_write_rsp().opcode, 0x13);
+        assert_eq!(backend_writes(), 0, "the gate drops the write");
+
+        // The same write as a command is silent, as deployed.
+        assert!(server
+            .handle_packet(&att_packet(0x52, 5, 3, &[0x01, 0x00]))
+            .is_none());
+        assert_eq!(backend_writes(), 0);
+
+        // A characteristic declaration has no permissions: ACK a request,
+        // silence a command, and never reach the backend.
+        assert_eq!(
+            server
+                .handle_packet(&att_packet(0x12, 4, 4, &[0x01]))
+                .expect("declaration write ack")
+                .att_write_rsp()
+                .opcode,
+            0x13
+        );
+        assert!(server
+            .handle_packet(&att_packet(0x52, 4, 4, &[0x01]))
+            .is_none());
+        assert_eq!(backend_writes(), 0);
+
+        // A writable value does reach the backend and is acknowledged.
+        assert!(server
+            .handle_packet(&att_packet(0x12, 4, 2, &[0x01]))
+            .is_some());
+        assert_eq!(backend_writes(), 1);
+
+        // Services read their binding value, not a synthesised declaration.
+        let service = server
+            .handle_packet(&att_packet(0x0a, 3, 1, &[]))
+            .expect("service read");
+        assert_eq!(&service.att_read_rsp().value[..2], &[0x00, 0x18]);
+    }
+
+    #[test]
+    fn read_silence_for_handle_zero_out_of_range_and_high_byte() {
+        let server = server(&PROFILE_A_ATTRS);
+
+        assert!(
+            server.handle_packet(&att_packet(0x0a, 3, 0, &[])).is_none(),
+            "handle 0 is never readable"
+        );
+        assert!(
+            server
+                .handle_packet(&att_packet(0x0a, 3, 29, &[]))
+                .is_none(),
+            "past the end is silent"
+        );
+        assert!(
+            server
+                .handle_packet(&att_packet(0x0a, 3, 0x0102, &[]))
+                .is_none(),
+            "a high handle byte is silent"
+        );
+
+        assert!(
+            server.handle_packet(&att_packet(0x12, 3, 0, &[])).is_none(),
+            "handle 0 is never writable"
+        );
+        assert!(
+            server.handle_packet(&att_packet(0x12, 3, 1, &[])).is_none(),
+            "the primary-service declaration is never writable"
+        );
+        assert!(
+            server
+                .handle_packet(&att_packet(0x12, 3, 29, &[]))
+                .is_none(),
+            "past the end is silent"
+        );
+        assert!(
+            server
+                .handle_packet(&att_packet(0x12, 3, 0x0102, &[]))
+                .is_none(),
+            "a high handle byte is silent"
+        );
+    }
+
+    #[test]
+    fn read_backend_deferred_error_and_overlong_outcomes() {
+        let server = server(&OUTCOME_ATTRS);
+
+        assert!(
+            server.handle_packet(&att_packet(0x0a, 3, 1, &[])).is_none(),
+            "a deferred read answers nothing"
+        );
+
+        let failed = server
+            .handle_packet(&att_packet(0x0a, 3, 2, &[]))
+            .expect("backend error");
+        assert_eq!(failed.att_err_rsp().opcode, 0x01);
+        assert_eq!(
+            failed.att_err_rsp().err_reason,
+            AttError::InvalidAttributeValueLength as u8
+        );
+
+        let overlong = server
+            .handle_packet(&att_packet(0x0a, 3, 3, &[]))
+            .expect("overlong value error");
+        assert_eq!(
+            overlong.att_err_rsp().err_reason,
+            AttError::InvalidAttributeValueLength as u8
+        );
+    }
+
+    #[test]
+    fn discovery_requests_stamp_the_service_discovery_timeout() {
+        use tlsr8266_hal::mcu::clock::fake_clock;
+
+        fake_clock::reset();
+        GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP.set(0);
+        fake_clock::set_ticks(0x1234);
+
+        let server = server(&PROFILE_A_ATTRS);
+        let _ = server.handle_packet(&att_packet(0x04, 5, 1, &[2, 0]));
+        assert_eq!(
+            GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP.get(),
+            0x1234 | 1,
+            "a discovery request arms the connection-parameter window"
+        );
+
+        GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP.set(0);
+        let _ = server.handle_packet(&att_packet(0x0a, 3, 2, &[]));
+        assert_eq!(
+            GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP.get(),
+            0,
+            "a plain read does not re-arm discovery"
+        );
+
+        GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP.set(0);
+        fake_clock::reset();
     }
 }

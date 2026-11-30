@@ -98,10 +98,11 @@ pub(crate) const RADIO_CONFIG: tlsr8266_radio::RadioConfig = tlsr8266_radio::Rad
 /// main loop.
 #[embassy_executor::task]
 pub async fn main_task(spawner: Spawner) {
-    // Minimal compile-time product composition reference. Live callback and GATT
-    // dispatch continue to use the existing application ownership below.
+    // Minimal compile-time product composition reference. Live callback
+    // dispatch uses the existing application ownership below; composing the real
+    // 28-handle GATT profile here proves the platform/product split links.
     let _light_platform = LightPlatform::new();
-    let _light_profile = LightPlatformGatt::profile_view(&[]);
+    let _light_gatt = LightPlatformGatt::legacy_profile();
     let _light_rf_plan = <LightPlatformRadio as tlsr8266_radio::RadioCoexistence>::auxiliary_rf();
 
     // Initialise various subsystems needed by uart
@@ -164,11 +165,10 @@ pub async fn main_task(spawner: Spawner) {
         tlsr8266_radio::mesh_ll::node_status::ll_device_status_update,
     );
 
-    // Install the board configuration and the GATT values it drives before the
-    // radio starts: the first advertisement must already carry the vendor id and
-    // the first GATT read the configured names and version.
+    // Install the board configuration before the radio starts: the first
+    // advertisement must already carry the vendor id, and the platform seeds the
+    // pairing and GATT identity buffers from the same config.
     tlsr8266_platform::set_radio_config(RADIO_CONFIG);
-    tlsr8266_radio::gatt::service_table::init_gatt_profile(&RADIO_CONFIG);
 
     rf_drv_init(true);
 
@@ -966,9 +966,7 @@ mod tests {
         let radio_config = task_body
             .find("set_radio_config(")
             .expect("main_task must install the radio configuration");
-        let gatt_profile = task_body
-            .find("init_gatt_profile(")
-            .expect("main_task must initialise the GATT profile");
+        let radio_config_count = task_body.matches("set_radio_config(").count();
 
         assert!(
             uart_init < uart_tx_ops && uart_tx_ops < log_sinks && uart_cmd < banner,
@@ -984,10 +982,14 @@ mod tests {
             light < rf_drv && hooks < rf_drv && status_hook < rf_drv && mesh_hooks < rf_drv,
             "every handler registration must precede rf_drv_init(true)"
         );
+        assert_eq!(
+            radio_config_count, 1,
+            "the platform configuration seam must be installed exactly once"
+        );
         assert!(
-            radio_config < gatt_profile && gatt_profile < rf_drv,
-            "the radio configuration must be installed and the config-driven GATT \
-             values written before rf_drv_init(true)"
+            radio_config < rf_drv,
+            "the radio configuration must be installed (and the pairing and GATT \
+             identity it seeds written) before rf_drv_init(true)"
         );
 
         // The OTA seams are gone: the platform engine owns OTA, and the radio
@@ -1016,6 +1018,24 @@ mod tests {
             config_body.contains("build_version: crate::version::BUILD_VERSION"),
             "RADIO_CONFIG must carry the build version, or the target reports 0"
         );
+    }
+
+    /// The composed profile is the real 28-handle platform table plus this
+    /// product's slice. `LightProduct::PROFILE` is empty today, so the composed
+    /// handle count must stay exactly 28.
+    #[test]
+    fn composed_light_gatt_profile_is_28_platform_handles_and_no_product_slice() {
+        let profile = LightPlatformGatt::legacy_profile();
+
+        assert_eq!(profile.platform.len(), 28);
+        assert!(
+            profile.product.is_empty(),
+            "the current product appends no characteristic"
+        );
+        assert_eq!(profile.total_handles(), 28);
+        assert!(profile.get(1).is_some());
+        assert!(profile.get(28).is_some());
+        assert!(profile.get(29).is_none());
     }
 
     /// `uart_command_hook` executes a light command through the mesh and returns

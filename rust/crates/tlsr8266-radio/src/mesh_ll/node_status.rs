@@ -1167,6 +1167,34 @@ pub fn mesh_report_status_enable_mask(data: &[u8]) {
     }
 }
 
+/// Restore the node table, report mask and report flags to their power-on state.
+///
+/// Host tests only: the platform's GATT test drives a long status write and
+/// needs to prove the mask path ran without bulk-enabling every node, so any
+/// node left behind by an earlier test must be cleared first.
+#[cfg(not(target_os = "none"))]
+pub fn reset_node_status_for_test() {
+    for node in MESH_NODE_ST.lock().iter_mut() {
+        *node = MeshNodeStT {
+            miss: 0,
+            val: MeshNodeStValT {
+                dev_adr: 0,
+                sn: 0,
+                par: [0; MESH_NODE_ST_PAR_LEN],
+            },
+        };
+    }
+    MESH_NODE_MASK.lock().fill(0);
+    MESH_NODE_MAX.set(0);
+    MESH_NODE_REPORT_ENABLE.set(false);
+}
+
+/// Snapshot the selective-report bitmask.
+#[cfg(not(target_os = "none"))]
+pub fn node_report_mask_for_test() -> [u32; MESH_NODE_MASK_LEN] {
+    *MESH_NODE_MASK.lock()
+}
+
 /// Determines if a packet matches configured group or device address filters.
 ///
 /// This function implements the mesh network address filtering algorithm that

@@ -28,14 +28,16 @@ pub use mesh::security::{
 #[cfg(not(target_os = "none"))]
 pub use mesh::security::{reset_security_state_for_test, set_pair_config_mesh_credentials};
 
-/// Install `cfg` as the active radio configuration and seed the default mesh
-/// credentials from it.
+/// Install `cfg` as the active radio configuration and seed the GATT identity
+/// buffers (device name, manufacturer name, firmware version) and the default
+/// mesh credentials from it.
 ///
 /// The radio owns the configuration; the platform owns the credential buffers
 /// it seeds, so the firmware installs a configuration through this function.
 /// Call it before the radio starts advertising.
 pub fn set_radio_config(cfg: tlsr8266_radio::RadioConfig) {
     tlsr8266_radio::set_radio_config(cfg);
+    gatt::seed_identity(&cfg);
     mesh::security::seed_pair_config(&cfg);
 }
 
@@ -48,7 +50,9 @@ pub fn reset_radio_state_for_test() {
     mesh::pairing::reset_pairing_state_for_test();
     mesh::repair::reset_repair_state_for_test();
     mesh::security::reset_security_state_for_test();
-    mesh::security::seed_pair_config(&tlsr8266_radio::radio_config());
+    let cfg = tlsr8266_radio::radio_config();
+    gatt::seed_identity(&cfg);
+    mesh::security::seed_pair_config(&cfg);
 }
 
 #[cfg(test)]

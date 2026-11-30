@@ -377,8 +377,8 @@ fn mesh_status_write_is_gated_and_a_long_write_uses_the_mask_path() {
     let _serial = serial();
     reset_gatt();
     crate::mesh::security::reset_security_state_for_test();
-    tlsr8266_radio::mesh_ll::node_status::reset_node_status_for_test();
-    tlsr8266_radio::mesh_ll::node_status::MESH_NODE_MAX.set(2);
+    crate::mesh::node::reset_for_test();
+    crate::mesh::node::MESH_NODE_MAX.set(2);
 
     // Unauthenticated: the ACK is sent but the status buffer never changes.
     let ack = server()
@@ -386,7 +386,7 @@ fn mesh_status_write_is_gated_and_a_long_write_uses_the_mask_path() {
         .expect("an unauthenticated status write is still acknowledged");
     assert_eq!(ack.att_write_rsp().opcode, 0x13);
     assert_eq!(read_handle(18).as_deref(), Some(&[0u8][..]));
-    assert!(!tlsr8266_radio::mesh_ll::node_status::MESH_NODE_REPORT_ENABLE.get());
+    assert!(!crate::mesh::node::MESH_NODE_REPORT_ENABLE.get());
 
     crate::mesh::security::set_paired_login(true);
 
@@ -396,30 +396,30 @@ fn mesh_status_write_is_gated_and_a_long_write_uses_the_mask_path() {
         .expect("authenticated status write response");
     assert_eq!(ack.att_write_rsp().opcode, 0x13);
     assert_eq!(read_handle(18).as_deref(), Some(&[0x01][..]));
-    assert!(tlsr8266_radio::mesh_ll::node_status::MESH_NODE_REPORT_ENABLE.get());
-    let bulk = tlsr8266_radio::mesh_ll::node_status::node_report_mask_for_test();
+    assert!(crate::mesh::node::MESH_NODE_REPORT_ENABLE.get());
+    let bulk = crate::mesh::node::report_mask_for_test();
     assert_eq!(bulk[0], 0x3, "a short write bulk-enables every known node");
     assert!(bulk[1..].iter().all(|&word| word == 0));
 
     // Long write (l2cap_len > 4): the mask path runs. The selected addresses
     // match no node, so the mask stays empty instead of being bulk-enabled.
-    tlsr8266_radio::mesh_ll::node_status::reset_node_status_for_test();
-    tlsr8266_radio::mesh_ll::node_status::MESH_NODE_MAX.set(2);
+    crate::mesh::node::reset_for_test();
+    crate::mesh::node::MESH_NODE_MAX.set(2);
     let ack = server()
         .handle_packet(&att_packet(0x12, 7, 18, &[0x01, 0x22, 0x33, 0x44]))
         .expect("authenticated long status write response");
     assert_eq!(ack.att_write_rsp().opcode, 0x13);
     assert_eq!(read_handle(18).as_deref(), Some(&[0x01][..]));
-    assert!(tlsr8266_radio::mesh_ll::node_status::MESH_NODE_REPORT_ENABLE.get());
+    assert!(crate::mesh::node::MESH_NODE_REPORT_ENABLE.get());
     assert!(
-        tlsr8266_radio::mesh_ll::node_status::node_report_mask_for_test()
+        crate::mesh::node::report_mask_for_test()
             .iter()
             .all(|&word| word == 0),
         "the long write must take the selective mask path, not bulk enable"
     );
 
     crate::mesh::security::set_paired_login(false);
-    tlsr8266_radio::mesh_ll::node_status::reset_node_status_for_test();
+    crate::mesh::node::reset_for_test();
     reset_gatt();
 }
 
@@ -428,7 +428,7 @@ fn spp_write_command_reaches_the_typed_mesh_rx_queue() {
     let _serial = serial();
     reset_gatt();
     crate::mesh::security::reset_security_state_for_test();
-    tlsr8266_radio::queues::reset_for_test();
+    crate::mesh::queues::reset_for_test();
 
     let mut payload = [0u8; 20];
     for (index, byte) in payload.iter_mut().enumerate() {
@@ -438,7 +438,7 @@ fn spp_write_command_reaches_the_typed_mesh_rx_queue() {
 
     // Unauthenticated writes never reach the bridge.
     assert!(server().handle_packet(&write).is_none());
-    assert_eq!(tlsr8266_radio::queues::MESH_RX_CHANNEL.len(), 0);
+    assert_eq!(crate::mesh::queues::MESH_RX_CHANNEL.len(), 0);
 
     crate::mesh::security::set_paired_login(true);
     assert!(
@@ -446,9 +446,15 @@ fn spp_write_command_reaches_the_typed_mesh_rx_queue() {
         "a write command has no ATT response"
     );
 
-    let queued = tlsr8266_radio::queues::MESH_RX_CHANNEL
+    let queued_frame = crate::mesh::queues::MESH_RX_CHANNEL
         .try_receive()
         .expect("the authenticated command must enter mesh RX");
+    assert!(matches!(
+        queued_frame.tag,
+        tlsr8266_radio::FrameIngressTag::GattBridge
+    ));
+    assert!(!queued_frame.rf_validated);
+    let queued = queued_frame.packet;
     let head = queued.head();
     let l2cap_len = head.l2cap_len;
     let rf_len = head.rf_len;
@@ -472,7 +478,7 @@ fn spp_write_command_reaches_the_typed_mesh_rx_queue() {
     );
 
     crate::mesh::security::set_paired_login(false);
-    tlsr8266_radio::queues::reset_for_test();
+    crate::mesh::queues::reset_for_test();
 }
 
 #[test]

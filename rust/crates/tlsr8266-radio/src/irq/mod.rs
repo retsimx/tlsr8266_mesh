@@ -34,13 +34,11 @@ pub mod timing;
 
 // Re-export the BLE/RF interrupt helpers used by the interrupt composition root
 pub use dispatcher::{handle_ble_system_timer_irq, handle_rf_irq};
-pub use mesh::mesh_node_report_status;
 
 // Re-export state management functions used by other modules
 pub use advertisement::{get_ble_advertisement_channel_count, handle_ble_advertisement_state};
 pub use connection::{
     cleanup_ble_disconnection, handle_ble_connected_state, handle_ble_connection_parameter_updates,
-    process_queued_status_responses,
 };
 pub use mesh::{configure_rf_for_mesh_listening, handle_mesh_listening_state};
 pub use packet_handling::{handle_rf_packet_reception, handle_rf_transmission_complete};

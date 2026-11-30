@@ -11,15 +11,8 @@
 //! sector) are owned by `tlsr8266-platform`'s `mesh::persistence`.
 
 use crate::ble::connection::{setup_ble_parameter_start, CONN_UPDATE_CNT, CONN_UPDATE_SUCCESSED};
-use crate::facade::radio_config;
-use crate::rf::drv_8266::{
-    DEVICE_ADDRESS, GROUP_ADDRESS, MAC_ID, MESH_DEVICE_ADDRESS_NEXT_POSITION,
-    MESH_DEVICE_ADDRESS_VALIDATION_PENDING, MESH_GROUP_ADDRESS_NEXT_POSITION,
-};
-use crate::types::*;
 use mesh_protocol::packet_types::Packet;
 use tlsr8266_hal::common::sync::SimplifyLS;
-use tlsr8266_hal::drivers::flash::flash_read_page;
 use tlsr8266_hal::mcu::crypto::aes_att_encryption;
 
 /// Number of connection parameter sets to attempt during negotiation.
@@ -62,66 +55,6 @@ pub const SYS_CHN_LISTEN: [u8; 4] = [2, 12, 23, 34];
 /// - 0x26 (38): 2426 MHz  
 /// - 0x27 (39): 2480 MHz
 pub const SYS_CHN_ADV: [u8; 3] = [0x25, 0x26, 0x27];
-
-/// Checks if device address parameters include MAC address flag.
-///
-/// This function is used during device address command processing to determine
-/// if the command payload includes MAC address information. The flag is checked
-/// at a specific position (byte 2) in the parameter array.
-///
-/// # Arguments
-/// * `params` - Parameter array from device address command
-///
-/// # Returns
-/// `true` if MAC flag is present, `false` otherwise
-pub fn dev_addr_with_mac_flag(params: &[u8]) -> bool {
-    DEV_ADDR_PAR_WITH_MAC == params[2]
-}
-
-/// Populates response buffer with device MAC address.
-///
-/// Called when responding to device address queries that request MAC information.
-/// Copies the 6-byte MAC address into the response buffer at the standard offset.
-///
-/// # Arguments
-/// * `par_rsp` - Response buffer to populate (must be ≥10 bytes)
-///
-/// # Returns
-/// Always returns `true` to indicate successful population
-///
-/// # Memory Layout
-/// ```text
-/// par_rsp[0..4]  - Reserved/other data
-/// par_rsp[4..10] - 6-byte MAC address
-/// ```
-pub fn dev_addr_with_mac_rsp(par_rsp: &mut [u8]) {
-    par_rsp[4..10].copy_from_slice(&*MAC_ID.lock());
-}
-
-/// Validates device address parameters against local MAC address.
-///
-/// This function supports two modes of operation:
-/// 1. **Query Mode**: When params start with `0xFF 0xFF`, returns validation pending state
-/// 2. **Match Mode**: Compares first 6 bytes of params against device MAC
-///
-/// Query mode is used during mesh pairing to check if address validation is in progress.
-/// Match mode verifies that a command is targeted to this specific device.
-///
-/// # Arguments
-/// * `params` - Parameter buffer containing MAC address or query marker
-///
-/// # Returns
-/// - Query mode: Current validation pending state
-/// - Match mode: `true` if MAC matches, `false` otherwise
-pub fn dev_addr_with_mac_match(params: &[u8]) -> bool {
-    if params[0] == 0xff && params[1] == 0xff {
-        // Query mode: Return current validation pending state
-        MESH_DEVICE_ADDRESS_VALIDATION_PENDING.get()
-    } else {
-        // Match mode: Compare MAC address
-        return params[0..6] == *MAC_ID.lock();
-    }
-}
 
 /// Initiates BLE connection parameter negotiation.
 ///
@@ -230,139 +163,6 @@ pub fn rf_update_conn_para(p: &Packet) -> u8 {
     }
 
     0
-}
-
-/// Retrieves device and group addresses from flash storage.
-///
-/// This function implements the flash-based address discovery algorithm that loads
-/// the device's unique mesh address and any associated group addresses from persistent
-/// storage. The algorithm supports address persistence across power cycles and enables
-/// the device to rejoin the mesh network with its previously assigned identity.
-///
-/// # Flash Storage Format
-///
-/// The addresses are stored in flash starting at `FLASH_ADR_DEV_GRP_ADR` with the
-/// following structure:
-///
-/// - **16-bit Little-Endian Values**: Each address is 2 bytes
-/// - **Sequential Storage**: Addresses stored contiguously
-/// - **End Marker**: 0xFFFF indicates end of address list
-/// - **Empty Slots**: 0x0000 indicates unused address slot
-/// - **Maximum Size**: 0x1000 bytes (2048 addresses max)
-///
-/// # Address Classification Algorithm
-///
-/// Addresses are classified into two categories based on masking:
-///
-/// 1. **Device Address** (`addr & !dev_mask == 0`):
-///    - Primary device identifier for mesh routing
-///    - Only one device address per device
-///    - Last device address in flash takes precedence
-///    - Used for unicast messages
-///
-/// 2. **Group Address** (`addr & !dev_mask != 0`):
-///    - Multicast group membership
-///    - Device can belong to multiple groups (up to 8)
-///    - Used for broadcast commands to device groups
-///    - Stored in circular buffer with index masking
-///
-/// # Discovery Algorithm
-///
-/// The function implements a sequential scan with position tracking:
-///
-/// 1. **Sequential Scan**: Read 16-bit values from flash sequentially
-/// 2. **Classification**: Determine if address is device or group type
-/// 3. **Position Tracking**: Track next available flash position for each type
-/// 4. **Deduplication**: Last device address wins if multiple found
-/// 5. **Termination**: Stop at end marker (0xFFFF) or size limit (0x1000)
-///
-/// # Default Address Assignment
-///
-/// If no device address is found in flash, the algorithm:
-/// 1. Derives address from MAC ID lower 2 bytes (little-endian)
-/// 2. Uses address 1 if MAC-derived address would be 0
-///
-/// This ensures every device has a valid address even on first boot.
-///
-/// # Side Effects
-/// * Updates `DEVICE_ADDRESS` with discovered or derived address
-/// * Updates `GROUP_ADDRESS` array with discovered group memberships
-/// * Updates position tracking globals for future flash writes
-///
-/// # Flash Read Safety
-///
-/// Uses `flash_read_page` instead of raw pointer access for:
-/// - Memory safety (no undefined behavior from invalid pointers)
-/// - Flash timing compliance (proper wait states)
-/// - Hardware abstraction (flash controller management)
-pub fn retrieve_dev_grp_address() {
-    let dev_mask = DEVICE_ADDR_MASK_DEFAULT;
-    let mut device_addr_next_pos = MESH_DEVICE_ADDRESS_NEXT_POSITION.get();
-    let mut group_addr_next_pos = 0;
-    let mut group_addr_index = 0;
-    let mut flash_offset = radio_config().flash_adr_dev_grp_adr;
-
-    // SEQUENTIAL FLASH SCAN: Read addresses until end marker or size limit
-    // The 0x1000 byte limit prevents reading beyond the allocated flash region
-    while group_addr_next_pos < 0x1000 {
-        // Update position tracking before processing this address entry
-        MESH_DEVICE_ADDRESS_NEXT_POSITION.set(device_addr_next_pos);
-        MESH_GROUP_ADDRESS_NEXT_POSITION.set(group_addr_next_pos);
-
-        // FLASH READ: Read 16-bit address value in little-endian format
-        // Uses flash_read_page for safe flash access with proper timing
-        let mut addr_bytes = [0u8; 2];
-        // A dead bus ends the scan: the addresses found so far are already
-        // committed, and a partial read is never parsed as an address.
-        if flash_read_page(flash_offset, 2, addr_bytes.as_mut_ptr()).is_err() {
-            break;
-        }
-        let group_addr = u16::from_le_bytes(addr_bytes);
-
-        // Advance to next flash position (2 bytes per address)
-        group_addr_next_pos += 2;
-        flash_offset += 2;
-
-        // END MARKER CHECK: 0xFFFF indicates no more addresses to read
-        // This is the standard flash erase value, so unprogrammed regions
-        // naturally terminate the address list
-        if group_addr == 0xFFFF {
-            break;
-        }
-
-        // ADDRESS CLASSIFICATION: Determine address type and update appropriate storage
-        match group_addr {
-            // EMPTY SLOT: 0x0000 reserved as empty address marker
-            // Position tracking remains at device address for next write
-            0 => {
-                MESH_DEVICE_ADDRESS_NEXT_POSITION.set(device_addr_next_pos);
-            }
-            // DEVICE ADDRESS: Address with only masked bits set is device type
-            // Last device address in flash takes precedence (supports address changes)
-            addr if addr & !dev_mask == 0 => {
-                DEVICE_ADDRESS.set(addr & dev_mask);
-                device_addr_next_pos = group_addr_next_pos;
-                MESH_GROUP_ADDRESS_NEXT_POSITION.set(device_addr_next_pos);
-                MESH_DEVICE_ADDRESS_NEXT_POSITION.set(device_addr_next_pos);
-            }
-            // GROUP ADDRESS: All other non-zero addresses are group memberships
-            // Stored in circular buffer with & 7 masking (8 groups max)
-            addr => {
-                let mut group_addresses = GROUP_ADDRESS.lock();
-                let index = (group_addr_index & 7) as usize; // Circular buffer wrap
-                group_addresses[index] = addr;
-                group_addr_index += 1;
-                MESH_GROUP_ADDRESS_NEXT_POSITION.set(group_addr_next_pos);
-            }
-        }
-    }
-
-    // DEFAULT ADDRESS FALLBACK: If no device address found, derive from MAC ID
-    if DEVICE_ADDRESS.get() == 0 {
-        let mac_id = MAC_ID.lock();
-        let default_addr = u16::from_le_bytes([mac_id[0], mac_id[1]]);
-        DEVICE_ADDRESS.set(if default_addr == 0 { 1 } else { default_addr });
-    }
 }
 
 /// Generates a Bluetooth LE access code from mesh name and password.
@@ -590,118 +390,6 @@ mod tests {
             unsafe { &*($buf.as_ptr() as *const Packet) }
         };
     }
-
-    // --- Tests for dev_addr_with_mac_flag ---
-
-    #[test]
-    fn test_dev_addr_with_mac_flag_returns_true() {
-        // Test that the function returns true when params[2] equals DEV_ADDR_PAR_WITH_MAC
-        let params = [0x00, 0x00, DEV_ADDR_PAR_WITH_MAC, 0x00];
-        assert!(
-            dev_addr_with_mac_flag(&params),
-            "Should return true when params[2] == DEV_ADDR_PAR_WITH_MAC"
-        );
-    }
-
-    #[test]
-    fn test_dev_addr_with_mac_flag_returns_false() {
-        // Test that the function returns false when params[2] doesn't equal DEV_ADDR_PAR_WITH_MAC
-        let params = [0x00, 0x00, 0x00, 0x00];
-        assert!(
-            !dev_addr_with_mac_flag(&params),
-            "Should return false when params[2] != DEV_ADDR_PAR_WITH_MAC"
-        );
-
-        let params2 = [0x00, 0x00, 0xff, 0x00];
-        assert!(
-            !dev_addr_with_mac_flag(&params2),
-            "Should return false for different value"
-        );
-    }
-
-    // --- Tests for dev_addr_with_mac_rsp ---
-
-    #[test]
-    fn test_dev_addr_with_mac_rsp_copies_mac_id() {
-        // Set test MAC_ID
-        let test_mac = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
-        MAC_ID.lock().copy_from_slice(&test_mac);
-
-        // Create response buffer
-        let mut par_rsp = [0u8; 16];
-
-        // Call function
-        dev_addr_with_mac_rsp(&mut par_rsp);
-
-        // Verify result
-        assert_eq!(
-            &par_rsp[4..10],
-            &test_mac,
-            "MAC ID should be copied to par_rsp[4..10]"
-        );
-    }
-
-    #[test]
-    fn test_dev_addr_with_mac_rsp_preserves_other_bytes() {
-        // Set test MAC_ID
-        let test_mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
-        MAC_ID.lock().copy_from_slice(&test_mac);
-
-        // Create response buffer with non-zero values
-        let mut par_rsp = [0x99u8; 16];
-
-        // Call function
-        dev_addr_with_mac_rsp(&mut par_rsp);
-
-        // Verify other bytes are preserved
-        assert_eq!(par_rsp[0], 0x99, "Bytes before MAC should be preserved");
-        assert_eq!(par_rsp[3], 0x99, "Bytes before MAC should be preserved");
-        assert_eq!(par_rsp[10], 0x99, "Bytes after MAC should be preserved");
-        assert_eq!(par_rsp[15], 0x99, "Bytes after MAC should be preserved");
-    }
-
-    // --- Tests for dev_addr_with_mac_match ---
-
-    #[test]
-    fn test_dev_addr_with_mac_match_returns_validation_pending_for_broadcast() {
-        // Test that 0xFF 0xFF prefix returns validation pending state
-        MESH_DEVICE_ADDRESS_VALIDATION_PENDING.set(true);
-        let params = [0xff, 0xff, 0x00, 0x00, 0x00, 0x00];
-
-        assert!(
-            dev_addr_with_mac_match(&params),
-            "Should return validation pending state (true)"
-        );
-
-        MESH_DEVICE_ADDRESS_VALIDATION_PENDING.set(false);
-        assert!(
-            !dev_addr_with_mac_match(&params),
-            "Should return validation pending state (false)"
-        );
-    }
-
-    #[test]
-    fn test_dev_addr_with_mac_match_compares_mac_id() {
-        // Set test MAC_ID
-        let test_mac = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
-        MAC_ID.lock().copy_from_slice(&test_mac);
-
-        // Test matching MAC
-        let params_match = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
-        assert!(
-            dev_addr_with_mac_match(&params_match),
-            "Should return true when MAC matches"
-        );
-
-        // Test non-matching MAC
-        let params_no_match = [0x11, 0x22, 0x33, 0x44, 0x55, 0x67];
-        assert!(
-            !dev_addr_with_mac_match(&params_no_match),
-            "Should return false when MAC doesn't match"
-        );
-    }
-
-    // --- Tests for update_ble_parameter_cb ---
 
     #[test]
     fn test_update_ble_parameter_cb_calls_setup_when_not_successful() {
@@ -1085,12 +773,6 @@ mod tests {
         assert_eq!(CONN_UPDATE_CNT.get(), 1);
         assert!(!CONN_UPDATE_SUCCESSED.get());
     }
-
-    // --- Tests for retrieve_dev_grp_address ---
-    // Note: These tests are skipped because retrieve_dev_grp_address directly accesses
-    // raw memory addresses (FLASH_ADR_DEV_GRP_ADR) which don't exist in test environments.
-    // To properly test this function, we would need to refactor it to use dependency injection
-    // or create a testable wrapper that can be mocked.
 
     // --- Tests for access_code ---
 

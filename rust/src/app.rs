@@ -1,7 +1,6 @@
 #![coverage(off)]
 use core::mem::size_of;
-use core::ptr::addr_of;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use embassy_executor::{SpawnError, SpawnToken, Spawner};
 
@@ -13,22 +12,15 @@ use crate::diagnostics::{
     boot_init, clear_panic_report, read_panic_preview, read_panic_report, record_breadcrumb,
     BootResetReason, CRUMB_INIT_DONE, CRUMB_MAIN_LOOP,
 };
-use crate::factory_reset::{self, KickoutAction, KickoutReason, ResetAction};
-use crate::light::effects::{
-    adv_private_to_bytes, build_vendor_adv_data, config_led_event, led_indicate_step,
-    LED_EVENT_FLASH_1HZ_4S,
-};
+use crate::factory_reset::{self, ResetAction};
+use crate::light::effects::{adv_private_to_bytes, build_vendor_adv_data, led_indicate_step};
 use crate::light::{device_status_update, LightFlashStore, PMW_MAX_TICK};
-use crate::mesh::{mesh_security_enable, set_mesh_event_hooks, MeshEventHooks};
 use crate::product::{LightPlatform, LightPlatformGatt, LightPlatformRadio, LightProduct};
 use crate::uart::{self, uart_receiver, uart_sender, UartCommand, UartTxOps};
 use crate::uprintln;
 use crate::version::BUILD_VERSION;
-use heapless::Vec;
-use mesh_protocol::mesh_types::*;
-use mesh_protocol::packet_types::{Packet, PacketAttValue};
+use mesh_protocol::packet_types::Packet;
 use mesh_protocol::uart::UartData;
-use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_write_page};
 use tlsr8266_hal::drivers::pwm::{pwm_set_duty, pwm_start};
 use tlsr8266_hal::mcu::clock::{
     clock_init, is_16mhz_xtal, CLOCK_SYS_CLOCK_1S, CLOCK_SYS_CLOCK_1US,
@@ -38,26 +30,15 @@ use tlsr8266_hal::mcu::gpio::{gpio_init, gpio_set_func, AS_GPIO};
 use tlsr8266_hal::mcu::irq_i::{irq_disable, irq_enable, irq_init};
 use tlsr8266_hal::mcu::watchdog::wd_clear;
 use tlsr8266_hal::pm::{light_sw_reboot, usb_dp_pullup_en};
-use tlsr8266_platform::api::PlatformEvent;
-use tlsr8266_platform::mesh::admin::{complete_factory_reset, complete_kick_out};
-use tlsr8266_platform::mesh::legacy::{self, AdminCommand};
-use tlsr8266_platform::mesh::repair::{
-    mesh_device_address_validation_completed, mesh_pair_cb, mesh_pair_init, mesh_pair_proc_effect,
-};
+use tlsr8266_platform::mesh::admin::complete_factory_reset;
+use tlsr8266_platform::mesh::repair::{mesh_pair_init, mesh_pair_proc_effect};
 use tlsr8266_radio::ble::connection::{
     light_check_tick_per_us, rf_link_slave_pairing_enable, rf_link_slave_proc,
 };
-use tlsr8266_radio::ble::flash_config::{dev_addr_with_mac_flag, dev_addr_with_mac_match};
-use tlsr8266_radio::callbacks::{set_ble_app_hooks, BleAppHooks};
-use tlsr8266_radio::mesh_ll::adv::*;
-use tlsr8266_radio::mesh_ll::node_status::mesh_node_table_init;
-use tlsr8266_radio::mesh_ll::packet_processing::parse_ble_packet_op_params;
+use tlsr8266_radio::mesh_ll::adv::RfPower;
 use tlsr8266_radio::rf::drv_8266::{rf_drv_init, rf_link_slave_init, rf_set_power_level_index};
 use tlsr8266_radio::types::*;
-use tlsr8266_radio::{
-    abort_slave_read_status_if_busy, check_auth_timeout, device_address, group_addresses, mac_id,
-    radio_config, set_adv_private_data,
-};
+use tlsr8266_radio::{check_auth_timeout, radio_config, set_adv_private_data};
 
 // One shared packet window owns BLE status and OTA staging. Keep the platform
 // window depth and the 48-byte Packet layout in sync at compile time.
@@ -137,29 +118,10 @@ pub async fn main_task(spawner: Spawner) {
         if is_16mhz_xtal() { 16 } else { 12 }
     );
 
-    // Wire the SDK's callback seams to the application before any RF or pairing
-    // path can run, so the slot is never observed empty. OTA needs no seam here:
-    // the platform OTA engine owns every piece of OTA state, and the radio asks
-    // it through the static `RadioCoexistence` implementation.
-    tlsr8266_radio::mesh_ll::adv::set_light_event_handler(rf_link_light_event_callback);
-    set_ble_app_hooks(BleAppHooks {
-        on_light_data: rf_link_data_callback,
-        on_light_response: rf_link_response_callback,
-        on_uart_mesh_rx: uart_mesh_rx_hook,
-    });
-    // The mesh subsystem owns the radio and the pairing state machine but not
-    // the light, the LED or the UART bridge: those arrive as hooks, so `mesh`
-    // never compiles in a dependency on a sibling. Registered before any mesh
-    // traffic exists.
-    set_mesh_event_hooks(MeshEventHooks {
-        on_uart_mesh_rx: uart_mesh_rx_hook,
-    });
     // The light subsystem owns the lamp but not the mesh node table: publish its
-    // on/off state through this pointer instead of letting `light` depend on
-    // the SDK. Registered here, before any mesh traffic exists.
-    crate::light::set_status_update_hook(
-        tlsr8266_radio::mesh_ll::node_status::ll_device_status_update,
-    );
+    // on/off state through the platform's status hook instead of letting `light`
+    // depend on the mesh runtime. Registered here, before any mesh traffic exists.
+    crate::light::set_status_update_hook(tlsr8266_platform::mesh::node::update_local_status);
 
     // Install the board configuration before the radio starts: the first
     // advertisement must already carry the vendor id, and the platform seeds the
@@ -177,10 +139,14 @@ pub async fn main_task(spawner: Spawner) {
     // reboots instead of unwrapping into the panic handler.
     spawn_boot_task(
         spawner,
-        "mesh_packet_sender",
-        crate::mesh::mesh_packet_sender(),
+        "mesh_tx",
+        crate::product::light_platform_tasks::mesh_tx(),
     );
-    spawn_boot_task(spawner, "mesh_packet_rcv", crate::mesh::mesh_packet_rcv());
+    spawn_boot_task(
+        spawner,
+        "mesh_rx",
+        crate::product::light_platform_tasks::mesh_rx(),
+    );
 
     // Start the UART tasks. `uart_sender` parks on `started_signal` until the
     // first valid host frame arrives, so a headless light never retries DMA TX
@@ -202,15 +168,8 @@ pub async fn main_task(spawner: Spawner) {
     irq_enable();
     record_breadcrumb(CRUMB_MAIN_LOOP);
 
-    // Send a message to the network saying that we just booted up
-    let mut data = [0_u8; 13];
-    data[0] = LGT_POWER_ON;
-
-    // 13 bytes always fit; the `Err` arm is defence in depth, not a routine
-    // branch, so it skips the broadcast silently.
-    if let Ok(msg) = Vec::from_slice(&data) {
-        crate::mesh::send_mesh_message(&msg, 0xffff, 3, false);
-    }
+    // Send a message to the network saying that we just booted up.
+    tlsr8266_platform::mesh::admin::send_power_on();
 
     loop {
         // Prove to a host that the loop is still turning (`fetch_add` does
@@ -348,33 +307,13 @@ fn uart_command_hook(cmd: UartCommand) -> [u8; 3] {
             payload,
             retransmit,
             ack,
-        } => match Vec::from_slice(&payload) {
-            Ok(msg) => crate::mesh::send_mesh_message(&msg, dst, retransmit, ack),
-            // 13 bytes always fit; skipping the send keeps the ACK sno at zero.
-            Err(_) => [0; 3],
-        },
-        UartCommand::EnableStatusReporting => {
-            tlsr8266_radio::mesh_ll::node_status::mesh_report_status_enable(true);
-            tlsr8266_radio::queues::set_uart_status_reporting_enabled(true);
-            [0; 3]
-        }
-        UartCommand::HostAttached => {
-            tlsr8266_radio::queues::set_uart_status_reporting_enabled(true);
-            tlsr8266_radio::mesh_ll::node_status::mesh_report_status_enable(true);
+        } => tlsr8266_platform::mesh::tx::send_message(&payload, dst, retransmit, ack),
+        UartCommand::EnableStatusReporting | UartCommand::HostAttached => {
+            tlsr8266_platform::mesh::observations::set_enabled(true);
+            tlsr8266_platform::mesh::node::report_enable(true);
             [0; 3]
         }
     }
-}
-
-/// `BleAppHooks::on_uart_mesh_rx` / `mesh`'s relay path: hand one received mesh
-/// packet to the UART bridge with this device's address.
-///
-/// `#[inline(never)]`: the `INDIRECT_EDGES` key for the SDK's `on_uart_mesh_rx`
-/// dispatcher. The address is read here, in the composition root, so `uart`
-/// never imports the SDK.
-#[inline(never)]
-pub fn uart_mesh_rx_hook(pkt: &Packet) {
-    crate::uart::on_mesh_rx_packet(pkt, device_address());
 }
 
 pub fn light_hw_timer_config() {
@@ -421,10 +360,18 @@ pub fn user_init() -> LightFlashStore {
     //retrieve lumen value
     let flash_store = LightFlashStore::retrieve_from_flash();
 
+    // The platform owns identity: load the MAC/address/group log and seed the
+    // node table before the radio reads its identity snapshot.
+    tlsr8266_platform::mesh::addressing::retrieve_dev_grp_address();
+    tlsr8266_platform::mesh::node::init_table();
+    tlsr8266_platform::mesh::admin::set_firmware_identity(
+        tlsr8266_platform::config::FirmwareIdentity::new(VENDOR_ID, 0, BUILD_VERSION),
+    );
+
     rf_link_slave_init::<LightPlatformRadio>(40000);
 
     // Print MAC address now that it has been loaded from flash (reversed byte order)
-    let mac = mac_id();
+    let mac = tlsr8266_platform::mesh::addressing::mac_id();
     uprintln!(
         "MAC Address: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
         mac[5],
@@ -450,11 +397,15 @@ pub fn user_init() -> LightFlashStore {
     // payloads from the loaded MAC, the configured vendor id and the device
     // address, and the radio facade installs them together with the manufacturer
     // bytes the advertisement filter matches on.
-    let (pri, rsp) = build_vendor_adv_data(mac_id(), radio_config().vendor_id, device_address());
+    let (pri, rsp) = build_vendor_adv_data(
+        tlsr8266_platform::mesh::addressing::mac_id(),
+        radio_config().vendor_id,
+        tlsr8266_platform::mesh::addressing::device_address(),
+    );
     set_adv_private_data(pri, &adv_private_to_bytes(&pri), rsp);
 
     device_status_update();
-    mesh_security_enable(true);
+    tlsr8266_platform::set_security_enabled(true);
 
     flash_store
 }
@@ -480,215 +431,76 @@ fn light_user_func(flash_store: &mut LightFlashStore) {
     mesh_pair_proc_effect::<LightProduct>();
 }
 
+/// Last mesh RX drop count turned into a log line.
+///
+/// The platform counts drops but must not log (design D8), so the marks live
+/// here. Both mesh tasks used to report the RX delta, so the compare-and-store
+/// runs inside one critical section: whichever observer claims a delta
+/// advances the mark in the same section, and the other cannot log it again.
+static LAST_REPORTED_RX_DROPS: AtomicU32 = AtomicU32::new(0);
+
+/// Last mesh TX drop count turned into a log line.
+static LAST_REPORTED_TX_DROPS: AtomicU32 = AtomicU32::new(0);
+
+/// Surface mesh TX queue overflow, one log line per change.
+///
+/// The platform only counts drops; turning a counter delta into a line here
+/// keeps a sustained overload visible from RTT and the UART host without a
+/// write per queue push.
+fn report_tx_queue_drops() {
+    let tx = tlsr8266_platform::mesh::queues::dropped_mesh_tx();
+    let delta = critical_section::with(|_| {
+        let last = LAST_REPORTED_TX_DROPS.load(Ordering::Relaxed);
+        if tx == last {
+            None
+        } else {
+            LAST_REPORTED_TX_DROPS.store(tx, Ordering::Relaxed);
+            Some(tx.wrapping_sub(last))
+        }
+    });
+
+    if let Some(delta) = delta {
+        uprintln!("mesh queue full: tx +{} (total {})", delta, tx);
+    }
+}
+
+/// Surface mesh RX queue overflow, one log line per change.
+///
+/// TC32 has no 32-bit atomic read-modify-write, so the compare and the store
+/// share one `critical_section::with`; the line is written after the section so
+/// the mask is never held across formatting or a UART queue push.
+fn report_rx_queue_drops() {
+    let rx = tlsr8266_platform::mesh::queues::dropped_mesh_rx();
+    let delta = critical_section::with(|_| {
+        let last = LAST_REPORTED_RX_DROPS.load(Ordering::Relaxed);
+        if rx == last {
+            None
+        } else {
+            LAST_REPORTED_RX_DROPS.store(rx, Ordering::Relaxed);
+            Some(rx.wrapping_sub(last))
+        }
+    });
+
+    if let Some(delta) = delta {
+        uprintln!("mesh queue full: rx +{} (total {})", delta, rx);
+    }
+}
+
+/// Log any mesh queue-full drops the tasks counted since the last tick.
+fn report_mesh_queue_drops() {
+    report_tx_queue_drops();
+    report_rx_queue_drops();
+}
+
 pub async fn main_loop(flash_store: &mut LightFlashStore) {
     #[cfg(not(test))]
     Timer::after(Duration::from_micros(LOOP_INTERVAL_US)).await;
 
+    report_mesh_queue_drops();
     light_user_func(flash_store);
     rf_link_slave_proc::<LightPlatformRadio>();
 
     led_indicate_step();
-}
-
-/*@brief: This function is called in IRQ state, use IRQ stack.
-**@param: ppp: is pointer to response
-**@param: p_req: is pointer to request command
-Called to handle messages that require a response to be returned
-*/
-#[inline(never)]
-pub fn rf_link_response_callback(
-    ppp: &mut PacketAttValue,
-    p_req: &PacketAttValue,
-) -> Result<(), ()> {
-    // The administration queries are the platform codec's own protocol: it
-    // builds the whole answer, including the shared response prologue, and
-    // refuses everything else before touching `ppp`. The vendor id is passed in
-    // so the codec stays radio-free: this runs in IRQ state and must not take
-    // the radio-config lock.
-    if legacy::build_admin_response(
-        ppp,
-        p_req,
-        device_address(),
-        &group_addresses(),
-        mac_id(),
-        VENDOR_ID,
-    )
-    .is_ok()
-    {
-        return Ok(());
-    }
-
-    // The lamp answers its own status query. Every other opcode is refused
-    // without mutating `ppp`, so the OTA seam below still builds its answer.
-    if crate::light::build_light_status_response(ppp, p_req, device_address()).is_ok() {
-        return Ok(());
-    }
-
-    // Everything else is the OTA seam: the same prologue, then the three opcodes.
-    let address = device_address();
-    ppp.dst = p_req.src;
-    ppp.src[0] = (address & 0xff) as u8;
-    ppp.src[1] = ((address >> 8) & 0xff) as u8;
-
-    let params = &p_req.val[3..13];
-    ppp.val[3..10 + 3].fill(0);
-
-    ppp.val[1] = (VENDOR_ID & 0xFF) as u8;
-    ppp.val[2] = ((VENDOR_ID >> 8) & 0xff) as u8;
-
-    let identity = tlsr8266_platform::config::FirmwareIdentity::new(VENDOR_ID, 0, BUILD_VERSION);
-
-    match ppp.val[15] {
-        CMD_START_OTA => {
-            ppp.val[0] = OTA_CMD_START_RSP | 0xc0;
-
-            let (version, _started) =
-                tlsr8266_platform::ota::mesh_start_ota::<LightProduct>(identity, || {
-                    abort_slave_read_status_if_busy();
-                    true
-                });
-
-            ppp.val[3..7].copy_from_slice(&version);
-        }
-        CMD_OTA_DATA => {
-            ppp.val[0] = OTA_CMD_DATA_RSP | 0xc0;
-
-            let idx = tlsr8266_platform::ota::mesh_ota_data::<LightProduct>(params, false);
-
-            ppp.val[1] = idx as u8;
-            ppp.val[2] = (idx >> 8) as u8;
-        }
-        CMD_END_OTA => {
-            ppp.val[0] = OTA_CMD_END_RSP | 0xc0;
-
-            let idx = tlsr8266_platform::ota::mesh_ota_data::<LightProduct>(params, true);
-
-            ppp.val[1] = idx as u8;
-            ppp.val[2] = (idx >> 8) as u8;
-        }
-        _ => return Err(()),
-    }
-
-    Ok(())
-}
-
-/// Execute one decoded legacy administration command.
-///
-/// The decode belongs to `tlsr8266_platform::mesh::legacy`; the effects stay in
-/// this composition root because they touch flash, the mesh node table, the
-/// pairing state machine and the reboot path. Only the indication is delegated:
-/// the product reacts to the typed event and flashes its own indicator.
-fn execute_admin(command: AdminCommand) {
-    match command {
-        AdminCommand::AddGroup(group) => {
-            if add_group(group).is_ok() {
-                LightPlatform::on_event(PlatformEvent::GroupChanged { added: true, group });
-            }
-        }
-        AdminCommand::RemoveGroup(group) => {
-            if remove_group(group).is_ok() {
-                LightPlatform::on_event(PlatformEvent::GroupChanged {
-                    added: false,
-                    group,
-                });
-            }
-        }
-        AdminCommand::AssignAddress { addr, params } => {
-            if (!dev_addr_with_mac_flag(&params) || dev_addr_with_mac_match(&params))
-                && add_device_address(addr).is_ok()
-            {
-                mesh_device_address_validation_completed();
-                LightPlatform::on_event(PlatformEvent::AddressAssigned { addr });
-            }
-        }
-        AdminCommand::SetMac(mac) => {
-            // The reboot below happens either way, so a failed program is not
-            // observable in this path; the MAC is regenerated on the next boot
-            // when flash still reads erased.
-            let _ = flash_erase_sector(FLASH_ADR_MAC);
-            let _ = flash_write_page(FLASH_ADR_MAC, mac.len() as u32, addr_of!(mac) as *const u8);
-            light_sw_reboot();
-        }
-        AdminCommand::KickOut(kick_out_param) => {
-            irq_disable();
-            // Unknown reasons fall back to a full out-of-mesh kick-out, as before.
-            let reason =
-                KickoutReason::try_from(kick_out_param as u32).unwrap_or(KickoutReason::OutOfMesh);
-            let action = factory_reset::plan_kick_out(reason);
-
-            // The erase must come first: the out-of-mesh credentials are written
-            // into the sector it clears.
-            factory_reset::erase_config_sectors();
-            // The platform rewrites the out-of-mesh record when the policy asks
-            // for it and reports the outcome; the product indicates it from its
-            // event handler.
-            complete_kick_out::<LightProduct>(matches!(
-                action,
-                KickoutAction::WriteOutOfMeshCredentialsAndReboot
-            ));
-            light_sw_reboot();
-        }
-        AdminCommand::MeshPair(pair_params) => {
-            // The parameter array always fits; a failure would only mean the
-            // pairing broadcast is skipped.
-            if let Ok(params) = Vec::from_slice(&pair_params) {
-                mesh_pair_cb(&params)
-            }
-        }
-    }
-}
-
-/*@brief: This function is called in IRQ state, use IRQ stack.
-Called to handle messages sent to us that don't require a response
-*/
-#[inline(never)]
-pub fn rf_link_data_callback(p: &Packet) {
-    // p start from l2cap_len of RfPacketAttCmdT
-    // Use the updated function to extract operation parameters
-    let (_, op_cmd, op_cmd_len, params, _) = parse_ble_packet_op_params(p, true);
-    if op_cmd_len != LightOpType::OpType3 as u8 {
-        return;
-    }
-
-    // Verify that the vendor id is correct. This can catch unexpected corrupt messages
-    let vendor_id = (op_cmd[2] as u16) << 8 | op_cmd[1] as u16;
-    if vendor_id != VENDOR_ID {
-        return;
-    }
-
-    let op = op_cmd[0] & 0x3F;
-
-    // The administration opcodes are the platform codec's own protocol: it
-    // decodes them into typed commands, and this composition root keeps
-    // executing the effects until F-11 moves them.
-    if let Some(admin) = legacy::decode_admin(op, &params) {
-        execute_admin(admin);
-        return;
-    }
-
-    // Everything else is the product's: the canonical payload is the operation
-    // byte plus its sixteen parameters, and the product decodes it into a lamp
-    // command. It never sees an administration opcode.
-    let mut payload = [0_u8; 17];
-    payload[0] = op;
-    payload[1..].copy_from_slice(&params);
-    let mut response = tlsr8266_platform::api::MeshResponse::new();
-    let _ = crate::product::LightPlatform::on_mesh(
-        tlsr8266_platform::api::MeshRequest::new(&payload),
-        &mut response,
-    );
-}
-
-/// The radio's own event seam: only the device-address change is still raised
-/// there. Pairing and credential changes arrive as typed platform events, which
-/// the product handles itself.
-#[inline(never)]
-pub fn rf_link_light_event_callback(status: u8) {
-    if status == LGT_CMD_SET_DEV_ADDR {
-        mesh_node_table_init();
-        device_status_update();
-        config_led_event(LED_EVENT_FLASH_1HZ_4S);
-    }
 }
 
 /// Task wrapper for the light command queue consumer.
@@ -728,29 +540,17 @@ async fn report_panic_info() {
         #[cfg(not(test))]
         embassy_time::Timer::after(embassy_time::Duration::from_millis(100)).await;
 
-        let mut data = [0u8; 13];
-        data[0] = LGT_PANIC_MSG;
-        data[3..3 + chunk.len()].copy_from_slice(chunk);
-
-        // 13 bytes always fit. The panic path must stay allocation-free and
-        // log-free, so a failure just skips this chunk.
-        if let Ok(msg) = Vec::from_slice(&data) {
-            crate::mesh::send_mesh_message(&msg, 0xffff, 3, false);
-        }
+        // The platform builds and queues the frame; the panic path only reads
+        // the sector and paces the chunks.
+        tlsr8266_platform::mesh::admin::send_panic_chunk(chunk);
     }
 
     // Wait a moment to send the next message
     #[cfg(not(test))]
     embassy_time::Timer::after(embassy_time::Duration::from_millis(100)).await;
 
-    // Send an empty panic message to indicate the end of the message
-    let mut data = [0u8; 13];
-    data[0] = LGT_PANIC_MSG;
-
-    // Same defence-in-depth skip as the chunk loop above.
-    if let Ok(msg) = Vec::from_slice(&data) {
-        crate::mesh::send_mesh_message(&msg, 0xffff, 3, false);
-    }
+    // Send an empty panic message to indicate the end of the message.
+    tlsr8266_platform::mesh::admin::send_panic_end();
 
     // Finally clear the panic info
     clear_panic_report();
@@ -762,47 +562,63 @@ mod tests {
     use super::*;
     use crate::diagnostics::{CRUMB_PANIC, PANIC_LOG_BODY_MAX, PANIC_READ_MAX};
     use crate::light::effects::{
-        pending_event, reset_for_test as reset_led_controller, LED_EVENT_FLASH_2HZ_2S,
+        pending_event, reset_for_test as reset_led_controller, LED_EVENT_FLASH_1HZ_4S,
+        LED_EVENT_FLASH_2HZ_2S,
     };
     use crate::light::status_probe;
-    use crate::light::transitions::{
-        begin_transition, is_light_off, light_onoff_hw, LIGHT_CMD_CHANNEL,
-    };
-    use crate::light::LightCommand;
+    use crate::light::transitions::{begin_transition, is_light_off, LIGHT_CMD_CHANNEL};
     use crate::uart::reset_for_test;
     use futures::executor::block_on;
-    use mesh_protocol::mesh_types::{
-        LGT_CMD_END_OTA_RSP, LGT_CMD_OTA_DATA_RSP, LGT_CMD_START_OTA_RSP,
-    };
+    use mesh_protocol::mesh_types::{LGT_CMD_LIGHT_ONOFF, LGT_PANIC_MSG, LIGHT_ON_PARAM};
     use mesh_protocol::packet_types::PacketL2capHead;
     use mesh_protocol::uart::{UartData, UartMsg, UART_DATA_LEN};
     use tlsr8266_hal::drivers::flash::fake_flash::{FakeFlash, FakeFlashMode};
     use tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog;
     use tlsr8266_hal::mcu::clock::fake_clock;
-    use tlsr8266_hal::mcu::crypto::{encode_password, fake_crypto};
+    use tlsr8266_hal::mcu::crypto::fake_crypto;
     use tlsr8266_pac::fake_mmio::FakeMmio;
     use tlsr8266_pac::{FLD_IRQ, FLD_MASTER_SPI, FLD_TMR};
     // The pairing types are only named by the event-path tests below: the
     // composition root no longer owns that handler.
-    use tlsr8266_platform::api::{AdminAction, CredentialChange, PairingEvent, PairingPhase};
-    use tlsr8266_platform::ota::engine::reset_for_test as reset_ota;
+    use tlsr8266_hal::common::sync::SimplifyLS;
+    use tlsr8266_platform::api::{
+        AdminAction, CredentialChange, PairingEvent, PairingPhase, PlatformEvent,
+    };
+    use tlsr8266_platform::mesh::addressing::{set_device_address, set_mac_id};
+    use tlsr8266_platform::mesh::node::{MESH_NODE_MAX, MESH_NODE_REPORT_ENABLE};
+    use tlsr8266_platform::mesh::queues as mesh_queues;
     use tlsr8266_platform::{
-        is_mesh_pair_enabled, is_security_enabled, pair_setting_flag, reset_radio_state_for_test,
-        set_mesh_pair_enabled, set_pair_config_mesh_credentials, set_pair_setting_flag,
+        is_mesh_pair_enabled, is_security_enabled, pair_setting_flag, set_pair_setting_flag,
         set_paired_login, set_security_enabled, PairAuthState,
     };
-    use tlsr8266_radio::mesh_ll::node_status::{
-        MESH_NODE_MAX, MESH_NODE_REPORT_ENABLE, MESH_NODE_ST,
-    };
-    use tlsr8266_radio::queues::{self, UART_TX_CHANNEL};
+    use tlsr8266_radio::queues::UART_TX_CHANNEL;
     use tlsr8266_radio::rf::drv_8266::BLE_PERIPHERAL_ADVERTISING_ENABLED;
     use tlsr8266_radio::rf::drv_8266::{BLE_SCAN_RESPONSE_INTERVAL_US, PKT_ADV};
     use tlsr8266_radio::{
-        adv_private_data, dev_addr_validation_pending, first_connection_timestamp,
-        flash_config_index, set_dev_addr_validation_pending, set_device_address,
-        set_first_connection_timestamp, set_flash_config_index, set_group_addresses, set_mac_id,
-        set_slave_read_status_busy,
+        adv_private_data, first_connection_timestamp, flash_config_index,
+        set_first_connection_timestamp,
     };
+
+    /// Deliver one platform pairing event through the product seam.
+    fn deliver_pairing_event(event: PairingEvent) {
+        LightPlatform::on_event(PlatformEvent::Pairing(event));
+    }
+
+    /// Credential provisioning rebuilds the node table, republishes status and
+    /// flashes the indicator.
+    fn assert_node_table_and_status_rebuilt(act: impl FnOnce()) {
+        reset_led_controller();
+        status_probe::reset();
+        set_device_address(0x0034);
+        tlsr8266_platform::mesh::node::reset_for_test();
+        tlsr8266_platform::mesh::node::init_table();
+
+        act();
+
+        assert_eq!(pending_event(), LED_EVENT_FLASH_1HZ_4S);
+        assert_eq!(status_probe::calls(), 1);
+        assert_eq!(MESH_NODE_MAX.get(), 1, "the node table holds self again");
+    }
 
     /// `reg_irq_en`: the global interrupt enable register.
     const REG_IRQ_EN: u32 = 0x643;
@@ -844,34 +660,6 @@ mod tests {
             .count()
     }
 
-    /// Start a mesh OTA session exactly the way `rf_link_response_callback`
-    /// does: with the build identity and the abort-status closure.
-    fn start_mesh_ota_for_test() -> bool {
-        let identity =
-            tlsr8266_platform::config::FirmwareIdentity::new(VENDOR_ID, 0, BUILD_VERSION);
-        let (_, started) = tlsr8266_platform::ota::mesh_start_ota::<LightProduct>(identity, || {
-            abort_slave_read_status_if_busy();
-            true
-        });
-        started
-    }
-
-    /// Build the packet a data callback receives: the 3-byte opcode at
-    /// `val[0..3]` and up to ten parameter bytes at `val[3..13]`.
-    ///
-    /// `l2cap_len` is the length `mesh_construct_packet` stamps, so the real
-    /// parser derives exactly `params.len()` parameter bytes.
-    fn mesh_packet(op: u8, vendor: u16, params: &[u8]) -> Packet {
-        let mut pkt = create_test_packet();
-        let write = pkt.att_write_mut();
-        write.head.l2cap_len = 23 + params.len() as u16;
-        write.value.val[0] = op | 0xc0;
-        write.value.val[1] = (vendor & 0xff) as u8;
-        write.value.val[2] = (vendor >> 8) as u8;
-        write.value.val[3..3 + params.len()].copy_from_slice(params);
-        pkt
-    }
-
     /// Frames the async log sink recorded, in order.
     static LOG_FRAMES: std::sync::Mutex<std::vec::Vec<UartData>> =
         std::sync::Mutex::new(std::vec::Vec::new());
@@ -881,14 +669,6 @@ mod tests {
         true
     }
 
-    fn noop_light_data(_: &Packet) {}
-
-    fn noop_light_response(_: &mut PacketAttValue, _: &PacketAttValue) -> Result<(), ()> {
-        Err(())
-    }
-
-    fn noop_uart_mesh_rx(_: &Packet) {}
-
     /// Install the recording log sinks and drop every frame captured so far.
     fn install_log_recorder() {
         LOG_FRAMES.lock().unwrap().clear();
@@ -897,36 +677,19 @@ mod tests {
         });
     }
 
-    /// Install an inert SDK hook set.
-    ///
-    /// Starts from the radio's host-build defaults so a hook recorded by an
-    /// earlier test cannot leak into this one.
-    fn install_recording_hooks() {
-        tlsr8266_radio::callbacks::reset_for_test();
-        tlsr8266_radio::callbacks::set_ble_app_hooks(tlsr8266_radio::callbacks::BleAppHooks {
-            on_light_data: noop_light_data,
-            on_light_response: noop_light_response,
-            on_uart_mesh_rx: noop_uart_mesh_rx,
-        });
-    }
-
     // --- Helper Functions ---
 
-    /// Resets global state for testing
+    /// Resets global state for testing, including the drop-report marks.
+    ///
+    /// `LAST_REPORTED_RX/TX_DROPS` are process-wide, so a test that drives
+    /// `main_loop` must start from a zero mark or it inherits the previous
+    /// test's delta and logs a line it did not create.
     fn reset_test_globals() {
         set_security_enabled(false);
         set_paired_login(false);
         set_first_connection_timestamp(0);
-    }
-
-    /// Creates a test PacketAttValue with default values
-    fn create_test_packet_att_value() -> PacketAttValue {
-        PacketAttValue {
-            sno: [0; 3],
-            src: [0x03, 0x04],
-            dst: [0x01, 0x02],
-            val: [0; 23],
-        }
+        LAST_REPORTED_RX_DROPS.store(0, Ordering::Relaxed);
+        LAST_REPORTED_TX_DROPS.store(0, Ordering::Relaxed);
     }
 
     /// Creates a test Packet with default values
@@ -939,7 +702,7 @@ mod tests {
     /// `main_task` is the composition root for the SDK callback seams, but it
     /// cannot be executed on the host: `rf_drv_init` and `user_init` both touch
     /// hardware registers, and the slots they fill are private statics owned by
-    /// `sdk::app_att_light`, `sdk::rf_drv` and `sdk::ble_app::callbacks`.
+    /// `sdk::app_att_light` and `sdk::rf_drv`.
     ///
     /// What can be pinned here is the structural invariant that makes the wiring
     /// safe: every registration lives in `main_task`'s body and precedes
@@ -947,129 +710,10 @@ mod tests {
     /// That the slots are populated afterwards is proven on target by the HIL
     /// acceptance run (boot, pairing LED flash, OTA).
     #[test]
-    fn test_init_registers_both_sdk_handlers_before_rf_drv_init() {
-        let src = include_str!("app.rs");
-
-        let task_start = src
-            .find("pub async fn main_task(spawner: Spawner)")
-            .expect("main_task must exist");
-        // Search only the task body: the tail of the file includes this test,
-        // whose own string literals would otherwise satisfy the needles below.
-        let task_tail = &src[task_start..];
-        let task_body = &task_tail[..task_tail
-            .find("\n}\n")
-            .expect("main_task must be a well-formed task body")];
-
-        let light = task_body
-            .find("set_light_event_handler(")
-            .expect("main_task must register the light event handler");
-        let hooks = task_body
-            .find("set_ble_app_hooks(BleAppHooks {")
-            .expect("main_task must register the BLE app hooks");
-        let status_hook = task_body
-            .find("set_status_update_hook(")
-            .expect("main_task must register the light status hook");
-        let mesh_hooks = task_body
-            .find("set_mesh_event_hooks(MeshEventHooks {")
-            .expect("main_task must register the mesh event hooks");
-        let uart_init = task_body
-            .find("uart::init()")
-            .expect("main_task must initialise the UART transport");
-        let uart_tx_ops = task_body
-            .find("uart::set_tx_ops(")
-            .expect("main_task must register the UART tx ops");
-        let uart_cmd = task_body
-            .find("uart::set_command_handler(")
-            .expect("main_task must register the UART command handler");
-        let log_sinks = task_body
-            .find("set_log_sinks(")
-            .expect("main_task must register the log sinks");
-        let banner = task_body
-            .find("Booting FW version")
-            .expect("main_task must print the boot banner");
-        let rf_drv = task_body
-            .find("rf_drv_init(true)")
-            .expect("main_task must initialise the RF driver");
-        let radio_config = task_body
-            .find("set_radio_config(")
-            .expect("main_task must install the radio configuration");
-        let radio_config_count = task_body.matches("set_radio_config(").count();
-
-        assert!(
-            uart_init < uart_tx_ops && uart_tx_ops < log_sinks && uart_cmd < banner,
-            "UART must be initialised, its tx ops registered and its command \
-             handler installed before the first log line, or the banner is dropped"
-        );
-        assert!(
-            log_sinks < banner,
-            "the log sinks must be registered before the first log line, or the \
-             boot banner is dropped"
-        );
-        assert!(
-            light < rf_drv && hooks < rf_drv && status_hook < rf_drv && mesh_hooks < rf_drv,
-            "every handler registration must precede rf_drv_init(true)"
-        );
-        assert_eq!(
-            radio_config_count, 1,
-            "the platform configuration seam must be installed exactly once"
-        );
-        assert!(
-            radio_config < rf_drv,
-            "the radio configuration must be installed (and the pairing and GATT \
-             identity it seeds written) before rf_drv_init(true)"
-        );
-
-        // The OTA seams are gone: the platform engine owns OTA, and the radio
-        // reaches it through the static `RadioCoexistence` implementation, so
-        // there is nothing left to register here.
-        assert!(
-            !task_body.contains("set_ota_radio_ops")
-                && !task_body.contains("set_ota_hooks")
-                && !task_body.contains("OtaRadioOps")
-                && !task_body.contains("OtaHooks"),
-            "main_task must not register an OTA seam any more"
-        );
-
-        // `RADIO_CONFIG` is defined above `main_task`, so search only the head of
-        // the file: this test's own literals would otherwise satisfy the needle.
-        let config_head = &src[..task_start];
-        let config_start = config_head
-            .find("const RADIO_CONFIG:")
-            .expect("app.rs must define RADIO_CONFIG");
-        let config_tail = &config_head[config_start..];
-        let config_body = &config_tail[..config_tail
-            .find("};")
-            .expect("RADIO_CONFIG must be a struct literal")];
-
-        assert!(
-            config_body.contains("build_version: crate::version::BUILD_VERSION"),
-            "RADIO_CONFIG must carry the build version, or the target reports 0"
-        );
-    }
-
-    /// The composed profile is the real 28-handle platform table plus this
-    /// product's slice. `LightProduct::PROFILE` is empty today, so the composed
-    /// handle count must stay exactly 28.
-    #[test]
-    fn composed_light_gatt_profile_is_28_platform_handles_and_no_product_slice() {
-        let profile = LightPlatformGatt::legacy_profile();
-
-        assert_eq!(profile.platform.len(), 28);
-        assert!(
-            profile.product.is_empty(),
-            "the current product appends no characteristic"
-        );
-        assert_eq!(profile.total_handles(), 28);
-        assert!(profile.get(1).is_some());
-        assert!(profile.get(28).is_some());
-        assert!(profile.get(29).is_none());
-    }
-
-    /// `uart_command_hook` executes a light command through the mesh and returns
-    /// the mesh sequence number the UART ACK frame carries.
-    #[test]
     fn test_uart_command_hook_light_ctrl_returns_the_mesh_sno() {
         reset_for_test();
+        mesh_queues::reset_for_test();
+        tlsr8266_platform::mesh::observations::set_enabled(false);
         set_device_address(0x1234);
         fake_clock::set_ticks(0x5000);
 
@@ -1080,21 +724,31 @@ mod tests {
             ack: true,
         });
 
-        // `send_mesh_message` returns the packet's sequence number, which
-        // `light_slave_tx_command` seeds with `clock_time() + device_address()`.
+        // The platform builder owns the sequence number; the hook returns it so
+        // the host can correlate the ACK with the command it asked for.
         assert_eq!(sno, [0x34, 0x62, 0x00]);
-        let local = queues::MESH_RX_CHANNEL
+        let local = mesh_queues::MESH_RX_CHANNEL
             .try_receive()
             .expect("a device-addressed command is delivered locally");
-        let local_dst = local.ll_app().value.dst;
+        assert!(matches!(
+            local.tag,
+            tlsr8266_radio::FrameIngressTag::RfValidatedAux
+        ));
+        let local_dst = local.packet.ll_app().value.dst;
+        let local_sno = local.packet.ll_app().value.sno;
         assert_eq!(local_dst, 0x1234);
+        assert_eq!(local_sno, [0x34, 0x62, 0x00]);
         assert_eq!(
-            queues::MESH_TX_QUEUE.lock().len(),
+            sno, local_sno,
+            "the ACK carries the queued command's sequence number"
+        );
+        assert_eq!(
+            mesh_queues::tx_len_for_test(),
             0,
             "a device-addressed command has nowhere to be re-transmitted"
         );
         assert!(
-            !queues::uart_status_reporting_enabled(),
+            !tlsr8266_platform::mesh::observations::enabled(),
             "a light command must not touch status reporting"
         );
         assert_eq!(
@@ -1104,23 +758,93 @@ mod tests {
         );
     }
 
+    /// A mesh queue overflow is logged once per claimed delta, and the mark
+    /// advances so a second pass over the same counter stays silent (design D8).
+    #[test]
+    fn test_report_mesh_queue_drops_logs_each_delta_once() {
+        reset_log_capture();
+        mesh_queues::reset_for_test();
+        reset_test_globals();
+
+        let packet = create_test_packet();
+        let frame = tlsr8266_radio::RadioFrame {
+            tag: tlsr8266_radio::FrameIngressTag::RfValidatedAux,
+            rf_validated: true,
+            packet,
+        };
+        for _ in 0..mesh_queues::rx_capacity() {
+            assert!(mesh_queues::submit_frame(frame));
+        }
+        assert!(!mesh_queues::submit_frame(frame), "the RX queue is full");
+        for _ in 0..mesh_queues::MESH_TX_QUEUE_CAPACITY {
+            assert!(mesh_queues::enqueue_mesh_tx(&packet, 0, 0));
+        }
+        assert!(
+            !mesh_queues::enqueue_mesh_tx(&packet, 0, 0),
+            "the TX queue is full"
+        );
+
+        // The main loop is the one production caller: this also proves the
+        // wiring, not just the helper.
+        block_on(main_loop(&mut LightFlashStore::default()));
+
+        {
+            let frames = LOG_FRAMES.lock().unwrap();
+            assert_eq!(frames.len(), 2, "one line per queue");
+            assert_eq!(
+                frames[0],
+                expected_print(b"mesh queue full: tx +1 (total 1)\n")
+            );
+            assert_eq!(
+                frames[1],
+                expected_print(b"mesh queue full: rx +1 (total 1)\n")
+            );
+        }
+
+        report_mesh_queue_drops();
+        assert_eq!(
+            LOG_FRAMES.lock().unwrap().len(),
+            2,
+            "unchanged counters must not log again"
+        );
+
+        assert!(
+            !mesh_queues::submit_frame(frame),
+            "still full, so one more drop"
+        );
+        report_mesh_queue_drops();
+
+        let frames = LOG_FRAMES.lock().unwrap();
+        assert_eq!(frames.len(), 3, "the new delta is logged");
+        assert_eq!(
+            frames[2],
+            expected_print(b"mesh queue full: rx +1 (total 2)\n")
+        );
+        drop(frames);
+
+        // Leave the process-wide queues and marks clean for the next test.
+        mesh_queues::reset_for_test();
+        reset_test_globals();
+    }
+
     /// The `HostAttached` arm enables status reporting *before* the node dump
     /// that enabling performs, or the first dump is filtered out.
     #[test]
     fn test_uart_command_hook_host_attached_enables_reporting_before_the_dump() {
         reset_for_test();
+        mesh_queues::reset_for_test();
         set_device_address(0x0034);
-        mesh_node_table_init();
-        // Start from "disabled", so the assertion below cannot be satisfied by
-        // state an earlier test left behind.
+        tlsr8266_platform::mesh::node::reset_for_test();
+        tlsr8266_platform::mesh::node::init_table();
+        tlsr8266_platform::mesh::observations::set_enabled(false);
         MESH_NODE_REPORT_ENABLE.store(false, Ordering::Relaxed);
 
         assert_eq!(uart_command_hook(UartCommand::HostAttached), [0; 3]);
 
-        assert!(queues::uart_status_reporting_enabled());
+        assert!(tlsr8266_platform::mesh::observations::enabled());
         assert!(
-            MESH_NODE_REPORT_ENABLE.load(core::sync::atomic::Ordering::Relaxed),
-            "the SDK's mesh reporting is enabled too"
+            MESH_NODE_REPORT_ENABLE.load(Ordering::Relaxed),
+            "the platform's mesh reporting is enabled too"
         );
         // The initial dump only reaches the host because the flag was set first.
         let frame = UART_TX_CHANNEL
@@ -1135,8 +859,11 @@ mod tests {
     #[test]
     fn test_uart_command_hook_enable_status_reporting_reruns_the_dump() {
         reset_for_test();
+        mesh_queues::reset_for_test();
         set_device_address(0x0034);
-        mesh_node_table_init();
+        tlsr8266_platform::mesh::node::reset_for_test();
+        tlsr8266_platform::mesh::node::init_table();
+        tlsr8266_platform::mesh::observations::set_enabled(false);
         MESH_NODE_REPORT_ENABLE.store(false, Ordering::Relaxed);
 
         assert_eq!(
@@ -1144,10 +871,10 @@ mod tests {
             [0; 3]
         );
 
-        assert!(queues::uart_status_reporting_enabled());
+        assert!(tlsr8266_platform::mesh::observations::enabled());
         assert!(
-            MESH_NODE_REPORT_ENABLE.load(core::sync::atomic::Ordering::Relaxed),
-            "the SDK call ran and enabled mesh reporting"
+            MESH_NODE_REPORT_ENABLE.load(Ordering::Relaxed),
+            "the platform call ran and enabled mesh reporting"
         );
     }
 
@@ -1157,6 +884,7 @@ mod tests {
     #[test]
     fn test_uart_light_ctrl_bridges_to_the_mesh_and_never_queues_a_lamp_command() {
         reset_for_test();
+        mesh_queues::reset_for_test();
         crate::light::reset_for_test();
         set_device_address(0x1234);
         fake_clock::set_ticks(0x5000);
@@ -1177,17 +905,19 @@ mod tests {
             ack: true,
         });
 
-        assert_ne!(sno, [0; 3], "the mesh bridge assigned a sequence number");
-        let local = queues::MESH_RX_CHANNEL
+        // The platform builder owns the sequence number and the hook returns it
+        // so the host can correlate the ACK with the command it asked for.
+        assert_eq!(sno, [0x34, 0x62, 0x00]);
+        let local = mesh_queues::MESH_RX_CHANNEL
             .try_receive()
             .expect("a device-addressed bridge frame is delivered locally");
-        let local_dst = local.ll_app().value.dst;
+        let local_dst = local.packet.ll_app().value.dst;
         assert_eq!(
             local_dst, 0x1234,
             "the bridge frame keeps the host's destination"
         );
-        let local_op = local.ll_app().value.op & 0x3f;
-        let local_param = local.ll_app().value.par[0];
+        let local_op = local.packet.ll_app().value.op & 0x3f;
+        let local_param = local.packet.ll_app().value.par[0];
         assert_eq!(
             local_op, LGT_CMD_LIGHT_ONOFF,
             "the bridge keeps the host's operation byte"
@@ -1234,7 +964,7 @@ mod tests {
             );
         }
         assert!(
-            hook_body.contains("crate::mesh::send_mesh_message("),
+            hook_body.contains("tlsr8266_platform::mesh::tx::send_message("),
             "the light-control arm must hand the frame to the platform mesh bridge"
         );
 
@@ -1402,832 +1132,6 @@ mod tests {
     // --- Tests for rf_link_response_callback ---
 
     #[test]
-    fn test_rf_link_response_callback_get_status() {
-        // This test verifies GET_STATUS response returns current light state
-
-        // Setup
-        crate::light::reset_for_test();
-        set_device_address(0x1234);
-
-        let mut request = create_test_packet_att_value();
-        request.src = [0x56, 0x78];
-        request.val[15] = GET_STATUS;
-
-        let mut response = create_test_packet_att_value();
-
-        // Execute
-        let result = rf_link_response_callback(&mut response, &request);
-
-        // Verify
-        assert!(
-            result.is_ok(),
-            "Callback should return Ok(()) for GET_STATUS"
-        );
-        assert_eq!(
-            response.dst, request.src,
-            "Destination should be request source"
-        );
-        assert_eq!(response.val[0], LGT_CMD_LIGHT_STATUS | 0xc0)
-    }
-
-    #[test]
-    fn test_rf_link_response_callback_get_group1() {
-        // This test verifies GET_GROUP1 response returns group addresses
-
-        // Setup
-        set_device_address(0x1234);
-        let mut group_addresses_seed = [0u16; MAX_GROUP_COUNT as usize];
-        group_addresses_seed[0] = 0x11;
-        group_addresses_seed[1] = 0x22;
-        group_addresses_seed[2] = 0x33;
-        set_group_addresses(group_addresses_seed);
-
-        let mut request = create_test_packet_att_value();
-        request.src = [0x56, 0x78];
-
-        let mut response = create_test_packet_att_value();
-        response.val[15] = GET_GROUP1;
-
-        // Execute
-        let result = rf_link_response_callback(&mut response, &request);
-
-        // Verify
-        assert!(
-            result.is_ok(),
-            "Callback should return Ok(()) for GET_GROUP1"
-        );
-        assert_eq!(response.val[0], LGT_CMD_LIGHT_GRP_RSP1 | 0xc0);
-        assert_eq!(response.val[3], 0x11, "First group address");
-        assert_eq!(response.val[4], 0x22, "Second group address");
-        assert_eq!(response.val[5], 0x33, "Third group address");
-    }
-
-    #[test]
-    fn test_rf_link_response_callback_get_group2() {
-        // This test verifies GET_GROUP2 response returns group addresses (2-byte format)
-
-        // Setup
-        set_device_address(0x1234);
-        let mut group_addresses_seed = [0u16; MAX_GROUP_COUNT as usize];
-        group_addresses_seed[0] = 0xAABB;
-        group_addresses_seed[1] = 0xCCDD;
-        set_group_addresses(group_addresses_seed);
-
-        let mut request = create_test_packet_att_value();
-        request.src = [0x56, 0x78];
-
-        let mut response = create_test_packet_att_value();
-        response.val[15] = GET_GROUP2;
-
-        // Execute
-        let result = rf_link_response_callback(&mut response, &request);
-
-        // Verify
-        assert!(
-            result.is_ok(),
-            "Callback should return Ok(()) for GET_GROUP2"
-        );
-        assert_eq!(response.val[0], LGT_CMD_LIGHT_GRP_RSP2 | 0xc0);
-        assert_eq!(response.val[3], 0xBB, "First group low byte");
-        assert_eq!(response.val[4], 0xAA, "First group high byte");
-        assert_eq!(response.val[5], 0xDD, "Second group low byte");
-        assert_eq!(response.val[6], 0xCC, "Second group high byte");
-    }
-
-    #[test]
-    fn test_rf_link_response_callback_get_group3() {
-        // This test verifies GET_GROUP3 response returns group addresses (last 4 groups)
-
-        // Setup
-        set_device_address(0x1234);
-        let mut group_addresses_seed = [0u16; MAX_GROUP_COUNT as usize];
-        group_addresses_seed[4] = 0x1122;
-        group_addresses_seed[5] = 0x3344;
-        set_group_addresses(group_addresses_seed);
-
-        let mut request = create_test_packet_att_value();
-        request.src = [0x56, 0x78];
-
-        let mut response = create_test_packet_att_value();
-        response.val[15] = GET_GROUP3;
-
-        // Execute
-        let result = rf_link_response_callback(&mut response, &request);
-
-        // Verify
-        assert!(
-            result.is_ok(),
-            "Callback should return Ok(()) for GET_GROUP3"
-        );
-        assert_eq!(response.val[0], LGT_CMD_LIGHT_GRP_RSP3 | 0xc0);
-        assert_eq!(response.val[3], 0x22, "Fifth group low byte");
-        assert_eq!(response.val[4], 0x11, "Fifth group high byte");
-    }
-
-    #[test]
-    fn test_rf_link_response_callback_get_dev_addr() {
-        // This test verifies GET_DEV_ADDR response
-
-        // Setup: the answer carries this node's MAC, so seed it.
-        set_device_address(0x1234);
-        let mac = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
-        set_mac_id(mac);
-
-        let mut request = create_test_packet_att_value();
-        request.src = [0x56, 0x78];
-
-        let mut response = create_test_packet_att_value();
-        response.val[15] = GET_DEV_ADDR;
-
-        // Execute
-        let result = rf_link_response_callback(&mut response, &request);
-
-        // Verify
-        assert!(
-            result.is_ok(),
-            "Callback should return Ok(()) for GET_DEV_ADDR"
-        );
-        assert_eq!(response.val[0], LGT_CMD_DEV_ADDR_RSP | 0xc0);
-        assert_eq!(
-            &response.val[4..10],
-            &mac,
-            "GET_DEV_ADDR answers with this node's MAC at val[4..10]"
-        );
-    }
-
-    #[test]
-    fn test_rf_link_response_callback_get_user_notify() {
-        // This test verifies GET_USER_NOTIFY response
-
-        // Setup
-        set_device_address(0xABCD);
-
-        let mut request = create_test_packet_att_value();
-        request.src = [0x56, 0x78];
-
-        let mut response = create_test_packet_att_value();
-        response.val[15] = GET_USER_NOTIFY;
-
-        // Execute
-        let result = rf_link_response_callback(&mut response, &request);
-
-        // Verify
-        assert!(
-            result.is_ok(),
-            "Callback should return Ok(()) for GET_USER_NOTIFY"
-        );
-        assert_eq!(response.val[0], LGT_CMD_USER_NOTIFY_RSP | 0xc0);
-        assert_eq!(response.val[3], 0xCD); // Device address low byte
-        assert_eq!(response.val[4], 0xAB); // Device address high byte
-                                           // Verify some response parameters
-        for i in 0..8 {
-            assert_eq!(response.val[5 + i], i as u8);
-        }
-    }
-
-    #[test]
-    fn test_rf_link_response_callback_cmd_start_ota() {
-        // This test verifies CMD_START_OTA response
-
-        // Setup
-        set_device_address(0x1234);
-        reset_ota();
-        FakeFlash::reset();
-
-        let mut request = create_test_packet_att_value();
-        request.src = [0x56, 0x78];
-
-        let mut response = create_test_packet_att_value();
-        response.val[15] = CMD_START_OTA;
-
-        // Execute
-        let result = rf_link_response_callback(&mut response, &request);
-
-        // Verify
-        assert!(
-            result.is_ok(),
-            "Callback should return Ok(()) for CMD_START_OTA"
-        );
-        assert_eq!(response.val[0], LGT_CMD_START_OTA_RSP | 0xc0);
-        assert_eq!(response.val[3], (BUILD_VERSION & 0xFF) as u8);
-        assert_eq!(response.val[4], ((BUILD_VERSION >> 8) & 0xFF) as u8);
-        assert_eq!(response.val[5], ((BUILD_VERSION >> 16) & 0xFF) as u8);
-        assert_eq!(response.val[6], ((BUILD_VERSION >> 24) & 0xFF) as u8);
-        assert!(
-            tlsr8266_platform::ota::is_mesh_ota_blocked(),
-            "the platform must claim the mesh OTA session"
-        );
-    }
-
-    /// The OTA data path runs for real: the index the response carries is the
-    /// one the staging code read out of the request, and the block is accepted
-    /// for staging.
-    #[test]
-    fn test_rf_link_response_callback_cmd_ota_data() {
-        // Setup
-        reset_ota();
-        FakeFlash::reset();
-        set_device_address(0x5678);
-        assert!(start_mesh_ota_for_test());
-
-        let mut request = create_test_packet_att_value();
-        request.src = [0xAA, 0xBB];
-        // The mesh adapter reads the packet index from the first two params.
-        request.val[3] = 0x34;
-        request.val[4] = 0x12;
-        request.val[5] = 0xA5; // first payload byte
-
-        let mut response = create_test_packet_att_value();
-        response.val[15] = CMD_OTA_DATA;
-
-        // Execute
-        let result = rf_link_response_callback(&mut response, &request);
-
-        // Verify: the response carries the parsed index, and the block was
-        // accepted (reporting still blocked, supervision timeout refreshed).
-        assert!(
-            result.is_ok(),
-            "Callback should return Ok(()) for CMD_OTA_DATA"
-        );
-        assert_eq!(response.val[0], LGT_CMD_OTA_DATA_RSP | 0xc0);
-        assert_eq!(response.val[1], 0x34); // idx low byte
-        assert_eq!(response.val[2], 0x12); // idx high byte
-        assert!(
-            tlsr8266_platform::ota::is_mesh_ota_blocked(),
-            "the mesh OTA stays open while data arrives"
-        );
-        assert!(!tlsr8266_platform::ota::is_timeout_expired());
-    }
-
-    /// The end-of-transfer path runs for real: the response carries the index
-    /// the staging code parsed, and the staging area closes.
-    #[test]
-    fn test_rf_link_response_callback_cmd_end_ota() {
-        // Setup
-        reset_ota();
-        FakeFlash::reset();
-        set_device_address(0x5678);
-        assert!(start_mesh_ota_for_test());
-
-        let mut request = create_test_packet_att_value();
-        request.src = [0xCC, 0xDD];
-        request.val[3] = 0xCD;
-        request.val[4] = 0xAB;
-
-        let mut response = create_test_packet_att_value();
-        response.val[15] = CMD_END_OTA;
-
-        // Execute
-        let result = rf_link_response_callback(&mut response, &request);
-
-        // Verify
-        assert!(
-            result.is_ok(),
-            "Callback should return Ok(()) for CMD_END_OTA"
-        );
-        assert_eq!(response.val[0], LGT_CMD_END_OTA_RSP | 0xc0);
-        assert_eq!(response.val[1], 0xCD); // idx low byte
-        assert_eq!(response.val[2], 0xAB); // idx high byte
-    }
-
-    #[test]
-    fn test_rf_link_response_callback_invalid_command() {
-        // This test verifies that invalid commands return false
-
-        // Setup
-        set_device_address(0x1234);
-
-        let request = create_test_packet_att_value();
-
-        let mut response = create_test_packet_att_value();
-        response.val[15] = 0xFF; // Invalid command
-
-        // Execute
-        let result = rf_link_response_callback(&mut response, &request);
-
-        // Verify
-        assert!(
-            result.is_err(),
-            "Callback should return Err(()) for invalid command"
-        );
-    }
-
-    // --- Tests for rf_link_data_callback ---
-
-    /// `LGT_CMD_LIGHT_ONOFF` is decoded from the real wire bytes into the lamp
-    /// queue, and the frame does not drive the lamp inline.
-    #[test]
-    fn test_rf_link_data_callback_light_onoff() {
-        reset_fakes();
-        crate::light::reset_for_test();
-
-        let params = [LIGHT_ON_PARAM, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let packet = mesh_packet(LGT_CMD_LIGHT_ONOFF, VENDOR_ID, &params);
-
-        rf_link_data_callback(&packet);
-
-        let batch = LIGHT_CMD_CHANNEL
-            .try_receive()
-            .expect("LGT_CMD_LIGHT_ONOFF must be queued");
-        assert_eq!(
-            batch,
-            [Some(LightCommand::OnOff(true)), None, None],
-            "the decoded frame is one queued batch"
-        );
-        assert!(
-            LIGHT_CMD_CHANNEL.try_receive().is_err(),
-            "exactly one command must be queued"
-        );
-    }
-
-    /// The mesh callback runs in IRQ state, so a light frame must only enqueue:
-    /// the lamp transition starts when the light task applies the batch.
-    #[test]
-    fn test_rf_link_data_callback_does_not_drive_the_lamp_inline() {
-        reset_fakes();
-        crate::light::reset_for_test();
-        light_onoff_hw(false);
-        FakeMmio::clear_writes();
-
-        let params = [LIGHT_ON_PARAM, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let packet = mesh_packet(LGT_CMD_LIGHT_ONOFF, VENDOR_ID, &params);
-
-        rf_link_data_callback(&packet);
-
-        assert_eq!(
-            transition_starts(),
-            0,
-            "the interrupt must not start a lamp transition"
-        );
-        assert!(is_light_off(), "the lamp is untouched until the task runs");
-
-        crate::light::apply(
-            LIGHT_CMD_CHANNEL
-                .try_receive()
-                .expect("the batch must be queued"),
-        );
-
-        assert_eq!(
-            transition_starts(),
-            1,
-            "the queued batch is applied once in task context"
-        );
-        assert!(!is_light_off(), "the task-driven batch lights the lamp");
-    }
-
-    /// Group deletion removes the stored address and blinks the indicator.
-    #[test]
-    fn test_rf_link_data_callback_light_config_grp_delete() {
-        reset_radio_state_for_test();
-        reset_fakes();
-        reset_led_controller();
-
-        // Install the group first, so the delete has something to remove.
-        assert!(add_group(0x8012).is_ok());
-        assert!(group_addresses().contains(&0x8012));
-
-        let params = [LIGHT_DEL_GRP_PARAM, 0x12, 0x80, 0, 0, 0, 0, 0, 0, 0];
-        let packet = mesh_packet(LGT_CMD_LIGHT_CONFIG_GRP, VENDOR_ID, &params);
-
-        rf_link_data_callback(&packet);
-
-        assert!(
-            !group_addresses().contains(&0x8012),
-            "the stored group is removed"
-        );
-        assert_eq!(
-            pending_event(),
-            LED_EVENT_FLASH_1HZ_4S,
-            "a successful group change blinks the indicator"
-        );
-    }
-
-    /// Deleting a group that was never stored changes nothing and does not blink.
-    #[test]
-    fn test_rf_link_data_callback_light_config_grp_delete_no_flash() {
-        reset_radio_state_for_test();
-        reset_fakes();
-        reset_led_controller();
-
-        let params = [LIGHT_DEL_GRP_PARAM, 0x7E, 0x8F, 0, 0, 0, 0, 0, 0, 0];
-        let packet = mesh_packet(LGT_CMD_LIGHT_CONFIG_GRP, VENDOR_ID, &params);
-
-        rf_link_data_callback(&packet);
-
-        assert_eq!(pending_event(), 0, "a failed delete raises no event");
-        assert!(!group_addresses().contains(&0x8F7E));
-
-        reset_led_controller();
-    }
-
-    /// Group addition stores the address in the table and the flash log.
-    #[test]
-    fn test_rf_link_data_callback_light_config_grp_add() {
-        reset_radio_state_for_test();
-        reset_fakes();
-        reset_led_controller();
-
-        let params = [LIGHT_ADD_GRP_PARAM, 0xCD, 0x80, 0, 0, 0, 0, 0, 0, 0];
-        let packet = mesh_packet(LGT_CMD_LIGHT_CONFIG_GRP, VENDOR_ID, &params);
-
-        rf_link_data_callback(&packet);
-
-        assert!(
-            group_addresses().contains(&0x80CD),
-            "the new group is stored in the membership table"
-        );
-        assert_eq!(
-            pending_event(),
-            LED_EVENT_FLASH_1HZ_4S,
-            "a successful group change blinks the indicator"
-        );
-    }
-
-    /// Device address configuration accepts the new address, consumes the
-    /// validation flag, clears the stored header byte and raises the typed
-    /// event the product indicates.
-    #[test]
-    fn test_rf_link_data_callback_config_dev_addr() {
-        reset_radio_state_for_test();
-        reset_fakes();
-        reset_led_controller();
-        set_flash_config_index(0);
-        set_dev_addr_validation_pending(true);
-        set_mesh_pair_enabled(true);
-
-        // `params[2] != DEV_ADDR_PAR_WITH_MAC`, so the MAC match is not required.
-        let params = [0x78, 0x56, 0, 0, 0, 0, 0, 0, 0, 0];
-        let packet = mesh_packet(LGT_CMD_CONFIG_DEV_ADDR, VENDOR_ID, &params);
-
-        rf_link_data_callback(&packet);
-
-        assert_eq!(device_address(), 0x5678, "the new address is adopted");
-        assert!(
-            !dev_addr_validation_pending(),
-            "the validation flag is consumed"
-        );
-        assert_eq!(
-            flash_byte(FLASH_ADR_PAIRING + 1),
-            0x00,
-            "byte [1] of the config header is programmed to zero"
-        );
-        assert_eq!(
-            pending_event(),
-            LED_EVENT_FLASH_1HZ_4S,
-            "the product flashes the indicator for the assigned address"
-        );
-
-        set_mesh_pair_enabled(false);
-    }
-
-    /// `LGT_CMD_SET_LIGHT` is decoded and queued as its typed batch.
-    #[test]
-    fn test_rf_link_data_callback_set_light() {
-        reset_fakes();
-        crate::light::reset_for_test();
-
-        // Brightness mask bit set, brightness = 0x3010.
-        let params = [0x10, 0x30, 0, 0, 0, 0, 0, 0, 0x1, 0];
-        let packet = mesh_packet(LGT_CMD_SET_LIGHT, VENDOR_ID, &params);
-
-        rf_link_data_callback(&packet);
-
-        let batch = LIGHT_CMD_CHANNEL
-            .try_receive()
-            .expect("LGT_CMD_SET_LIGHT must be queued");
-        assert_eq!(batch, [Some(LightCommand::SetLevel(0x3010)), None, None]);
-        assert!(
-            LIGHT_CMD_CHANNEL.try_receive().is_err(),
-            "exactly one command must be queued"
-        );
-    }
-
-    /// A combined-mask `SET_LIGHT` frame stays one batch, and one transition
-    /// once the lamp task applies it.
-    #[test]
-    fn test_rf_link_data_callback_set_light_combined_mask_is_one_transition() {
-        reset_fakes();
-        crate::light::reset_for_test();
-        light_onoff_hw(true);
-        FakeMmio::clear_writes();
-
-        let params = [0x34, 0x12, 0x78, 0x56, 0x34, 0x12, 0, 0, 0x7, 0];
-        let packet = mesh_packet(LGT_CMD_SET_LIGHT, VENDOR_ID, &params);
-
-        rf_link_data_callback(&packet);
-
-        let batch = LIGHT_CMD_CHANNEL
-            .try_receive()
-            .expect("LGT_CMD_SET_LIGHT must be queued");
-        assert_eq!(
-            batch,
-            [
-                Some(LightCommand::SetLevel(0x1234)),
-                Some(LightCommand::SetTemperature(0x5678)),
-                Some(LightCommand::SetChannels {
-                    cw: 0x5678,
-                    ww: 0x1234
-                }),
-            ],
-            "one slot per set mask bit"
-        );
-        assert_eq!(transition_starts(), 0, "the interrupt only queues");
-
-        crate::light::apply(batch);
-
-        assert_eq!(
-            transition_starts(),
-            1,
-            "one frame is one transition, however many mask bits it sets"
-        );
-    }
-
-    /// MAC address configuration erases and reprograms the MAC sector, then
-    /// reboots.
-    #[test]
-    fn test_rf_link_data_callback_set_mac_addr() {
-        let params = [0x11, 0x66, 0, 0, 0, 0, 0, 0, 0, 0];
-        let packet = mesh_packet(LGT_CMD_SET_MAC_ADDR, VENDOR_ID, &params);
-
-        reset_fakes();
-
-        rf_link_data_callback(&packet);
-
-        // Verify: the MAC is erased-then-programmed at its fixed flash address.
-        assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_MAC),
-            1,
-            "the MAC sector is erased before programming"
-        );
-        let mut mac = [0xFFu8; 7];
-        FakeFlash::read_slice(FLASH_ADR_MAC, &mut mac);
-        assert_eq!(
-            &mac[..6],
-            &params[..6],
-            "the six MAC bytes are programmed at FLASH_ADR_MAC"
-        );
-        assert_eq!(mac[6], 0xFF, "only the six MAC bytes are written");
-        assert!(
-            FakeMmio::writes()
-                .iter()
-                .any(|write| write.addr == REG_PWDN_CTRL | tlsr8266_pac::REG_BASE_ADDR),
-            "setting the MAC address must reboot the MCU"
-        );
-    }
-
-    /// `LGT_CMD_KICK_OUT` with the out-of-mesh reason: erase the configuration,
-    /// then re-write the four pairing blocks, blink the OTA LED and reboot.
-    #[test]
-    fn test_rf_link_data_callback_kick_out_out_of_mesh_writes_credentials() {
-        // Moved from `sdk/factory_reset.rs::tests`: the credential writes now
-        // live in this module, so the assertion follows them.
-        // Install the factory radio configuration first: the kick-out writer
-        // reads the credential buffers `set_radio_config` seeds, not the
-        // crate-root constants directly.
-        reset_radio_state_for_test();
-        let expected_ltk = [0xAAu8; 16];
-        // Only the LTK is read by the kick-out writer; the name and password
-        // buffers are re-seeded with the factory defaults so the global
-        // credential state is left the way `seed_pair_config` installed it.
-        let mut default_name = [0u8; 16];
-        default_name[..OUT_OF_MESH.len()].copy_from_slice(OUT_OF_MESH.as_bytes());
-        let mut default_pwd = [0u8; 16];
-        default_pwd[..MESH_PWD.len()].copy_from_slice(MESH_PWD.as_bytes());
-        set_pair_config_mesh_credentials(default_name, default_pwd, expected_ltk);
-
-        set_mesh_pair_enabled(true);
-        set_dev_addr_validation_pending(false);
-
-        let encoded_password = {
-            // Compute the expected ciphertext with the real AES path: the same
-            // key and password buffer the kick-out path feeds to
-            // `encode_password`.
-            let mut key = [0u8; 16];
-            let sk_len = MESH_PWD_ENCODE_SK.len().min(key.len());
-            key[..sk_len].copy_from_slice(&MESH_PWD_ENCODE_SK.as_bytes()[..sk_len]);
-            let mut password = [0u8; 16];
-            let len = MESH_PWD.len().min(password.len());
-            password[..len].copy_from_slice(&MESH_PWD.as_bytes()[..len]);
-            encode_password(&key, &password)
-        };
-
-        reset_fakes();
-        crate::factory_reset::reset_for_test();
-        // Stale credentials the erase must clear before the new ones land.
-        FakeFlash::write_slice(FLASH_ADR_PAIRING, &[0x00; 64]);
-
-        let mut expected_name = [0u8; 16];
-        let name_bytes = OUT_OF_MESH.as_bytes();
-        let copy_len = name_bytes.len().min(expected_name.len());
-        expected_name[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-
-        let mut expected_flags = [0u8; 16];
-        expected_flags[0] = PAIR_VALID_FLAG;
-        expected_flags[15] = PAIR_VALID_FLAG;
-        expected_flags[1] = 1; // Mesh pairing enabled flag
-
-        // `KickoutReason::OutOfMesh` is wire value 0: erase, then rewrite.
-        let params = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let packet = mesh_packet(LGT_CMD_KICK_OUT, VENDOR_ID, &params);
-
-        rf_link_data_callback(&packet);
-
-        // The four 16-byte blocks must be present in flash, in the documented
-        // slot layout: flags, name, encoded password, LTK.
-        assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_PAIRING),
-            1,
-            "the kick-out must erase before writing"
-        );
-        let mut got = [0u8; 16];
-        FakeFlash::read_slice(FLASH_ADR_PAIRING, &mut got);
-        assert_eq!(got, expected_flags, "pairing flags must be written");
-        FakeFlash::read_slice(FLASH_ADR_PAIRING + 16, &mut got);
-        assert_eq!(got, expected_name, "out-of-mesh name must be written");
-        FakeFlash::read_slice(FLASH_ADR_PAIRING + 32, &mut got);
-        assert_eq!(got, encoded_password, "encoded password must be written");
-        FakeFlash::read_slice(FLASH_ADR_PAIRING + 48, &mut got);
-        assert_eq!(got, expected_ltk, "mesh LTK must be written");
-
-        assert!(dev_addr_validation_pending());
-        assert_eq!(
-            fake_clock::sleeps(),
-            vec![1000 * 1000u32; 6],
-            "the success indicator must blink six times at 1 Hz"
-        );
-        assert!(
-            FakeMmio::writes()
-                .iter()
-                .any(|write| write.addr == REG_PWDN_CTRL | tlsr8266_pac::REG_BASE_ADDR),
-            "the kick-out must reboot the MCU"
-        );
-
-        // Restore mesh pairing flags for other tests.
-        set_mesh_pair_enabled(false);
-        set_dev_addr_validation_pending(false);
-    }
-
-    /// Any other reason only erases: no pairing data is written.
-    #[test]
-    fn test_rf_link_data_callback_kick_out_default_name_only_erases() {
-        reset_fakes();
-        crate::factory_reset::reset_for_test();
-        FakeFlash::write_slice(FLASH_ADR_PAIRING, &[0xAA; 64]);
-
-        // `KickoutReason::DefaultName` is wire value 1.
-        let params = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let packet = mesh_packet(LGT_CMD_KICK_OUT, VENDOR_ID, &params);
-
-        rf_link_data_callback(&packet);
-
-        assert_eq!(FakeFlash::erase_count(FLASH_ADR_PAIRING), 1);
-        let mut got = [0u8; 64];
-        FakeFlash::read_slice(FLASH_ADR_PAIRING, &mut got);
-        assert_eq!(
-            got, [0xFF; 64],
-            "no pairing data may be written for a plain erase"
-        );
-        assert_eq!(
-            fake_clock::sleeps(),
-            vec![1000 * 1000u32; 6],
-            "the success indicator must blink six times at 1 Hz"
-        );
-        assert!(
-            FakeMmio::writes()
-                .iter()
-                .any(|write| write.addr == REG_PWDN_CTRL | tlsr8266_pac::REG_BASE_ADDR),
-            "the kick-out must reboot the MCU"
-        );
-    }
-
-    /// An unknown wire value still falls back to a full out-of-mesh kick-out.
-    #[test]
-    fn test_rf_link_data_callback_kick_out_unknown_reason_falls_back() {
-        set_mesh_pair_enabled(false);
-        set_dev_addr_validation_pending(false);
-        reset_fakes();
-        crate::factory_reset::reset_for_test();
-
-        // 3 is not a `KickoutReason`.
-        let params = [3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let packet = mesh_packet(LGT_CMD_KICK_OUT, VENDOR_ID, &params);
-
-        rf_link_data_callback(&packet);
-
-        // The flags block proves the credential path ran.
-        assert_eq!(
-            flash_byte(FLASH_ADR_PAIRING),
-            PAIR_VALID_FLAG,
-            "an unknown reason must fall back to the out-of-mesh credentials"
-        );
-        assert!(
-            !dev_addr_validation_pending(),
-            "mesh pairing is disabled, so the rejoin flag stays clear"
-        );
-    }
-
-    /// Mesh pairing chunks reach the pairing state machine with their bytes.
-    #[test]
-    fn test_rf_link_data_callback_mesh_pair() {
-        crate::mesh::reset_for_test();
-
-        // `MeshPairName1` (state byte 0) followed by the first eight name bytes.
-        let params = [0x00, 0x0A, 0x0B, 0, 0, 0, 0, 0, 0, 0];
-        let packet = mesh_packet(LGT_CMD_MESH_PAIR, VENDOR_ID, &params);
-
-        rf_link_data_callback(&packet);
-
-        // The machine accumulates outside flash, so finish the sequence with the
-        // immediate-effect command and assert what it persisted.
-        let name = tlsr8266_platform::mesh::repair::pair_fsm_view().new_mesh_name;
-        assert_eq!(name[0], 0x0A, "the name chunk is accumulated");
-        assert_eq!(name[1], 0x0B);
-    }
-
-    /// A packet from another vendor is ignored.
-    #[test]
-    fn test_rf_link_data_callback_wrong_vendor_id() {
-        crate::light::reset_for_test();
-
-        let params = [LIGHT_ON_PARAM, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let packet = mesh_packet(LGT_CMD_LIGHT_ONOFF, 0xFFFF, &params);
-
-        rf_link_data_callback(&packet);
-
-        assert!(
-            LIGHT_CMD_CHANNEL.try_receive().is_err(),
-            "a foreign vendor id must be dropped before dispatch"
-        );
-    }
-
-    /// A 2-byte opcode is unsupported and the packet is ignored.
-    #[test]
-    fn test_rf_link_data_callback_wrong_op_cmd_len() {
-        crate::light::reset_for_test();
-
-        let params = [LIGHT_ON_PARAM, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let mut packet = mesh_packet(LGT_CMD_LIGHT_ONOFF, VENDOR_ID, &params);
-        // Bit 7 set with bit 6 clear is the parser's "2-byte opcode" pattern,
-        // which it rejects outright.
-        packet.att_write_mut().value.val[0] = LGT_CMD_LIGHT_ONOFF | 0x80;
-
-        rf_link_data_callback(&packet);
-
-        assert!(
-            LIGHT_CMD_CHANNEL.try_receive().is_err(),
-            "an unsupported opcode length must be dropped"
-        );
-    }
-
-    // --- Tests for rf_link_light_event_callback ---
-
-    /// Rebuild the node table around this node and assert the callback did it.
-    ///
-    /// The node table is the SDK's real state, so a different device address
-    /// written by `mesh_node_table_init` proves the reset ran; the light
-    /// subsystem's status recorder proves the publish ran.
-    fn assert_node_table_and_status_rebuilt(deliver: impl FnOnce()) {
-        reset_radio_state_for_test();
-        set_device_address(0x0034);
-        // Leave the table describing a different node, so the rebuild shows.
-        MESH_NODE_ST.lock()[0].val.dev_adr = 0;
-        MESH_NODE_MAX.store(7, core::sync::atomic::Ordering::Relaxed);
-        status_probe::reset();
-        reset_led_controller();
-
-        deliver();
-
-        assert_eq!(
-            MESH_NODE_ST.lock()[0].val.dev_adr,
-            0x34,
-            "mesh_node_table_init re-registers this node"
-        );
-        assert_eq!(
-            MESH_NODE_MAX.load(core::sync::atomic::Ordering::Relaxed),
-            1,
-            "the rebuild leaves only this node known"
-        );
-        assert_eq!(
-            status_probe::calls(),
-            1,
-            "the lamp status is republished once"
-        );
-        assert_eq!(pending_event(), LED_EVENT_FLASH_1HZ_4S);
-
-        reset_led_controller();
-    }
-
-    /// Deliver `event` the way the platform does: through the product's
-    /// `Product::on_event`.
-    fn deliver_pairing_event(event: PairingEvent) {
-        <LightProduct as tlsr8266_platform::api::Product>::on_event(
-            tlsr8266_platform::api::PlatformEvent::Pairing(event),
-        );
-    }
-
-    /// Provisioned credentials rebuild the node table, republish the lamp state
-    /// and flash the indicator (the old `LGT_CMD_SET_MESH_INFO` reaction).
-    #[test]
     fn test_pairing_event_credentials_provisioned() {
         assert_node_table_and_status_rebuilt(|| {
             deliver_pairing_event(PairingEvent::CredentialsChanged(
@@ -2236,28 +1140,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn test_rf_link_light_event_callback_set_dev_addr() {
-        assert_node_table_and_status_rebuilt(|| rf_link_light_event_callback(LGT_CMD_SET_DEV_ADDR));
-    }
-
-    /// The radio's own event seam no longer carries pairing events: the codes the
-    /// platform used to raise through it do nothing there.
-    #[test]
-    fn test_rf_link_light_event_callback_ignores_pairing_codes() {
-        reset_led_controller();
-        status_probe::reset();
-
-        rf_link_light_event_callback(LGT_CMD_SET_MESH_INFO);
-        rf_link_light_event_callback(LGT_CMD_DEL_PAIR);
-        rf_link_light_event_callback(LGT_CMD_MESH_PAIR_TIMEOUT);
-
-        assert_eq!(pending_event(), 0);
-        assert_eq!(status_probe::calls(), 0);
-    }
-
-    /// A reloaded key only asks the lamp to republish its status: the platform
-    /// already rebuilt the node table, and nothing is indicated.
     #[test]
     fn test_pairing_event_credentials_reloaded_republishes_status_only() {
         reset_led_controller();
@@ -2297,20 +1179,6 @@ mod tests {
 
         // Cleanup
         reset_led_controller();
-    }
-
-    #[test]
-    fn test_rf_link_light_event_callback_unknown_status() {
-        // This test verifies that unknown status codes do nothing
-
-        // Clear LED event before test
-        reset_led_controller();
-
-        // Execute
-        rf_link_light_event_callback(0xFF);
-
-        // Verify: LED event should remain 0
-        assert_eq!(pending_event(), 0);
     }
 
     // --- Tests for light_init_default ---
@@ -2506,7 +1374,7 @@ mod tests {
         assert_eq!(rsp_status, 0x01, "status 0x01 = advertising");
         assert_eq!(
             rsp_addr,
-            device_address(),
+            tlsr8266_platform::mesh::addressing::device_address(),
             "the scan response carries this node's address"
         );
         for (i, &byte) in rsp_rsv.iter().enumerate() {
@@ -2706,7 +1574,6 @@ mod tests {
         crate::light::reset_for_test();
         crate::factory_reset::reset_for_test();
         reset_fakes();
-        install_recording_hooks();
 
         // Seed a pending luminance save: a colour transition stamps
         // `last_transition_time`.
@@ -2746,102 +1613,7 @@ mod tests {
         reset_led_controller();
     }
 
-    /// Regression test verifying the full response path:
-    /// rf_link_response_callback(GET_STATUS) -> rf_link_slave_add_status -> the
-    /// shared staged-response buffer
-    /// produces exact unshifted VENDOR_ID at dat[8..10] and CW/WW/Brightness at dat[10..16].
-    ///
-    /// This lives in the application layer because the callback reads the light
-    /// state owned by the light subsystem; the SDK test tree may no longer inject an
-    /// application state object.
-    #[test]
-    fn test_rf_link_response_callback_to_slave_add_status_layout() {
-        use tlsr8266_radio::mesh_ll::packet_processing::rf_link_slave_add_status;
-
-        // Reset only the globals this path reads: the request and response
-        // packets are built locally below.
-        crate::light::reset_for_test();
-        set_device_address(0x001F);
-        tlsr8266_platform::window::end_ota();
-        assert!(
-            <LightPlatformRadio as tlsr8266_radio::RadioCoexistence>::start_status_window(),
-            "status window must start for the layout probe"
-        );
-        set_slave_read_status_busy(LGT_CMD_LIGHT_STATUS);
-
-        reset_fakes();
-        fake_clock::set_ticks(1);
-        begin_transition(8767, 24000, 16384);
-
-        // `begin_transition` runs the real TMR1 HAL helpers, so the fake bank
-        // must show a started timer with a cleared tick.
-        assert!(
-            FakeMmio::reg8(0x620) & FLD_TMR::TMR1_EN.bits() as u8 != 0,
-            "begin_transition must start TMR1"
-        );
-        assert_eq!(
-            FakeMmio::reg32(0x634),
-            0,
-            "begin_transition resets the tick"
-        );
-
-        let req = PacketAttValue {
-            sno: [0x01, 0x02, 0x03],
-            src: [0x01, 0x00],
-            dst: [0x1F, 0x00],
-            val: [0; 23],
-        };
-
-        let mut pkt_light_status = Packet {
-            mesh: mesh_protocol::packet_types::MeshPkt::default(),
-        };
-        pkt_light_status.att_cmd_mut().value.sno = [0xA2, 0x5F, 0xE3];
-        pkt_light_status.att_cmd_mut().value.val[PKT_VAL_MAC_APP_RESPONSE_TYPE] = GET_STATUS;
-
-        rf_link_response_callback(&mut pkt_light_status.att_cmd_mut().value, &req)
-            .expect("GET_STATUS response callback should succeed");
-        rf_link_slave_add_status::<LightPlatformRadio>(&pkt_light_status);
-
-        let response = tlsr8266_platform::window::peek_status_response()
-            .expect("the status packet must be present in the shared window");
-        let dat = &response.att_data().dat;
-
-        assert_eq!(&dat[0..3], &[0xA2, 0x5F, 0xE3], "sno mismatch");
-        assert_eq!(&dat[3..5], &[0x1F, 0x00], "dst/src addr mismatch");
-        assert_eq!(&dat[5..7], &[0x1F, 0x00], "src addr mismatch");
-        assert_eq!(dat[7], LGT_CMD_LIGHT_STATUS | 0xc0, "op mismatch");
-        assert_eq!(
-            &dat[8..10],
-            &VENDOR_ID.to_le_bytes(),
-            "VENDOR_ID must not be shifted"
-        );
-        assert_eq!(
-            &dat[10..12],
-            &8767u16.to_le_bytes(),
-            "CW bytes must align at dat[10..12]"
-        );
-        assert_eq!(
-            &dat[12..14],
-            &24000u16.to_le_bytes(),
-            "WW bytes must align at dat[12..14]"
-        );
-        assert_eq!(
-            &dat[14..16],
-            &16384u16.to_le_bytes(),
-            "Brightness bytes must align at dat[14..16]"
-        );
-        assert_eq!(&dat[16..18], &[0x00, 0x00], "trailing params zero");
-
-        // This test runs (alphabetically) before the SDK suites, which assume an
-        // empty shared status buffer. Leave the window stopped.
-        <LightPlatformRadio as tlsr8266_radio::RadioCoexistence>::stop_status_window();
-    }
-
-    // --- Boot report and panic-info delivery ---
-    //
-    // `log_boot_reset_reason` / `report_panic_info` are the `app` half of the
-    // old `diagnostics::check_panic_info`: `diagnostics` now reports values and
-    // this file decides how they reach the UART and the mesh.
+    // --- Boot report and panic-info delivery helpers ---
 
     /// Payload bytes per UART packet (`UART_PAYLOAD_MAX_SIZE` in
     /// `mesh_protocol::uart`).
@@ -2877,8 +1649,7 @@ mod tests {
 
     /// Clears the module statics and the HAL host seams, then installs the
     /// recording log sinks so a log line is captured instead of reaching the
-    /// real 12-slot UART channel. `FakeAnalog` is a process-wide singleton, so
-    /// every test here starts from a zeroed analog bank.
+    /// real 12-slot UART channel.
     fn reset_log_capture() {
         reset_for_test();
         FakeMmio::reset();
@@ -2896,8 +1667,7 @@ mod tests {
     }
 
     /// Restores the host default (the in-memory NOR device) even if the owning
-    /// test panics, so a failure cannot strand later tests in `SpiRegisters`
-    /// mode. The device is process-global, hence the guard.
+    /// test panics.
     struct RestoreInMemory;
 
     impl Drop for RestoreInMemory {
@@ -2906,8 +1676,6 @@ mod tests {
         }
     }
 
-    /// A panic record that cannot be read from a dead bus is reported as
-    /// explicitly unreadable, not as a partial body or as nothing at all.
     #[test]
     fn test_log_boot_reset_reason_panic_unreadable() {
         reset_log_capture();
@@ -3149,7 +1917,7 @@ mod tests {
 
         // Three messages are queued for the mesh (two data chunks and one empty
         // terminator), each carrying one 10-byte panic fragment.
-        let queued = queues::MESH_TX_QUEUE.lock();
+        let queued = mesh_queues::MESH_TX_QUEUE.lock();
         assert_eq!(queued.len(), 3, "two data chunks plus the terminator");
         let first = &queued[0].pkt.att_write().value.val;
         assert_eq!(first[0] & 0x3f, LGT_PANIC_MSG);

@@ -187,9 +187,6 @@ mod tests {
         fake_clock::reset();
         FakeFlash::reset();
         engine::reset_for_test();
-        // Start from the radio's host-build defaults, so a recording hook
-        // installed by an earlier test cannot leak into this one.
-        tlsr8266_radio::callbacks::reset_for_test();
         tlsr8266_platform::reset_radio_state_for_test();
         tlsr8266_radio::queues::reset_for_test();
         crate::light::transitions::reset_for_test();

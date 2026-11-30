@@ -14,23 +14,24 @@ use tlsr8266_platform::api::{
 use crate::light::device_status_update;
 use crate::light::effects::{config_led_event, LED_EVENT_FLASH_1HZ_4S, LED_EVENT_FLASH_2HZ_2S};
 use tlsr8266_hal::pm::blink_ota_led_ok;
-use tlsr8266_radio::mesh_ll::node_status::mesh_node_table_init;
 
 /// React to one platform event.
 ///
-/// `GroupChanged` and `AddressAssigned` both queue the 1 Hz / 4 s flash. That is
-/// deliberately idempotent: the radio's own `add_device_address` also emits
-/// `EVENT_DEVICE_ADDR_CHANGED`, which `app::rf_link_light_event_callback` turns
-/// into the same event code, and `config_led_event` only stores one pending code
-/// at a time. The product still raises its own indication so it does not depend
-/// on the radio's emit staying in place.
+/// `GroupChanged` and `AddressAssigned` both queue the 1 Hz / 4 s flash;
+/// `config_led_event` only stores one pending code at a time, so a repeated
+/// indication is idempotent. An address assignment also republishes the lamp
+/// state: the platform rebuilds the node table with a zeroed status parameter,
+/// and the node must not advertise "off" until the next lamp command.
 pub(super) fn on_event(event: PlatformEvent) {
     match event {
-        // A group table edit or a new address both mean the node was
-        // reconfigured: one short flash, the same indication a group edit has
-        // always produced.
-        PlatformEvent::GroupChanged { .. } | PlatformEvent::AddressAssigned { .. } => {
-            config_led_event(LED_EVENT_FLASH_1HZ_4S)
+        // A group table edit means the node was reconfigured: one short flash,
+        // the same indication a group edit has always produced.
+        PlatformEvent::GroupChanged { .. } => config_led_event(LED_EVENT_FLASH_1HZ_4S),
+        // The platform already re-initialised the table for the new address;
+        // publish the live on/off byte before the indication.
+        PlatformEvent::AddressAssigned { .. } => {
+            device_status_update();
+            config_led_event(LED_EVENT_FLASH_1HZ_4S);
         }
         PlatformEvent::Pairing(event) => on_pairing_event(event),
         // The lifecycle events carry no indication of their own yet.
@@ -48,7 +49,7 @@ fn on_pairing_event(event: PairingEvent) {
         PairingEvent::CredentialsChanged(CredentialChange::Provisioned) => {
             // The old network's nodes are gone: rebuild the table, republish and
             // flash the indicator.
-            mesh_node_table_init();
+            tlsr8266_platform::mesh::node::init_table();
             device_status_update();
             config_led_event(LED_EVENT_FLASH_1HZ_4S);
         }
@@ -136,11 +137,11 @@ mod tests {
             .collect()
     }
 
-    /// The product handler is the only writer here: the radio's
-    /// `rf_link_light_event_callback` is never driven in this test, so a
-    /// pending event can only have come from `LightPlatform::on_event`. The
-    /// group id is non-zero and not a compiled-in default, so the indication
-    /// cannot be attributed to a pre-set or re-derived value.
+    /// The product handler is the only writer here: nothing else drives the
+    /// light event seam in this test, so a pending event can only have come
+    /// from `LightPlatform::on_event`. The group id is non-zero and not a
+    /// compiled-in default, so the indication cannot be attributed to a
+    /// pre-set or re-derived value.
     #[test]
     fn group_changed_flashes_the_indicator() {
         crate::light::effects::reset_for_test();
@@ -181,6 +182,47 @@ mod tests {
             LED_EVENT_FLASH_1HZ_4S,
             "the product handler queues the short flash"
         );
+    }
+
+    /// The platform rebuilds the node table for the new address with a zeroed
+    /// status parameter. An on lamp must republish its live state on the
+    /// assignment event, or it advertises "off" until the next lamp command.
+    #[test]
+    fn address_assigned_republishes_the_live_lamp_state() {
+        use tlsr8266_platform::mesh::addressing;
+
+        reset_fakes();
+        crate::light::effects::reset_for_test();
+        crate::light::transitions::reset_for_test();
+        addressing::reset_for_test();
+        addressing::set_device_address(0x1234);
+        tlsr8266_platform::mesh::node::reset_for_test();
+        tlsr8266_platform::mesh::node::init_table();
+
+        // The lamp is on; the rebuilt table still carries the zeroed parameters
+        // the platform wrote, which is the state the node would advertise.
+        crate::light::transitions::light_onoff_hw(true);
+        {
+            let table = tlsr8266_platform::mesh::node::MESH_NODE_ST.lock();
+            assert_eq!(
+                table[0].val.par,
+                [0, 0],
+                "precondition: init_table leaves the status parameters zeroed"
+            );
+        }
+
+        crate::light::set_status_update_hook(tlsr8266_platform::mesh::node::update_local_status);
+        LightPlatform::on_event(PlatformEvent::AddressAssigned { addr: 0x1234 });
+
+        {
+            let table = tlsr8266_platform::mesh::node::MESH_NODE_ST.lock();
+            assert_eq!(
+                table[0].val.par,
+                [1, 0xff],
+                "an on lamp must advertise its live on/off byte"
+            );
+        }
+        crate::light::clear_status_update_hook();
     }
 
     /// The payload is dispatched verbatim: a non-zero `addr` and a non-default

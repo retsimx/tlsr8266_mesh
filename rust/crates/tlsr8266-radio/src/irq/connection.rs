@@ -18,21 +18,16 @@ use crate::ble::connection::{
     BLE_PERIPHERAL_PREVIOUS_CONNECTION_INTERVAL, BLE_PERIPHERAL_TIMING_UPDATE_TIMESTAMP,
     BLE_PERIPHERAL_TIMING_UPDATE_TIMESTAMP2_FLAG, BLE_PERIPHERAL_TIMING_UPDATE_TIMESTAMP2_OK_TIME,
     BRIDGE_COMMAND_TIMESTAMP, BRIDGE_SEQUENCE_NUMBER, GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP,
-    NEED_UPDATE_CONNECT_PARA, SLAVE_CONNECTED_TICK, SLAVE_DATA_VALID, SLAVE_LINK_INTERVAL,
-    SLAVE_NEXT_CONNECT_TICK, SLAVE_WINDOW_SIZE, SLAVE_WINDOW_SIZE_UPDATE,
-};
-use crate::ble::status::{
-    rf_link_slave_read_status_stop, tx_packet_bridge, DEVICE_STATUS_READ_BUSY_TIMESTAMP,
-    SLAVE_READ_STATUS_BUSY,
+    NEED_UPDATE_CONNECT_PARA, SLAVE_CONNECTED_TICK, SLAVE_LINK_INTERVAL, SLAVE_NEXT_CONNECT_TICK,
+    SLAVE_WINDOW_SIZE, SLAVE_WINDOW_SIZE_UPDATE,
 };
 use crate::coex::{ConnectionPlan, ConnectionSlot, LinkEvent, RadioCoexistence};
-use crate::mesh_ll::node_status::{mesh_node_flush_status, mesh_report_status_enable};
 use crate::mesh_ll::packet_processing::{is_add_packet_buf_ready, rf_link_add_tx_packet};
 use crate::rf::drv_8266::*;
 use crate::rf::drv_8266::{CURRENT_RF_STATE, PKT_INIT};
-use crate::types::{BlePeripheralLinkState, RfOperationState, SLAVE_READ_STATUS_BUSY_TIMEOUT};
+use crate::types::{BlePeripheralLinkState, RfOperationState};
 use tlsr8266_hal::common::sync::SimplifyLS;
-use tlsr8266_hal::mcu::clock::CLOCK_SYS_CLOCK_1US;
+use tlsr8266_hal::mcu::clock::{sleep_us, CLOCK_SYS_CLOCK_1US};
 use tlsr8266_pac::*;
 
 /// Handles BLE connection parameter and timing updates for the slave device.
@@ -149,24 +144,15 @@ pub fn cleanup_ble_disconnection<C: RadioCoexistence>() {
     // Clear connection and pairing state flags
     BLE_PERIPHERAL_CONNECTION_ACTIVE.set(false);
 
-    // Handle security-specific cleanup
-    if !C::security_enabled() {
-        // Security disabled: simply disable mesh status reporting
-        mesh_report_status_enable(false);
-    } else {
-        // Security enabled: additional cleanup required
+    // Handle security-specific cleanup. The platform's connection reset also
+    // disables node reporting and stops any status read it owns.
+    if C::security_enabled() {
         BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(0); // Clear first connection timestamp
-        mesh_report_status_enable(false); // Disable mesh status reporting
     }
 
-    // Stop any ongoing status read operations
-    if SLAVE_READ_STATUS_BUSY.get() != 0 {
-        rf_link_slave_read_status_stop::<C>();
-    }
-
-    // Clear the data validity flag, then let the security owner clear the
-    // login and, when pairing was left half-done, reload the stored keys.
-    SLAVE_DATA_VALID.set(0);
+    // Let the security owner clear the login and, when pairing was left
+    // half-done, reload the stored keys. It also clears the platform's bridge
+    // countdown and status window.
     C::on_connection_reset();
 
     // Configure the RF TX wait/settle timing low byte based on the SYSTEM CLOCK
@@ -238,22 +224,6 @@ fn check_connection_supervision_timeout<C: RadioCoexistence>() -> bool {
     false
 }
 
-/// Handles timeouts for status read operations.
-///
-/// If a status read operation has been running too long, this function stops it
-/// to prevent the system from hanging. Uses SLAVE_READ_STATUS_BUSY_TIMEOUT to
-/// determine the maximum allowed duration.
-fn handle_status_read_timeout<C: RadioCoexistence>() {
-    // Handle status read operation timeout
-    // If a status read operation has been running too long, stop it to prevent hanging
-    if SLAVE_READ_STATUS_BUSY.get() != 0
-        && SLAVE_READ_STATUS_BUSY_TIMEOUT * CLOCK_SYS_CLOCK_1US * 1000
-            < read_reg_system_tick() - DEVICE_STATUS_READ_BUSY_TIMESTAMP.get()
-    {
-        rf_link_slave_read_status_stop::<C>();
-    }
-}
-
 /// Handles bridge packet transmission based on connection conditions.
 ///
 /// This function manages the transmission of bridge packets under specific conditions:
@@ -278,23 +248,31 @@ fn handle_bridge_operations<C: RadioCoexistence>() {
     }
 }
 
-/// Processes mesh operations including status reads, pairing, and status reporting.
+/// Reconfigure the radio for the connected bridge slot and hand the slot to the
+/// platform.
 ///
-/// This function handles various mesh-related operations:
-/// - Processing queued status response packets
-/// - Handling pairing operations when buffers are available
-/// - Flushing pending mesh node status updates
-/// - Generating and sending mesh status reports via BLE and UART
+/// The RF shutdown, the 100 µs settle and the mesh access code are radio
+/// transport work. The online-status cadence and the bridge command countdown
+/// are platform policy; the radio only supplies the slot timestamp.
+fn tx_packet_bridge<C: RadioCoexistence>() {
+    // Disable RF transmit/receive operations for hardware reconfiguration
+    rf_set_tx_rx_off();
+
+    // Wait for hardware stabilization (100µs settling time)
+    sleep_us(100);
+
+    // Configure RF hardware for mesh network operation
+    rf_set_ble_access_code(C::access_code());
+    rf_set_ble_crc_adv();
+
+    C::on_bridge_tx(BRIDGE_COMMAND_TIMESTAMP.get());
+}
+
+/// Processes mesh operations: the pairing reply and platform-owned status work.
+///
+/// Every status packet (status-window response or node report) is built by the
+/// platform; the radio drains at most what the TX FIFO has room for.
 fn process_mesh_operations<C: RadioCoexistence>() {
-    use crate::facade::radio_config;
-    use mesh_protocol::mesh_types::MESH_NODE_ST_VAL_LEN;
-    use mesh_protocol::packet_types::{Packet, PacketAttCmd, PacketAttValue, PacketL2capHead};
-
-    // Process any pending status read operations
-    if SLAVE_READ_STATUS_BUSY.get() != 0 {
-        process_queued_status_responses::<C>();
-    }
-
     // Handle pairing operations if transmission buffer is available
     if is_add_packet_buf_ready() {
         if let Some(deferred) = C::poll_deferred_att() {
@@ -302,73 +280,12 @@ fn process_mesh_operations<C: RadioCoexistence>() {
         }
     }
 
-    // Flush any pending mesh node status updates
-    mesh_node_flush_status();
-
-    // Generate and send mesh status reports over BLE.
-    // UART reporting is handled directly at the source of status changes
-    // (mesh_node_update_status, mesh_node_flush_status, ll_device_status_update).
-    let mut data = [0u8; 20];
-
-    // Collect mesh node status data (limit based on available space)
-    let count = super::mesh::mesh_node_report_status(&mut data, 10 / MESH_NODE_ST_VAL_LEN);
-
-    if count != 0 {
-        // BLE path: send status notification to the connected central.
-        if is_add_packet_buf_ready() {
-            let vendor_id = radio_config().vendor_id;
-            // Create BLE ATT packet for mesh status reporting
-            let mut pkt = Packet {
-                att_cmd: PacketAttCmd {
-                    head: PacketL2capHead {
-                        dma_len: 0x1D,   // DMA length
-                        _type: 2,        // L2CAP packet type
-                        rf_len: 0x1B,    // RF payload length
-                        l2cap_len: 0x17, // L2CAP payload length
-                        chan_id: 4,      // ATT channel ID
-                    },
-                    opcode: 0x1B, // ATT Write Without Response
-                    handle: 0x12, // ATT handle for mesh data
-                    handle1: 0,
-                    value: PacketAttValue {
-                        sno: [0; 3], // Sequence number
-                        src: [0; 2], // Source address
-                        dst: [0; 2], // Destination address
-                        // Initialize with mesh status header: [0xdc, vendor_id_low, vendor_id_high, ...]
-                        val: [
-                            0xdc,
-                            vendor_id as u8,
-                            (vendor_id >> 8) as u8,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                        ],
-                    },
-                },
-            };
-
-            // Copy the collected mesh status data into the packet payload
-            pkt.att_cmd_mut().value.val[3..].copy_from_slice(&data);
-
-            // Add the packet to the BLE transmission queue
-            let _ = rf_link_add_tx_packet::<C>(&pkt);
+    // Drain the platform's status notifications without overfilling the FIFO.
+    while is_add_packet_buf_ready() {
+        if let Some(pkt) = C::poll_status_notification() {
+            let _ = rf_link_add_tx_packet::<C>(&pkt.packet);
+        } else {
+            break;
         }
     }
 }
@@ -467,8 +384,8 @@ pub fn handle_ble_connected_state<C: RadioCoexistence>() {
         return;
     }
 
-    // 3. Handle status read operation timeouts
-    handle_status_read_timeout::<C>();
+    // 3. Let the platform own its status-read timeout.
+    C::service_status_timeout(read_reg_system_tick());
 
     // 4. Hand the slot to the coexistence implementation. It may have serviced
     // the whole event itself (`SkipToNextEvent`), or latched a reboot
@@ -502,43 +419,14 @@ pub fn handle_ble_connected_state<C: RadioCoexistence>() {
     schedule_next_connection_event();
 }
 
-/// Processes queued status response packets and sends them to the master.
-///
-/// This function manages a circular buffer of response packets that need to be sent
-/// to the BLE master. It's typically used during status read operations where the
-/// master has requested device status information.
-///
-/// ## Buffer Management:
-/// - Uses a circular buffer with read and write pointers
-/// - Processes packets in FIFO order
-/// - Stops processing if transmission buffer is full
-///
-/// ## Flow Control:
-/// - Only sends packets when the TX buffer has space available
-/// - Prevents buffer overflow by checking `rf_link_add_tx_packet` return value
-/// - Maintains read pointer consistency for reliable packet delivery
-pub fn process_queued_status_responses<C: RadioCoexistence>() {
-    while let Some(packet) = C::peek_status_response() {
-        // Copy the packet under C's window lock, then release it before TX I/O.
-        if rf_link_add_tx_packet::<C>(&packet).is_err() {
-            return;
-        }
-        C::advance_status_response();
-    }
-}
-
 #[cfg(test)]
 #[coverage(off)]
 mod tests {
     use super::*;
-    use crate::ble::status::DEVICE_STATUS_READ_UNICAST_MODE;
     use crate::coex::STUB_ACCESS_CODE;
     use crate::coex::STUB_LOGGED_IN;
     use crate::coex::STUB_SECURITY_ON;
     use crate::coex::{TestSecurityCall, STUB_PAIRING_UNSETTLED};
-    use crate::mesh_ll::node_status::{
-        MESH_NODE_MASK, MESH_NODE_MAX, MESH_NODE_REPORT_ENABLE, MESH_NODE_ST,
-    };
     use crate::rf::drv_8266::FLASH_CONFIGURATION_INDEX;
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
     use tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog;
@@ -617,18 +505,8 @@ mod tests {
         STUB_PAIRING_UNSETTLED.set(false);
         FLASH_CONFIGURATION_INDEX.set(0);
 
-        // Status-read bookkeeping, so "stop was called" is observable through the
-        // parameters `rf_link_slave_read_status_stop` re-initialises.
-        SLAVE_READ_STATUS_BUSY.set(0);
-        DEVICE_STATUS_READ_UNICAST_MODE.set(false);
         crate::coex::TestRadioCoexistence::set_read_pointer(0);
         crate::coex::TestRadioCoexistence::set_write_pointer(0);
-
-        // Mesh status reporting off, table and mask blank.
-        MESH_NODE_REPORT_ENABLE.set(false);
-        MESH_NODE_MAX.set(0);
-        MESH_NODE_MASK.lock().iter_mut().for_each(|m| *m = 0);
-        MESH_NODE_ST.lock().iter_mut().for_each(|n| n.miss = 0);
 
         // Reset channel map to known state and seed the packet-init copy so a
         // "not rebuilt" assertion has something to compare against.
@@ -642,10 +520,10 @@ mod tests {
         // pass-through plan so the connected-state handler runs its full body.
         crate::coex::TestRadioCoexistence::reset();
 
-        // Reset the shared queues (this also drains MESH_TX_QUEUE and
-        // MESH_RX_CHANNEL) so each test starts from a known-clean transport
-        // state. The UART statics belong to the firmware's fixture, not to this
-        // crate, so they are deliberately not touched here.
+        // Reset the radio-owned transport queue so each test starts from a
+        // known-clean state. The mesh RX/TX queues and the UART statics belong
+        // to the platform and the firmware fixture now, not to this crate, so
+        // they are deliberately not touched here.
         crate::queues::reset_for_test();
     }
 
@@ -1210,15 +1088,10 @@ mod tests {
 
         // Reset pairing state
         STUB_PAIRING_UNSETTLED.set(false);
-        SLAVE_DATA_VALID.set(1);
 
         // Reset connection parameter state
         GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP.set(0x87654321);
         NEED_UPDATE_CONNECT_PARA.set(true);
-
-        // Mesh status reporting starts enabled so `mesh_report_status_enable(false)`
-        // has an observable effect.
-        MESH_NODE_REPORT_ENABLE.set(true);
     }
 
     /// Tests basic disconnection cleanup operations.
@@ -1310,10 +1183,13 @@ mod tests {
         // Execute cleanup
         cleanup_ble_disconnection::<crate::coex::TestRadioCoexistence>();
 
-        // Verify mesh status reporting is disabled
-        assert!(
-            !MESH_NODE_REPORT_ENABLE.get(),
-            "mesh status reporting must be disabled on disconnect"
+        // Verify the platform was told to reset the connection.
+        assert_eq!(
+            crate::coex::TestRadioCoexistence::security_calls(
+                crate::coex::TestSecurityCall::ConnectionReset
+            ),
+            1,
+            "the platform connection reset must run exactly once"
         );
 
         // Verify first connection timestamp is NOT cleared (security disabled path)
@@ -1353,80 +1229,16 @@ mod tests {
             "Pair login should be cleared in security enabled mode"
         );
 
-        // Verify mesh status reporting is disabled
-        assert!(
-            !MESH_NODE_REPORT_ENABLE.get(),
-            "mesh status reporting must be disabled on disconnect"
-        );
-    }
-
-    /// Tests status read operation cleanup.
-    ///
-    /// When a status read operation is in progress (SLAVE_READ_STATUS_BUSY != 0),
-    /// cleanup should call rf_link_slave_read_status_stop to terminate it.
-    #[test]
-    fn test_cleanup_status_read_operation_stop() {
-        reset_cleanup_state();
-
-        // Setup: Status read operation in progress
-        SLAVE_READ_STATUS_BUSY.set(5); // Non-zero indicates operation is busy
-        DEVICE_STATUS_READ_UNICAST_MODE.set(true);
-
-        // Execute cleanup
-        cleanup_ble_disconnection::<crate::coex::TestRadioCoexistence>();
-
-        // The real stop handler clears the busy flag, drops unicast mode and
-        // re-initialises the status parameters.
+        // Verify the platform was told to reset the connection.
         assert_eq!(
-            SLAVE_READ_STATUS_BUSY.get(),
-            0,
-            "status read operation must be stopped"
-        );
-        assert!(
-            !DEVICE_STATUS_READ_UNICAST_MODE.get(),
-            "unicast status mode must be disabled by the stop handler"
-        );
-    }
-
-    /// Tests that status read cleanup is skipped when not needed.
-    ///
-    /// When no status read operation is in progress (SLAVE_READ_STATUS_BUSY == 0),
-    /// rf_link_slave_read_status_stop should not be called.
-    #[test]
-    fn test_cleanup_no_status_read_operation() {
-        reset_cleanup_state();
-
-        // Setup: No status read operation in progress, but the state the stop
-        // handler owns is non-default: if it ran, these would be cleared.
-        SLAVE_READ_STATUS_BUSY.set(0);
-        DEVICE_STATUS_READ_UNICAST_MODE.set(true);
-        crate::coex::TestRadioCoexistence::set_read_pointer(2);
-        crate::coex::TestRadioCoexistence::set_write_pointer(3);
-
-        // Execute cleanup
-        cleanup_ble_disconnection::<crate::coex::TestRadioCoexistence>();
-
-        // Verify status read stop is NOT called
-        assert!(
-            DEVICE_STATUS_READ_UNICAST_MODE.get(),
-            "the stop handler must not run when no status read is busy"
-        );
-        assert_eq!(
-            (
-                crate::coex::TestRadioCoexistence::read_pointer(),
-                crate::coex::TestRadioCoexistence::write_pointer()
+            crate::coex::TestRadioCoexistence::security_calls(
+                crate::coex::TestSecurityCall::ConnectionReset
             ),
-            (2, 3),
-            "the stop handler's parameter re-init must not run"
+            1,
+            "the platform connection reset must run exactly once"
         );
     }
 
-    /// Tests pairing state management for already paired device.
-    ///
-    /// When device is already paired (PairSetted), cleanup should:
-    /// - Clear data validity flag
-    /// - Not reload the stored credentials
-    /// - Not change pairing state
     #[test]
     fn test_cleanup_pairing_already_paired() {
         reset_cleanup_state();
@@ -1434,16 +1246,16 @@ mod tests {
         // Setup: Device already paired. The stub counts the credential reloads,
         // so an unexpected load is visible.
         STUB_PAIRING_UNSETTLED.set(false);
-        SLAVE_DATA_VALID.set(123);
 
         // Execute cleanup
         cleanup_ble_disconnection::<crate::coex::TestRadioCoexistence>();
 
-        // Verify data validity is cleared
         assert_eq!(
-            SLAVE_DATA_VALID.get(),
-            0,
-            "Data validity should be cleared for paired device"
+            crate::coex::TestRadioCoexistence::security_calls(
+                crate::coex::TestSecurityCall::ConnectionReset
+            ),
+            1,
+            "the platform reset must clear its bridge countdown"
         );
 
         // Verify pairing state remains unchanged
@@ -1472,16 +1284,16 @@ mod tests {
 
         // Setup: Device not paired.
         STUB_PAIRING_UNSETTLED.set(true); // Not PairSetted
-        SLAVE_DATA_VALID.set(456);
 
         // Execute cleanup
         cleanup_ble_disconnection::<crate::coex::TestRadioCoexistence>();
 
-        // Verify data validity is cleared
         assert_eq!(
-            SLAVE_DATA_VALID.get(),
-            0,
-            "Data validity should be cleared for unpaired device"
+            crate::coex::TestRadioCoexistence::security_calls(
+                crate::coex::TestSecurityCall::ConnectionReset
+            ),
+            1,
+            "the platform reset must clear its bridge countdown"
         );
 
         // Verify the credentials were reloaded on the first disconnect
@@ -1568,8 +1380,6 @@ mod tests {
         STUB_LOGGED_IN.set(true);
         GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP.set(0x87654321);
         NEED_UPDATE_CONNECT_PARA.set(true);
-        SLAVE_DATA_VALID.set(789);
-
         // Execute cleanup
         cleanup_ble_disconnection::<crate::coex::TestRadioCoexistence>();
 
@@ -1588,7 +1398,6 @@ mod tests {
             !NEED_UPDATE_CONNECT_PARA.get(),
             "Connection parameter update flag should be false"
         );
-        assert_eq!(SLAVE_DATA_VALID.get(), 0, "Data validity should be cleared");
         assert_eq!(
             *CURRENT_RF_STATE.lock(),
             RfOperationState::Advertising,
@@ -1636,37 +1445,13 @@ mod tests {
             "Pairing state should be set to PairSetted after loading"
         );
 
-        // Verify mesh status reporting is disabled
-        assert!(
-            !MESH_NODE_REPORT_ENABLE.get(),
-            "mesh status reporting must be disabled on disconnect"
-        );
-    }
-
-    /// Tests edge case with multiple status read operations.
-    ///
-    /// Tests behavior when SLAVE_READ_STATUS_BUSY has an unusual value
-    /// to ensure robustness of the cleanup logic.
-    #[test]
-    fn test_cleanup_edge_case_multiple_status_operations() {
-        reset_cleanup_state();
-
-        // Setup: Unusual status read busy value
-        SLAVE_READ_STATUS_BUSY.set(255); // Max value
-        DEVICE_STATUS_READ_UNICAST_MODE.set(true);
-
-        // Execute cleanup
-        cleanup_ble_disconnection::<crate::coex::TestRadioCoexistence>();
-
-        // Verify status read stop is called regardless of specific value
+        // Verify the platform was told to reset the connection.
         assert_eq!(
-            SLAVE_READ_STATUS_BUSY.get(),
-            0,
-            "any non-zero busy value must trigger the stop handler"
-        );
-        assert!(
-            !DEVICE_STATUS_READ_UNICAST_MODE.get(),
-            "the stop handler must run for any non-zero busy value"
+            crate::coex::TestRadioCoexistence::security_calls(
+                crate::coex::TestSecurityCall::ConnectionReset
+            ),
+            1,
+            "the platform connection reset must run exactly once"
         );
     }
 
@@ -1688,7 +1473,6 @@ mod tests {
         // Capture state after first cleanup
         let connection_active_after = BLE_PERIPHERAL_CONNECTION_ACTIVE.get();
         let pair_login_after = STUB_LOGGED_IN.get();
-        let data_valid_after = SLAVE_DATA_VALID.get();
         let pair_flag_after = STUB_PAIRING_UNSETTLED.get();
 
         // Execute cleanup second time
@@ -1704,11 +1488,6 @@ mod tests {
             STUB_LOGGED_IN.get(),
             pair_login_after,
             "Pair login should remain stable"
-        );
-        assert_eq!(
-            SLAVE_DATA_VALID.get(),
-            data_valid_after,
-            "Data validity should remain stable"
         );
         assert_eq!(
             STUB_PAIRING_UNSETTLED.get(),
@@ -1733,10 +1512,6 @@ mod tests {
                 2
             ],
             "each cleanup must reset the DMA TX read pointer"
-        );
-        assert!(
-            !MESH_NODE_REPORT_ENABLE.get(),
-            "each cleanup must disable mesh status reporting"
         );
 
         // Verify the reload ran only on the first call: the first call settles
@@ -1944,65 +1719,7 @@ mod tests {
     ///
     /// Verifies that handle_status_read_timeout correctly:
     /// - Only acts when status read is busy
-    /// - Calculates timeout based on SLAVE_READ_STATUS_BUSY_TIMEOUT
     /// - Calls rf_link_slave_read_status_stop when timeout occurs
-    #[test]
-    fn test_handle_status_read_timeout_no_operation() {
-        reset_global_state();
-
-        fake_clock::set_ticks(10000);
-
-        // Setup: No status read operation in progress, but the state the stop
-        // handler owns is non-default so an unexpected stop is visible.
-        SLAVE_READ_STATUS_BUSY.set(0);
-        DEVICE_STATUS_READ_UNICAST_MODE.set(true);
-
-        // Execute function
-        handle_status_read_timeout::<crate::coex::TestRadioCoexistence>();
-
-        // Verify no action taken when no operation is busy
-        assert!(
-            DEVICE_STATUS_READ_UNICAST_MODE.get(),
-            "the stop handler must not run without a busy status read"
-        );
-    }
-
-    #[test]
-    fn test_handle_status_read_timeout_with_timeout() {
-        reset_global_state();
-
-        // Setup: Status read operation in progress and timed out
-        // Logic: SLAVE_READ_STATUS_BUSY_TIMEOUT * CLOCK_SYS_CLOCK_1US * 1000 < elapsed_ticks
-        // SLAVE_READ_STATUS_BUSY_TIMEOUT = 25000 (from light.rs constant)
-        // With CLOCK_SYS_CLOCK_1US = 32: 25000 * 32 * 1000 = 800,000,000
-        // Need elapsed > 800,000,000, so start_time = 10000, current = 800,100,000
-        SLAVE_READ_STATUS_BUSY.set(5); // Operation in progress
-        DEVICE_STATUS_READ_BUSY_TIMESTAMP.set(10000); // Started long ago
-        DEVICE_STATUS_READ_UNICAST_MODE.set(true);
-
-        fake_clock::set_ticks(800_100_000); // Large enough to exceed timeout
-
-        // Execute function
-        handle_status_read_timeout::<crate::coex::TestRadioCoexistence>();
-
-        // Verify timeout handling through the real stop handler's effects.
-        assert_eq!(
-            SLAVE_READ_STATUS_BUSY.get(),
-            0,
-            "timed-out status read must be stopped"
-        );
-        assert!(
-            !DEVICE_STATUS_READ_UNICAST_MODE.get(),
-            "the stop handler must disable unicast status mode"
-        );
-    }
-
-    /// Tests bridge operations handling.
-    ///
-    /// Verifies that handle_bridge_operations correctly:
-    /// - Sets bridge command timeout
-    /// - Conditionally transmits bridge packets based on connection state
-    /// - Respects timing constraints for transmission
     #[test]
     fn test_handle_bridge_operations_transmission_allowed() {
         reset_global_state();
@@ -2069,51 +1786,6 @@ mod tests {
         );
     }
 
-    /// Tests mesh operations processing.
-    ///
-    /// This is a complex function that handles multiple operations.
-    /// We'll test the key decision points and integrations.
-    #[test]
-    fn test_process_mesh_operations_status_processing() {
-        reset_global_state();
-
-        // A status read is in progress with one response queued: the real
-        // processing loop must hand it to the DMA queue and advance the read
-        // pointer.
-        SLAVE_READ_STATUS_BUSY.set(5);
-        crate::coex::TestRadioCoexistence::set_read_pointer(0);
-        crate::coex::TestRadioCoexistence::set_write_pointer(1);
-
-        // The mesh sweep only runs once per MESH_STATUS_SWEEP_MS: park the fake
-        // clock far past any timestamp an earlier test can have left behind.
-        fake_clock::set_ticks(0xffff_0000);
-
-        // Seed one online remote so the sweep has something to age.
-        MESH_NODE_MAX.set(2);
-        {
-            let mut st = MESH_NODE_ST.lock();
-            st[1].miss = 1;
-        }
-
-        // Execute function
-        process_mesh_operations::<crate::coex::TestRadioCoexistence>();
-
-        // Verify status processing ran (it consumed the queued response)
-        assert_eq!(
-            crate::coex::TestRadioCoexistence::read_pointer(),
-            1,
-            "the queued status response must be sent"
-        );
-
-        // Verify the real mesh sweep ran: the online remote was aged by one
-        // sweep (offline deadline for a 2-node mesh is 6 sweeps).
-        assert_eq!(
-            MESH_NODE_ST.lock()[1].miss,
-            2,
-            "mesh_node_flush_status must age online remotes by one sweep"
-        );
-    }
-
     /// No deferred ATT packet owed by the platform: the TX push is skipped.
     #[test]
     fn test_process_mesh_operations_no_deferred_att_does_not_panic() {
@@ -2125,7 +1797,6 @@ mod tests {
         FakeMmio::set_reg8(REG_DMA_TX_WPTR, 0);
         crate::coex::TestRadioCoexistence::set_deferred_att_for_test(None);
 
-        SLAVE_READ_STATUS_BUSY.set(0);
         process_mesh_operations::<crate::coex::TestRadioCoexistence>();
 
         assert_eq!(
@@ -2143,7 +1814,6 @@ mod tests {
         reset_global_state();
         FakeMmio::set_reg8(REG_DMA_TX_RPTR, 0);
         FakeMmio::set_reg8(REG_DMA_TX_WPTR, 0);
-        SLAVE_READ_STATUS_BUSY.set(0);
 
         let reply = Packet {
             att_read_rsp: PacketAttReadRsp {
@@ -2173,68 +1843,6 @@ mod tests {
         FakeMmio::set_reg8(REG_DMA_TX_WPTR, 0);
         process_mesh_operations::<crate::coex::TestRadioCoexistence>();
         assert_eq!(dma_tx_fifo_writes(), 0);
-    }
-
-    /// Tests that the BLE and UART status reporting paths are fully independent.
-    ///
-    /// When BLE TX buffer is not ready, process_mesh_operations should not send
-    /// any BLE packets. UART reporting is handled at the source of status changes,
-    /// not in process_mesh_operations.
-    #[test]
-    fn test_process_mesh_operations_no_ble_when_tx_not_ready() {
-        reset_global_state();
-
-        // BLE TX buffer is NOT ready: three of the eight DMA slots are in use.
-        FakeMmio::set_reg8(REG_DMA_TX_RPTR, 2);
-        FakeMmio::set_reg8(REG_DMA_TX_WPTR, 5);
-
-        // A node is due for reporting, so the only reason no packet goes out is
-        // the full TX buffer.
-        MESH_NODE_MAX.set(1);
-        MESH_NODE_REPORT_ENABLE.set(true);
-        MESH_NODE_MASK.lock()[0] = 1;
-
-        SLAVE_READ_STATUS_BUSY.set(0);
-        process_mesh_operations::<crate::coex::TestRadioCoexistence>();
-
-        // BLE should not have been called (TX buffer not ready)
-        assert_eq!(
-            dma_tx_fifo_writes(),
-            0,
-            "no packet may be registered with the DMA engine while the TX buffer is full"
-        );
-    }
-
-    /// Tests that BLE status is sent when TX buffer is ready.
-    /// UART reporting is handled at the source of status changes, not here.
-    #[test]
-    fn test_process_mesh_operations_ble_fires_when_ready() {
-        reset_global_state();
-
-        // BLE TX buffer is ready (empty).
-        FakeMmio::set_reg8(REG_DMA_TX_RPTR, 0);
-        FakeMmio::set_reg8(REG_DMA_TX_WPTR, 0);
-
-        // One node is due for reporting.
-        MESH_NODE_MAX.set(1);
-        MESH_NODE_REPORT_ENABLE.set(true);
-        MESH_NODE_MASK.lock()[0] = 1;
-
-        SLAVE_READ_STATUS_BUSY.set(0);
-        process_mesh_operations::<crate::coex::TestRadioCoexistence>();
-
-        // BLE should have fired: an empty buffer also gets the one-shot marker
-        // registration, so two FIFO writes are expected.
-        assert_eq!(
-            dma_tx_fifo_writes(),
-            2,
-            "the status report must be registered with the DMA engine"
-        );
-        assert_eq!(
-            MESH_NODE_MASK.lock()[0] & 1,
-            0,
-            "the reported node's mask bit must be consumed"
-        );
     }
 
     /// Tests connection event timing management.
@@ -2562,137 +2170,5 @@ mod tests {
         );
 
         crate::coex::TestRadioCoexistence::reset();
-    }
-
-    // ================================================================================
-    // Tests for process_queued_status_responses function
-    // ================================================================================
-
-    /// Tests processing of queued status responses.
-    ///
-    /// Verifies that process_queued_status_responses correctly:
-    /// - Processes packets in FIFO order
-    /// - Advances read pointer correctly
-    /// - Stops when transmission buffer is full
-    /// - Handles buffer wraparound
-    #[test]
-    fn test_process_queued_status_responses_normal_processing() {
-        reset_global_state();
-
-        // Empty TX buffer: every packet can be queued.
-        FakeMmio::set_reg8(REG_DMA_TX_RPTR, 0);
-        FakeMmio::set_reg8(REG_DMA_TX_WPTR, 0);
-
-        // Setup: Multiple packets queued (start with clean state)
-        crate::coex::TestRadioCoexistence::set_read_pointer(0);
-        crate::coex::TestRadioCoexistence::set_write_pointer(3); // 3 packets queued
-
-        // Execute function
-        process_queued_status_responses::<crate::coex::TestRadioCoexistence>();
-
-        // Verify all packets were processed: three successful queue
-        // registrations, each preceded by the empty-buffer marker because the
-        // fake DMA pointers never advance.
-        assert_eq!(
-            dma_tx_fifo_writes(),
-            6,
-            "three packets must be registered with the DMA engine"
-        );
-
-        // Verify read pointer advanced
-        assert_eq!(
-            crate::coex::TestRadioCoexistence::read_pointer(),
-            3,
-            "Read pointer should advance to match write pointer"
-        );
-    }
-
-    #[test]
-    fn test_process_queued_status_responses_buffer_full() {
-        reset_global_state();
-
-        // Four of the eight DMA slots used: `rf_link_add_tx_packet` rejects.
-        FakeMmio::set_reg8(REG_DMA_TX_RPTR, 3);
-        FakeMmio::set_reg8(REG_DMA_TX_WPTR, 7);
-
-        // Setup: Packets queued (start with clean state)
-        crate::coex::TestRadioCoexistence::set_read_pointer(0);
-        crate::coex::TestRadioCoexistence::set_write_pointer(2); // 2 packets queued
-
-        // Execute function
-        process_queued_status_responses::<crate::coex::TestRadioCoexistence>();
-
-        // Verify only one packet was attempted (stopped on first failure)
-        assert_eq!(
-            dma_tx_fifo_writes(),
-            0,
-            "a full TX buffer must reject the first packet and stop the loop"
-        );
-
-        // Verify read pointer did not advance (packet failed to send)
-        assert_eq!(
-            crate::coex::TestRadioCoexistence::read_pointer(),
-            0,
-            "Read pointer should not advance when transmission fails"
-        );
-    }
-
-    #[test]
-    fn test_process_queued_status_responses_buffer_wraparound() {
-        reset_global_state();
-
-        // Empty TX buffer: every packet can be queued.
-        FakeMmio::set_reg8(REG_DMA_TX_RPTR, 0);
-        FakeMmio::set_reg8(REG_DMA_TX_WPTR, 0);
-
-        // Setup: Buffer wraparound scenario (need to understand 16)
-        // Let's use a safer approach - start near the end and wrap to beginning
-        let wrap_point = 15;
-        crate::coex::TestRadioCoexistence::set_read_pointer(wrap_point);
-        crate::coex::TestRadioCoexistence::set_write_pointer(1); // Wrapped around: 1 packet at end + 1 at start
-
-        // Execute function
-        process_queued_status_responses::<crate::coex::TestRadioCoexistence>();
-
-        // Verify correct number of packets processed
-        // Should process: [wrap_point], [0] = 2 packets total
-        assert_eq!(
-            dma_tx_fifo_writes(),
-            4,
-            "two packets must be registered with the DMA engine"
-        );
-
-        // Verify read pointer wrapped around correctly
-        assert_eq!(
-            crate::coex::TestRadioCoexistence::read_pointer(),
-            1,
-            "Read pointer should wrap around correctly"
-        );
-    }
-
-    #[test]
-    fn test_process_queued_status_responses_empty_queue() {
-        reset_global_state();
-
-        // Setup: Empty queue (read == write)
-        crate::coex::TestRadioCoexistence::set_read_pointer(5);
-        crate::coex::TestRadioCoexistence::set_write_pointer(5);
-
-        // Execute function
-        process_queued_status_responses::<crate::coex::TestRadioCoexistence>();
-
-        // Verify no packets processed
-        assert_eq!(
-            dma_tx_fifo_writes(),
-            0,
-            "an empty queue must not touch the DMA engine"
-        );
-
-        // Verify pointers unchanged
-        assert_eq!(
-            crate::coex::TestRadioCoexistence::read_pointer(),
-            5,
-            "Read pointer should remain unchanged for empty queue"
-        );
     }
 }

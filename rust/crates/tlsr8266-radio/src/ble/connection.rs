@@ -40,17 +40,14 @@
 //! - Compatibility with mesh network timing requirements
 //! - Prevention of invalid configurations that could cause connection drops
 
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize};
 
 use crate::ble::channel_selection::ble_ll_build_available_channel_table;
 use crate::ble::flash_config::{update_ble_parameter_cb, SYS_CHN_LISTEN};
-use crate::ble::status::DEVICE_STATUS_TICK_COUNTER;
 use crate::coex::RadioCoexistence;
-use crate::mesh_ll::node_status::{MESH_NODE_MASK, MESH_NODE_REPORT_ENABLE};
 use crate::rf::drv_8266::*;
 use crate::rf::drv_8266::{
-    BLE_PERIPHERAL_ADVERTISING_ENABLED, BLE_SCAN_RESPONSE_INTERVAL_US, CURRENT_RF_STATE, MAC_ID,
-    PKT_INIT,
+    BLE_PERIPHERAL_ADVERTISING_ENABLED, BLE_SCAN_RESPONSE_INTERVAL_US, CURRENT_RF_STATE, PKT_INIT,
 };
 use crate::types::*;
 use mesh_protocol::packet_types::*;
@@ -161,10 +158,6 @@ static UPDATE_INTERVAL_USER_MAX: AtomicU16 = AtomicU16::new(0);
 /// Lower bound for BLE connection interval negotiations.
 static UPDATE_INTERVAL_USER_MIN: AtomicU16 = AtomicU16::new(0);
 
-/// Validation flag for slave data integrity.
-/// Ensures slave data structures are in a consistent state.
-pub(crate) static SLAVE_DATA_VALID: AtomicU32 = AtomicU32::new(0);
-
 /// Timestamp for bridge command operations.
 /// Used for timing bridge/relay operations in mesh network.
 pub(crate) static BRIDGE_COMMAND_TIMESTAMP: AtomicU32 = AtomicU32::new(0);
@@ -188,10 +181,6 @@ static BLE_PERIPHERAL_WINDOW_OFFSET: AtomicU32 = AtomicU32::new(0);
 /// Current instant value for BLE peripheral connection events.
 /// BLE connection event counter for timing coordination.
 pub(crate) static BLE_PERIPHERAL_CONNECTION_INSTANT: AtomicU16 = AtomicU16::new(0);
-
-/// Current command state for BLE peripheral link operations.
-/// Tracks which command is being processed by the peripheral device.
-pub(crate) static BLE_PERIPHERAL_LINK_COMMAND: AtomicU8 = AtomicU8::new(0);
 
 /// Flag enabling BLE peripheral connection acceptance.
 /// When true, peripheral device accepts incoming BLE connection requests.
@@ -342,12 +331,9 @@ pub fn rf_link_slave_connect<C: RadioCoexistence>(packet: &Packet, time: u32) {
     CONN_UPDATE_SUCCESSED.set(false);
     CONN_UPDATE_CNT.set(0);
 
-    // Pre-connection validation: check if connections are enabled and advertiser address matches our device
-    // Read the MAC into a value first: the guard must not be held across the
-    // pairing bring-up below, which locks `MAC_ID` again (and no lock may span
-    // I/O).
-    let our_mac = *MAC_ID.lock();
-    // Compare full 6-byte MAC address (adv_a is set to full MAC_ID in advertisements)
+    // Pre-connection validation: check if connections are enabled and advertiser address matches our device.
+    let our_mac = C::link_identity().mac;
+    // Compare full 6-byte MAC address (adv_a is set to full MAC in advertisements)
     let adv_matches = packet.ll_init().adv_a == our_mac;
 
     if BLE_PERIPHERAL_CONNECTION_ENABLED.get() && adv_matches {
@@ -397,8 +383,9 @@ pub fn rf_link_slave_connect<C: RadioCoexistence>(packet: &Packet, time: u32) {
             }
 
             // Calculate device status reporting frequency based on connection interval
-            // Formula: (interval * 5) / 4 - provides adaptive reporting rate
-            DEVICE_STATUS_TICK_COUNTER.set(((packet.ll_init().interval as u32 * 5) >> 2) as u8);
+            // Formula: (interval * 5) / 4 - provides adaptive reporting rate. The
+            // platform owns that counter, so hand it the interval units.
+            C::on_connection_established(packet.ll_init().interval);
 
             // Convert BLE connection interval to system clock units
             // BLE interval is in 1.25ms units, system clock is in microseconds
@@ -451,15 +438,9 @@ pub fn rf_link_slave_connect<C: RadioCoexistence>(packet: &Packet, time: u32) {
             BLE_PERIPHERAL_TIMING_UPDATE_TIMESTAMP2_OK_TIME.set(0); // Clear update completion time
             SLAVE_WINDOW_SIZE_UPDATE.set(0); // Reset window size update
 
-            // Initialize pairing and security subsystem for the new connection
+            // Initialize pairing and security subsystem for the new connection.
+            // The platform also disables node reporting and clears its mask here.
             C::on_connection_init();
-
-            // Disable mesh status reporting during connection establishment
-            // This prevents interference between BLE and mesh operations
-            MESH_NODE_REPORT_ENABLE.set(false);
-
-            // Clear mesh node tracking masks - fresh start for this connection
-            MESH_NODE_MASK.lock().fill(0);
 
             // Transition RF state machine to receiving mode for BLE operation
             *CURRENT_RF_STATE.lock() = RfOperationState::Receiving;
@@ -809,8 +790,8 @@ mod tests {
                 dma_len: 0x24,
                 _type: 0x5,
                 rf_len: 0x22,
-                adv_a: [0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
-                scan_a: [0x01, 0x02, 0x03, 0x04, 0x05, 0x06], // Match adv_a for valid test
+                adv_a: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+                scan_a: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66], // Match adv_a for valid test
                 aa: [0x8e, 0x89, 0xbe, 0xd6],
                 crcinit: [0x55, 0x55, 0x55],
                 wsize: 5,                            // Valid window size (1-8)
@@ -840,7 +821,6 @@ mod tests {
         SLAVE_CONNECTED_TICK.set(0);
         STUB_SECURITY_ON.set(false);
         BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(0);
-        DEVICE_STATUS_TICK_COUNTER.set(0);
         SLAVE_LINK_INTERVAL.set(0);
         SLAVE_WINDOW_SIZE.set(0);
         BLE_PERIPHERAL_CONNECTION_TIMEOUT_US.set(0);
@@ -849,7 +829,6 @@ mod tests {
         BLE_PERIPHERAL_PREVIOUS_CONNECTION_INTERVAL.set(0);
         BLE_PERIPHERAL_TIMING_UPDATE_TIMESTAMP2_OK_TIME.set(0);
         SLAVE_WINDOW_SIZE_UPDATE.set(0);
-        MESH_NODE_REPORT_ENABLE.set(false);
         NEED_UPDATE_CONNECT_PARA.set(false);
         GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP.set(0);
         BLE_PERIPHERAL_TIMING_ADJUSTMENT_ENABLED.set(false);
@@ -863,12 +842,8 @@ mod tests {
 
         // Reset complex state
         *CURRENT_RF_STATE.lock() = RfOperationState::Advertising;
-        MESH_NODE_MASK.lock().fill(0);
         // Reset PKT_INIT to a known state
         *PKT_INIT.lock() = create_test_packet();
-
-        // Set MAC_ID to match test packet's address for successful connection tests
-        *MAC_ID.lock() = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
     }
 
     // ================================================================================
@@ -1136,10 +1111,8 @@ mod tests {
         // `read_reg_system_tick()` reads the fake system tick register.
         fake_clock::set_ticks(50000);
 
-        // Use a MAC no other test leaves behind, so the IV assertion below cannot
-        // pass on state recorded by an earlier test.
-        let mac = [0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6];
-        *MAC_ID.lock() = mac;
+        // The platform identity is the fixed test MAC.
+        let mac = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
 
         let mut packet = create_test_packet();
         let time = 10000;

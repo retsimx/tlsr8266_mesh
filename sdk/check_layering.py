@@ -64,9 +64,11 @@ siblings and layers *above* its subsystem, never its own name, so the DAG is
 enforced from both ends.  Each file under ``rust/src/<name>/`` (``logging`` is a
 single module file, declared in ``SUBSYSTEM_ROOT_OVERRIDES``) gets that row's
 ``<name>-upward-dep`` and ``<name>-forbidden-crate`` rules.  A subsystem that is
-*not* listed keeps the edge legal — ``light``, ``uart`` and ``mesh`` may all
+*not* listed keeps the edge legal — ``light``, ``uart`` and ``product`` may all
 name ``crate::logging`` because ``logging`` is absent from their rows, and
-``mesh`` and ``product`` are the only rows allowed ``tlsr8266_radio``.
+``product`` is the only row allowed ``tlsr8266_radio``.  There is no ``mesh``
+row: the mesh runtime moved into ``tlsr8266-platform``, so ``rust/src/mesh`` no
+longer exists.
 
 ``logging-macro`` bans ``uprintln!`` / ``uprint!`` in the leaf subsystems
 ``diagnostics``, ``factory_reset`` and ``ota``; the transport (``uart``), the
@@ -247,18 +249,22 @@ CARGO_MANIFEST_LABEL = os.path.join("rust", "Cargo.toml")
 # One row per subsystem directly under `rust/src/`: the `crate::` modules its
 # production code may never name, and the external crate roots it may never
 # import.  A row lists the siblings and layers *above* the subsystem, never its
-# own name, so the DAG is enforced from both ends (`uart` forbids `mesh` and
-# `mesh` forbids `uart`).  An edge a row does *not* list stays legal —
-# `light`, `uart` and `mesh` are allowed `crate::logging` exactly because
-# `logging` is absent from their rows.
+# own name, so the DAG is enforced from both ends (`uart` forbids `mesh`).  An
+# edge a row does *not* list stays legal — `light`, `uart` and `product` are
+# allowed `crate::logging` exactly because `logging` is absent from their rows.
 #
 # Every row bans `tlsr8266_pac`: peripheral registers arrive through
 # `tlsr8266_hal`, never by poking the PAC from a subsystem.  `tlsr8266_radio`
-# is banned everywhere except `mesh`, which owns the node table and drives the
-# radio glue, and `product`, which hands platform events to it.  `app` and
-# `irq` are the composition root and its ISR layer, so
-# they are forbidden in every row — the subsystem docs' "it never names `app`"
-# is a checked claim, not a comment.
+# is the platform contract surface, so it is banned everywhere except `product`,
+# which hands platform events to it.  `app` and `irq` are the composition root
+# and its ISR layer, so they are forbidden in every row — the subsystem docs'
+# "it never names `app`" is a checked claim, not a comment.
+#
+# `rust/src/mesh` no longer exists: the mesh runtime (routing, observations,
+# node table, queues) lives in `tlsr8266-platform::mesh`, so there is no `mesh`
+# row to police.  The remaining rows still list `mesh` in their forbidden
+# modules because a re-created firmware-local mesh module must not become an
+# upward edge.
 SUBSYSTEM_PURITY = {
     # The leaf of the application layer: the panic sector, the boot breadcrumbs
     # and the RTT mirror.  The sink is what writes the panic body, so the
@@ -324,24 +330,17 @@ SUBSYSTEM_PURITY = {
     # `light`, its status/GATT/UART ingress and its indication UX.  It sits
     # above the lamp and the platform crates, so the layers above it and the
     # composition root stay out; `tlsr8266_radio` arrives through the platform
-    # contracts, so only this row and `mesh` may name it.
+    # contracts, so this is the only row that may name it.
     "product": (
         frozenset({"diagnostics", "factory_reset", "ota", "uart", "mesh", "app", "irq"}),
         frozenset({"tlsr8266_pac"}),
     ),
-    # The UART bridge: framing, ACK/retry and its two embassy tasks.  The mesh
-    # relay and host command execution arrive through seams, so `mesh` and
-    # `app` stay out.
+    # The UART bridge: framing, ACK/retry and its two embassy tasks.  Host
+    # command execution arrives through a seam and mesh observations belong to
+    # the platform, so `mesh` and `app` stay out.
     "uart": (
         frozenset({"diagnostics", "factory_reset", "ota", "light", "mesh", "app", "irq"}),
         frozenset({"tlsr8266_pac", "tlsr8266_radio"}),
-    ),
-    # The node table, pairing state machine and radio glue.  The lamp status,
-    # light events and the UART relay arrive through `MeshEventHooks`, so only
-    # this row may name `tlsr8266_radio`.
-    "mesh": (
-        frozenset({"diagnostics", "factory_reset", "ota", "light", "uart", "app", "irq"}),
-        frozenset({"tlsr8266_pac"}),
     ),
 }
 
@@ -387,15 +386,20 @@ COMPOSITION_ROOT_FILES = frozenset({"app.rs", "irq.rs"})
 # `tlsr8266-platform`'s `mesh::security`: 16 production `unsafe` sites left
 # `tlsr8266-radio` (22 -> 6) and landed there (2 -> 18); the workspace total
 # stays 24.
+# F-11 (#122) moved the last mesh runtime out of `rust/src` and deleted the
+# radio's node-status/observation glue. `rust/src/uart/on_mesh_rx_packet` lost
+# its two packed-wire views (they are field copies in the platform now), so
+# `tlsr8266_mesh` goes 14 -> 12, and the deleted radio modules take
+# `tlsr8266-radio` 6 -> 3. The workspace total falls 105 -> 100.
 #
 # `sdk/tests` asserts `measured == ceiling` for all five roots.  The tool only
 # fails on an *excess*, so an improvement never blocks a developer; that
 # equality assertion is what forces the map down with the code.
 MAX_PRODUCTION_UNSAFE_BY_CRATE = {
-    "tlsr8266_mesh": 14,
+    "tlsr8266_mesh": 12,
     "tlsr8266-pac": 6,
     "tlsr8266-hal": 16,
-    "tlsr8266-radio": 6,
+    "tlsr8266-radio": 3,
     "tlsr8266-platform": 18,
     "mesh-protocol": 45,
 }

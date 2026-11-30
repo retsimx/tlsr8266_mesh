@@ -16,21 +16,17 @@ pub use crate::config::{set_radio_config, RadioConfig};
 
 use crate::ble::connection::{
     BLE_PERIPHERAL_CONNECTION_ACTIVE, BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP,
+    SLAVE_LINK_INTERVAL,
 };
 pub use crate::ble::flash_config::access_code;
-use crate::ble::status::{
-    rf_link_slave_read_status_abort, rf_link_slave_read_status_stop, SLAVE_READ_STATUS_BUSY,
-};
 use crate::coex::RadioCoexistence;
 use crate::mesh_ll::adv::{set_advertisement_manufacturer_data, set_advertisement_mesh_name};
 use crate::mesh_ll::packet_processing::{is_add_packet_buf_ready, rf_link_add_tx_packet};
 use crate::rf::drv_8266::{
-    ADV_PRI_DATA, ADV_RSP_PRI_DATA, DEVICE_ADDRESS, FLASH_CONFIGURATION_INDEX, GROUP_ADDRESS,
-    MAC_ID, MESH_DEVICE_ADDRESS_VALIDATION_PENDING, PKT_TERMINATE,
+    ADV_PRI_DATA, ADV_RSP_PRI_DATA, FLASH_CONFIGURATION_INDEX, PKT_TERMINATE,
 };
-use crate::types::MAX_GROUP_COUNT;
 use tlsr8266_hal::common::sync::SimplifyLS;
-use tlsr8266_hal::mcu::clock::clock_time_exceed;
+use tlsr8266_hal::mcu::clock::{clock_time_exceed, CLOCK_SYS_CLOCK_1US};
 
 /// Types the facade signatures carry, re-exported so callers need no deeper
 /// import path.
@@ -44,9 +40,6 @@ pub use mesh_protocol::packet_types::{AdvPrivate, AdvRspPrivate};
 // them; the remaining direct `app.rs` / `mesh/` call sites name the concrete
 // module because that is where the function is defined.
 pub use crate::irq::mesh::configure_rf_for_mesh_listening as rf_switch_to_listen_channel;
-pub use crate::mesh_ll::node_status::mesh_node_table_init;
-pub use crate::mesh_ll::node_status::mesh_report_status_enable as report_mesh_status;
-pub use crate::queues::set_uart_status_reporting_enabled;
 pub use crate::rf::drv_8266::rf_clear_rx_irq;
 pub use crate::rf::drv_8266::rf_set_ble_access_code as rf_set_access_code;
 pub use crate::rf::drv_8266::MAX_MESH_NAME_LEN;
@@ -54,21 +47,6 @@ pub use crate::rf::drv_8266::MAX_MESH_NAME_LEN;
 //------------------------------------------------------------------------------
 // Identity
 //------------------------------------------------------------------------------
-
-/// The device's 16-bit mesh address.
-pub fn device_address() -> u16 {
-    DEVICE_ADDRESS.get()
-}
-
-/// The 6-byte MAC address loaded from flash.
-pub fn mac_id() -> [u8; 6] {
-    *MAC_ID.lock()
-}
-
-/// The group addresses this device answers to.
-pub fn group_addresses() -> [u16; MAX_GROUP_COUNT as usize] {
-    *GROUP_ADDRESS.lock()
-}
 
 /// Flash slot of the active pairing record, or `None` when none exists.
 ///
@@ -81,27 +59,6 @@ pub fn flash_config_index() -> Option<u32> {
     } else {
         Some(index as u32)
     }
-}
-
-/// Whether a device-address configuration is still awaiting MAC validation.
-///
-/// Non-consuming: the mesh pairing effect reads the flag without clearing it,
-/// because the clear belongs to the validation-completed path.
-pub fn dev_addr_validation_pending() -> bool {
-    MESH_DEVICE_ADDRESS_VALIDATION_PENDING.get()
-}
-
-/// Consume the "device address awaits MAC validation" flag.
-///
-/// Returns the value the flag held and clears it, so exactly one caller acts on
-/// a pending validation. The read-and-clear is one critical section because
-/// `thumbv6m` has no atomic swap.
-pub fn take_dev_addr_validation_pending() -> bool {
-    critical_section::with(|_| {
-        let pending = MESH_DEVICE_ADDRESS_VALIDATION_PENDING.get();
-        MESH_DEVICE_ADDRESS_VALIDATION_PENDING.set(false);
-        pending
-    })
 }
 
 /// Install both private advertising payloads and the manufacturer bytes the
@@ -150,6 +107,32 @@ pub fn is_ble_connected() -> bool {
     BLE_PERIPHERAL_CONNECTION_ACTIVE.get()
 }
 
+/// The mesh listen interval in system-clock ticks.
+///
+/// The connected-bridge online-status cadence is derived from it: the platform
+/// owns the cadence, the radio owns the measured interval.
+pub fn mesh_listen_interval_us() -> u32 {
+    crate::irq::mesh::MESH_LISTEN_INTERVAL_US.get()
+}
+
+/// Inject the mesh listen interval, in system-clock ticks, for host tests.
+///
+/// Production sets it once from `rf_link_slave_init`'s interval argument; the
+/// platform's cadence tests need to reproduce that value.
+#[cfg(not(target_os = "none"))]
+pub fn set_mesh_listen_interval_us(ticks: u32) {
+    crate::irq::mesh::MESH_LISTEN_INTERVAL_US.set(ticks);
+}
+
+/// The current BLE link interval in whole milliseconds.
+///
+/// The bridge command frame carries this field (`val[16]`), and the platform
+/// router owns the frame: the radio exposes the timing it measures without
+/// letting the platform read the link-layer static.
+pub fn link_interval_ms() -> u8 {
+    (SLAVE_LINK_INTERVAL.get() / (CLOCK_SYS_CLOCK_1US * 1000)) as u8
+}
+
 /// Enforce the "log in within `auth_time_s` of the first connection" rule.
 ///
 /// Clears the first-connection timestamp once the window has expired while
@@ -164,23 +147,6 @@ pub fn check_auth_timeout<C: RadioCoexistence>(auth_time_s: u32) {
         )
     {
         BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(0);
-    }
-}
-
-/// Radio-only abort for OTA begin. It does not stop the platform status window;
-/// `begin_ota` holds the platform transition lock and performs the lifecycle
-/// change itself.
-pub fn abort_slave_read_status_if_busy() {
-    if SLAVE_READ_STATUS_BUSY.get() != 0 {
-        rf_link_slave_read_status_abort();
-    }
-}
-
-/// Abort an in-flight status read and stop the platform status window.
-/// Use this for normal disconnection and timeout cleanup, not OTA begin.
-pub fn stop_slave_read_status_if_busy<C: RadioCoexistence>() {
-    if SLAVE_READ_STATUS_BUSY.get() != 0 {
-        rf_link_slave_read_status_stop::<C>();
     }
 }
 
@@ -214,14 +180,9 @@ pub fn try_send_terminate_packet<C: RadioCoexistence>() -> bool {
 #[cfg(not(target_os = "none"))]
 pub fn reset_radio_state_for_test() {
     set_radio_config(crate::config::DEFAULT);
-    DEVICE_ADDRESS.set(0);
-    *MAC_ID.lock() = [0; 6];
-    *GROUP_ADDRESS.lock() = [0; MAX_GROUP_COUNT as usize];
     FLASH_CONFIGURATION_INDEX.set(0);
-    MESH_DEVICE_ADDRESS_VALIDATION_PENDING.set(false);
     BLE_PERIPHERAL_CONNECTION_ACTIVE.set(false);
     BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(0);
-    SLAVE_READ_STATUS_BUSY.set(0);
     #[cfg(test)]
     {
         // The platform owns the real security state; radio tests drive the
@@ -234,31 +195,10 @@ pub fn reset_radio_state_for_test() {
     }
 }
 
-#[cfg(not(target_os = "none"))]
-pub fn set_device_address(address: u16) {
-    DEVICE_ADDRESS.set(address);
-}
-
-#[cfg(not(target_os = "none"))]
-pub fn set_mac_id(mac: [u8; 6]) {
-    *MAC_ID.lock() = mac;
-}
-
-#[cfg(not(target_os = "none"))]
-pub fn set_group_addresses(groups: [u16; MAX_GROUP_COUNT as usize]) {
-    *GROUP_ADDRESS.lock() = groups;
-}
-
 /// Move the pairing-record slot index (`-1` means no record). The platform's
 /// persistence module drives the wear-levelling index.
 pub fn set_flash_config_index(index: i32) {
     FLASH_CONFIGURATION_INDEX.set(index);
-}
-
-/// Set the "device address awaits MAC validation" flag. The platform's
-/// persistence module drives it.
-pub fn set_dev_addr_validation_pending(pending: bool) {
-    MESH_DEVICE_ADDRESS_VALIDATION_PENDING.set(pending);
 }
 
 #[cfg(not(target_os = "none"))]
@@ -279,14 +219,9 @@ pub fn first_connection_timestamp() -> u32 {
     BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.get()
 }
 
-#[cfg(not(target_os = "none"))]
-pub fn set_slave_read_status_busy(busy: u8) {
-    SLAVE_READ_STATUS_BUSY.set(busy);
-}
-
-/// Read both private advertising payloads, for tests that assert what the
-/// vendoring step wrote.
-#[cfg(not(target_os = "none"))]
+/// Read both private advertising payloads.
+///
+/// The platform builds the radio identity from them; no hardware access.
 pub fn adv_private_data() -> (AdvPrivate, AdvRspPrivate) {
     (*ADV_PRI_DATA.lock(), *ADV_RSP_PRI_DATA.lock())
 }
@@ -295,8 +230,6 @@ pub fn adv_private_data() -> (AdvPrivate, AdvRspPrivate) {
 #[coverage(off)]
 mod tests {
     use super::*;
-    use crate::ble::connection::SLAVE_DATA_VALID;
-    use crate::ble::status::DEVICE_STATUS_READ_UNICAST_MODE;
 
     /// The storage layer keeps "no pairing record" as `-1`; the facade owns the
     /// mapping to `None`, so it needs a test of its own.
@@ -312,93 +245,6 @@ mod tests {
         assert_eq!(flash_config_index(), Some(10));
 
         set_flash_config_index(0);
-    }
-
-    #[test]
-    fn abort_slave_read_status_if_busy_is_radio_only() {
-        set_slave_read_status_busy(1);
-        SLAVE_DATA_VALID.set(1);
-        DEVICE_STATUS_READ_UNICAST_MODE.set(true);
-        crate::coex::TestRadioCoexistence::set_write_pointer(3);
-        crate::coex::TestRadioCoexistence::set_read_pointer(2);
-
-        abort_slave_read_status_if_busy();
-
-        assert_eq!(SLAVE_READ_STATUS_BUSY.get(), 0);
-        assert_eq!(SLAVE_DATA_VALID.get(), 0);
-        assert!(!DEVICE_STATUS_READ_UNICAST_MODE.get());
-        assert_eq!(
-            (
-                crate::coex::TestRadioCoexistence::write_pointer(),
-                crate::coex::TestRadioCoexistence::read_pointer()
-            ),
-            (3, 2),
-            "OTA abort must not stop the platform status window"
-        );
-
-        set_slave_read_status_busy(0);
-        SLAVE_DATA_VALID.set(0);
-        DEVICE_STATUS_READ_UNICAST_MODE.set(false);
-        crate::coex::TestRadioCoexistence::set_write_pointer(0);
-        crate::coex::TestRadioCoexistence::set_read_pointer(0);
-    }
-
-    /// The busy branch of `stop_slave_read_status_if_busy` moved into this
-    /// module with the refactor, so both branches are covered here.
-    ///
-    /// The abort is observed through the state the real
-    /// `rf_link_slave_read_status_stop` clears, rather than through a mock of
-    /// the callee: a busy link loses its busy/unicast/pending-data state and
-    /// its buffer pointers, an idle link keeps all of them.
-    #[test]
-    fn stop_slave_read_status_if_busy_aborts_only_a_busy_read() {
-        set_slave_read_status_busy(1);
-        SLAVE_DATA_VALID.set(1);
-        DEVICE_STATUS_READ_UNICAST_MODE.set(true);
-        crate::coex::TestRadioCoexistence::set_write_pointer(3);
-        crate::coex::TestRadioCoexistence::set_read_pointer(2);
-
-        stop_slave_read_status_if_busy::<crate::coex::TestRadioCoexistence>();
-
-        assert_eq!(SLAVE_READ_STATUS_BUSY.get(), 0, "the busy flag is cleared");
-        assert_eq!(SLAVE_DATA_VALID.get(), 0, "pending status data is dropped");
-        assert!(
-            !DEVICE_STATUS_READ_UNICAST_MODE.get(),
-            "the unicast window is closed"
-        );
-        assert_eq!(
-            (
-                crate::coex::TestRadioCoexistence::write_pointer(),
-                crate::coex::TestRadioCoexistence::read_pointer()
-            ),
-            (0, 0),
-            "the status response buffer is reinitialised"
-        );
-
-        // An idle link must not be re-initialised: keep non-default state and
-        // prove the second call leaves it alone.
-        set_slave_read_status_busy(0);
-        SLAVE_DATA_VALID.set(3);
-        DEVICE_STATUS_READ_UNICAST_MODE.set(true);
-        crate::coex::TestRadioCoexistence::set_write_pointer(5);
-
-        stop_slave_read_status_if_busy::<crate::coex::TestRadioCoexistence>();
-
-        assert_eq!(SLAVE_DATA_VALID.get(), 3, "idle link keeps pending data");
-        assert!(
-            DEVICE_STATUS_READ_UNICAST_MODE.get(),
-            "idle link keeps its unicast window"
-        );
-        assert_eq!(
-            crate::coex::TestRadioCoexistence::write_pointer(),
-            5,
-            "idle link keeps its buffer position"
-        );
-
-        set_slave_read_status_busy(0);
-        SLAVE_DATA_VALID.set(0);
-        DEVICE_STATUS_READ_UNICAST_MODE.set(false);
-        crate::coex::TestRadioCoexistence::set_write_pointer(0);
     }
 
     /// The auth window closes only for an encrypted link that never logged in.

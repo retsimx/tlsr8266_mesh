@@ -10,15 +10,13 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use tlsr8266_hal::drivers::flash::fake_flash::{FakeFlash, FakeFlashMode};
 use tlsr8266_hal::mcu::crypto::{encode_password, fake_crypto};
 use tlsr8266_pac::fake_mmio::FakeMmio;
+use tlsr8266_platform::mesh::addressing::set_validation_pending;
 use tlsr8266_platform::mesh::persistence::{pair_save_key, write_out_of_mesh_credentials};
 use tlsr8266_platform::mesh::security::{pair_config_defaults, pair_config_encode_key};
 use tlsr8266_platform::{
     reset_radio_state_for_test, set_mesh_pair_enabled, set_pair_credentials, PairStateData,
 };
-use tlsr8266_radio::{
-    flash_config_index, radio_config, set_dev_addr_validation_pending, set_flash_config_index,
-    RadioConfig,
-};
+use tlsr8266_radio::{flash_config_index, radio_config, set_flash_config_index, RadioConfig};
 
 /// Datasheet offsets of the two SPI registers the flash driver drives.
 const REG_MASTER_SPI_DATA: u32 = 0x0c;
@@ -197,7 +195,7 @@ fn test_pair_save_key_withholds_the_header_when_a_payload_write_fails() {
     let _restore = RestoreInMemoryFlash;
     set_flash_config_index(-1); // No configuration stored yet
     set_mesh_pair_enabled(true);
-    set_dev_addr_validation_pending(true);
+    set_validation_pending(true);
     set_pair_credentials(PairStateData {
         pair_nn: test_nn,
         pair_pass: test_pass,

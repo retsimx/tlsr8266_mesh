@@ -43,7 +43,9 @@ use mesh_protocol::packet_types::{Packet, PacketAttRawValue, PacketAttReadRsp, P
 use tlsr8266_hal::common::sync::{CriticalSectionMutex, SimplifyLS};
 use tlsr8266_hal::mcu::clock::clock_time;
 use tlsr8266_hal::mcu::crypto::{aes_att_decryption, aes_att_encryption};
-use tlsr8266_radio::{set_dev_addr_validation_pending, MAX_MESH_NAME_LEN};
+use tlsr8266_radio::MAX_MESH_NAME_LEN;
+
+use crate::mesh::addressing::set_validation_pending;
 
 use super::persistence::{pair_load_key, pair_save_key, pair_update_key};
 use super::security::{
@@ -401,7 +403,7 @@ fn pair_reply(followup: &mut Followup) -> Option<Packet> {
 
             // Enable MAC address handling for mesh if needed
             if MESH_PAIR_ENABLE.get() {
-                set_dev_addr_validation_pending(true);
+                set_validation_pending(true);
             }
 
             *followup = Followup::DeletePairing;
@@ -906,6 +908,7 @@ fn pair_write(data: &Packet) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::addressing::{set_mac_id, validation_pending};
     use crate::mesh::persistence::PAIR_CONFIG_VALID_FLAG;
     use crate::mesh::security::{
         PAIR_AC, PAIR_CONFIG_MESH_NAME, PAIR_CONFIG_MESH_PWD, PAIR_LOGIN_OK, PAIR_SETTING_FLAG,
@@ -914,10 +917,7 @@ mod tests {
     use mesh_protocol::packet_types::PacketL2capData;
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
     use tlsr8266_hal::mcu::clock::fake_clock;
-    use tlsr8266_radio::{
-        access_code, dev_addr_validation_pending, flash_config_index, radio_config,
-        set_flash_config_index,
-    };
+    use tlsr8266_radio::{access_code, flash_config_index, radio_config, set_flash_config_index};
 
     /// The wear-levelling index with the radio's `-1` "no record" sentinel.
     fn slot_index() -> i32 {
@@ -954,7 +954,7 @@ mod tests {
     const EVENT_PAIR_COMPLETE: u8 = 0xc5;
 
     /// Forget every raised, undelivered event.
-    fn install_light_event_recorder() {
+    fn install_event_recorder() {
         events::clear_for_test();
     }
 
@@ -1039,7 +1039,7 @@ mod tests {
         SECURITY_ENABLE.set(security_enable);
         PAIR_LOGIN_OK.set(login_ok);
         MESH_PAIR_ENABLE.set(mesh_pair_enable);
-        set_dev_addr_validation_pending(device_addr_validation_pending);
+        set_validation_pending(device_addr_validation_pending);
 
         // Reset relevant parts of PAIR_STATE if needed for specific tests
         let mut pair_state = PAIR_STATE.lock();
@@ -1471,7 +1471,7 @@ mod tests {
     fn test_pair_proc_delete_pairing_mesh_disabled() {
         // Arrange
         reset_host_fakes();
-        install_light_event_recorder();
+        install_event_recorder();
         setup_proc_state(PairState::DeletePairing, true, true, true, false, false); // Mesh disabled
 
         // `rf_link_delete_pair` re-saves the configured credentials, so give the
@@ -1511,7 +1511,7 @@ mod tests {
 
         // Check state transition and flags
         assert_eq!(BLE_PAIR_ST.get(), PairState::Idle);
-        assert!(!dev_addr_validation_pending()); // Should not be set if mesh disabled
+        assert!(!validation_pending()); // Should not be set if mesh disabled
         assert!(!PAIR_READ_PENDING.get());
     }
 
@@ -1519,7 +1519,7 @@ mod tests {
     fn test_pair_proc_delete_pairing_mesh_enabled() {
         // Arrange
         reset_host_fakes();
-        install_light_event_recorder();
+        install_event_recorder();
         setup_proc_state(PairState::DeletePairing, true, true, true, true, false); // Mesh enabled, MESH_DEVICE_ADDRESS_VALIDATION_PENDING initially false
 
         *PAIR_CONFIG_MESH_NAME.lock() = *b"MeshName\0\0\0\0\0\0\0\0";
@@ -1555,7 +1555,7 @@ mod tests {
 
         // Check state transition and flags
         assert_eq!(BLE_PAIR_ST.get(), PairState::Idle);
-        assert!(dev_addr_validation_pending()); // Should be set if mesh enabled
+        assert!(validation_pending()); // Should be set if mesh enabled
         assert!(!PAIR_READ_PENDING.get());
     }
 
@@ -2107,7 +2107,7 @@ mod tests {
     fn test_pair_write_set_mesh_ltk_security_enabled() {
         // Arrange
         reset_host_fakes();
-        install_light_event_recorder();
+        install_event_recorder();
         set_flash_config_index(-1); // No configuration stored yet
         setup_proc_state(
             PairState::ReceivingMeshPassword,
@@ -2225,7 +2225,7 @@ mod tests {
     fn test_pair_write_set_mesh_ltk_security_disabled() {
         // Arrange
         reset_host_fakes();
-        install_light_event_recorder();
+        install_event_recorder();
         set_flash_config_index(-1); // No configuration stored yet
         setup_proc_state(
             PairState::ReceivingMeshPassword,
@@ -2976,7 +2976,7 @@ mod tests {
     fn test_pair_write_set_mesh_ltk_security_disabled_mesh_flag_0x80() {
         // Arrange
         reset_host_fakes();
-        install_light_event_recorder();
+        install_event_recorder();
         set_flash_config_index(-1); // No configuration stored yet
         setup_proc_state(
             PairState::ReceivingMeshPassword,
@@ -3034,7 +3034,7 @@ mod tests {
     fn test_pair_write_set_mesh_ltk_security_disabled_mesh_flag_other_bits() {
         // Arrange
         reset_host_fakes();
-        install_light_event_recorder();
+        install_event_recorder();
         set_flash_config_index(-1); // No configuration stored yet
         setup_proc_state(
             PairState::ReceivingMeshPassword,
@@ -3099,7 +3099,7 @@ mod tests {
     fn test_pair_write_set_mesh_ltk_security_disabled_mesh_disabled() {
         // Arrange
         reset_host_fakes();
-        install_light_event_recorder();
+        install_event_recorder();
         set_flash_config_index(-1); // No configuration stored yet
         setup_proc_state(
             PairState::ReceivingMeshPassword,
@@ -3164,7 +3164,7 @@ mod tests {
     fn test_pair_write_set_mesh_ltk_security_disabled_packet_too_short() {
         // Arrange
         reset_host_fakes();
-        install_light_event_recorder();
+        install_event_recorder();
         set_flash_config_index(-1); // No configuration stored yet
         setup_proc_state(
             PairState::ReceivingMeshPassword,
@@ -3231,7 +3231,7 @@ mod tests {
     fn test_pair_write_set_mesh_ltk_security_enabled_mesh_flag_0x80() {
         // Arrange
         reset_host_fakes();
-        install_light_event_recorder();
+        install_event_recorder();
         set_flash_config_index(-1); // No configuration stored yet
         setup_proc_state(
             PairState::ReceivingMeshPassword,
@@ -3380,7 +3380,7 @@ mod tests {
 
     #[test]
     fn test_malformed_pair_writes_never_panic() {
-        install_light_event_recorder();
+        install_event_recorder();
         // Every opcode byte at every interesting length, with security on and
         // off and the peer logged in and not: short writes are zero padded and
         // oversize writes are clamped, so none may index outside the 30-byte
@@ -3533,7 +3533,7 @@ mod tests {
         reset_host_fakes();
         BLE_PAIR_ST.set(PairState::Completed);
         PAIR_ENC_ENABLE.set(true);
-        tlsr8266_radio::set_mac_id([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        set_mac_id([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
         PAIR_IVM.lock().fill(0xFF);
         PAIR_IVS.lock().fill(0xFF);
 

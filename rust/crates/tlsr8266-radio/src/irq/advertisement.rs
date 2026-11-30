@@ -14,13 +14,20 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::ble::connection::BLE_PERIPHERAL_LINK_STATE;
 use crate::ble::flash_config::SYS_CHN_ADV;
-use crate::mesh_ll::node_status::{mesh_send_online_status, MESH_DEVICE_ONLINE_STATUS};
+use crate::coex::RadioCoexistence;
 use crate::rf::drv_8266::*;
 use crate::rf::drv_8266::{BLE_ADVERTISING_ENABLED, CURRENT_RF_STATE, PKT_ADV};
 use crate::types::RfOperationState;
 use tlsr8266_hal::common::sync::SimplifyLS;
 use tlsr8266_hal::mcu::clock::CLOCK_SYS_CLOCK_1US;
 use tlsr8266_pac::*;
+
+/// Post-advertisement work is due on the next completed sequence.
+pub(crate) static MESH_DEVICE_ONLINE_STATUS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Completed mesh listen cycles; the advertisement cadence counts them.
+pub(crate) static MESH_LISTEN_CYCLE_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// Returns the number of GATT advertisement cycles to perform.
 ///
@@ -61,7 +68,7 @@ pub fn get_ble_advertisement_channel_count() -> u32 {
 /// - Uses precise timing for advertisement intervals (1200µs = 0x4b0)
 /// - Short delays for status reporting (100µs) vs listening (500µs)
 /// - Enables STX2RX mode for potential scan response reception
-pub fn handle_ble_advertisement_state() {
+pub fn handle_ble_advertisement_state<C: RadioCoexistence>() {
     // Static counter to track which advertisement channel we're currently using
     static ST_PNO: AtomicU32 = AtomicU32::new(0);
 
@@ -84,8 +91,12 @@ pub fn handle_ble_advertisement_state() {
 
         // Handle online status reporting if scheduled
         if MESH_DEVICE_ONLINE_STATUS.get() {
-            // Send mesh online status packet to inform network of our presence
-            mesh_send_online_status();
+            // The platform owns the online-status packet; the radio supplies the
+            // slot timing it measured.
+            C::on_post_advertisement(crate::coex::AdvertisementSlot {
+                tick: read_reg_system_tick(),
+                cycle: MESH_LISTEN_CYCLE_COUNT.get(),
+            });
             // Short delay before returning to listening (100µs)
             write_reg_system_tick_irq(CLOCK_SYS_CLOCK_1US * 100 + read_reg_system_tick());
         } else {
@@ -194,7 +205,7 @@ mod tests {
         BLE_ADVERTISING_ENABLED.set(false);
         MESH_DEVICE_ONLINE_STATUS.set(false);
 
-        handle_ble_advertisement_state();
+        handle_ble_advertisement_state::<crate::coex::TestRadioCoexistence>();
 
         // Restore original state
         BLE_ADVERTISING_ENABLED.set(saved_adv_enabled);
@@ -244,7 +255,7 @@ mod tests {
         BLE_ADVERTISING_ENABLED.set(false);
         MESH_DEVICE_ONLINE_STATUS.set(true);
 
-        handle_ble_advertisement_state();
+        handle_ble_advertisement_state::<crate::coex::TestRadioCoexistence>();
 
         // Verify link state is set to advertising mode initially
         assert_eq!(
@@ -318,7 +329,7 @@ mod tests {
         BLE_ADVERTISING_ENABLED.set(false);
         MESH_DEVICE_ONLINE_STATUS.set(false);
 
-        handle_ble_advertisement_state();
+        handle_ble_advertisement_state::<crate::coex::TestRadioCoexistence>();
 
         // Verify link state is set to advertising mode initially
         assert_eq!(
@@ -383,7 +394,7 @@ mod tests {
         // Setup: Advertisement enabled, first channel
         BLE_ADVERTISING_ENABLED.set(true);
 
-        handle_ble_advertisement_state();
+        handle_ble_advertisement_state::<crate::coex::TestRadioCoexistence>();
 
         // Verify link state is set to advertising mode
         assert_eq!(
@@ -464,7 +475,7 @@ mod tests {
         for (cycle, expected_channel) in SYS_CHN_ADV.iter().enumerate() {
             BLE_ADVERTISING_ENABLED.set(true);
 
-            handle_ble_advertisement_state();
+            handle_ble_advertisement_state::<crate::coex::TestRadioCoexistence>();
 
             assert_eq!(
                 read_reg_rf_channel(),
@@ -519,7 +530,7 @@ mod tests {
         BLE_ADVERTISING_ENABLED.set(false);
         MESH_DEVICE_ONLINE_STATUS.set(true);
 
-        handle_ble_advertisement_state();
+        handle_ble_advertisement_state::<crate::coex::TestRadioCoexistence>();
 
         // Verify correct timing calculation for online status (100µs delay)
         let expected_tick = CLOCK_SYS_CLOCK_1US * 100 + 1000;
@@ -549,7 +560,7 @@ mod tests {
         // Run multiple advertisement cycles rapidly
         for cycle in 0..3 {
             BLE_ADVERTISING_ENABLED.set(true);
-            handle_ble_advertisement_state();
+            handle_ble_advertisement_state::<crate::coex::TestRadioCoexistence>();
 
             // Verify each cycle works correctly
             assert_eq!(

@@ -2,13 +2,6 @@
 
 use crate::api::Product;
 
-/// Generic mesh receive loop body; composition selects the product monomorphically.
-pub async fn platform_mesh_rx_loop<P: Product>() {
-    loop {
-        core::future::pending::<()>().await;
-    }
-}
-
 /// Generic heartbeat loop body; composition selects the product monomorphically.
 pub async fn platform_heartbeat_loop<P: Product>() {
     loop {
@@ -19,7 +12,9 @@ pub async fn platform_heartbeat_loop<P: Product>() {
 /// Stamp concrete Embassy wrappers in a scoped module for a product ZST.
 ///
 /// This macro is intentionally module-scoped so multiple products can expose
-/// independent wrappers in the same binary without a runtime registry.
+/// independent wrappers in the same binary without a runtime registry. The mesh
+/// wrappers call the platform runtime directly: the firmware spawns them and
+/// never implements the loops itself.
 #[macro_export]
 macro_rules! define_platform_tasks {
     ($mod_name:ident, $product:ty) => {
@@ -28,7 +23,12 @@ macro_rules! define_platform_tasks {
 
             #[embassy_executor::task]
             pub async fn mesh_rx() {
-                $crate::tasks::platform_mesh_rx_loop::<$product>().await;
+                $crate::mesh::runtime::mesh_rx_loop::<$product>().await;
+            }
+
+            #[embassy_executor::task]
+            pub async fn mesh_tx() {
+                $crate::mesh::runtime::mesh_tx_loop::<$product>().await;
             }
 
             #[embassy_executor::task]

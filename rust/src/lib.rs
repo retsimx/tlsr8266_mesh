@@ -14,7 +14,6 @@ mod factory_reset;
 mod irq;
 mod light;
 mod logging;
-mod mesh;
 mod ota;
 mod product;
 #[cfg(target_os = "none")]

@@ -9,7 +9,13 @@
 //! Decoding happens here; execution does not. The mesh callback runs in IRQ
 //! state, so the batch is queued for the lamp task, which is the only context
 //! that takes the lamp lock and drives the PWM.
+//!
+//! The status query is the one request answered in place: its reply is a
+//! command selector plus six payload bytes read from the current lamp state, and
+//! the platform envelopes and transmits it. This module never writes a frame
+//! header, source, destination or sequence number.
 
+use mesh_protocol::mesh_types::{LGT_CMD_LIGHT_READ_STATUS, LGT_CMD_LIGHT_STATUS};
 use tlsr8266_platform::api::{MeshRequest, MeshResponse, ProductResult};
 
 use crate::light;
@@ -17,7 +23,7 @@ use crate::light;
 /// The canonical payload: one operation byte plus the 16 parameter bytes.
 const PAYLOAD_LEN: usize = 17;
 
-pub(super) fn on_mesh(request: MeshRequest<'_>, _response: &mut MeshResponse) -> ProductResult {
+pub(super) fn on_mesh(request: MeshRequest<'_>, response: &mut MeshResponse) -> ProductResult {
     if request.payload.len() < PAYLOAD_LEN {
         return ProductResult::Unsupported;
     }
@@ -25,6 +31,13 @@ pub(super) fn on_mesh(request: MeshRequest<'_>, _response: &mut MeshResponse) ->
     // The parser has already validated the frame; the low six bits are the
     // operation, exactly as the lamp has always read them.
     let op = request.payload[0] & 0x3f;
+
+    // A status query is answered, not applied: no lamp command is queued and no
+    // transition starts.
+    if op == LGT_CMD_LIGHT_READ_STATUS {
+        return build_status_reply(response);
+    }
+
     let mut params = [0_u8; 16];
     params.copy_from_slice(&request.payload[1..PAYLOAD_LEN]);
 
@@ -38,6 +51,24 @@ pub(super) fn on_mesh(request: MeshRequest<'_>, _response: &mut MeshResponse) ->
 
     light::send_light_commands(batch);
     ProductResult::Handled
+}
+
+/// Fill the status answer from the lamp's current state.
+///
+/// The six payload bytes are the legacy `val[3..9]` body: little-endian
+/// cool-white, warm-white and brightness, each the 16-bit fixed-point value.
+/// `command` only selects the operation — the platform stamps the vendor frame,
+/// source, destination, sequence, ACK and retry.
+fn build_status_reply(response: &mut MeshResponse) -> ProductResult {
+    let state = light::transitions::get_current_light_state();
+
+    response.command = [LGT_CMD_LIGHT_STATUS, 0, 0];
+    response.payload[0..2].copy_from_slice(&state.cw.to_num::<u16>().to_le_bytes());
+    response.payload[2..4].copy_from_slice(&state.ww.to_num::<u16>().to_le_bytes());
+    response.payload[4..6].copy_from_slice(&state.brightness.to_num::<u16>().to_le_bytes());
+    response.len = 6;
+
+    ProductResult::Reply
 }
 
 #[cfg(test)]
@@ -79,6 +110,76 @@ mod tests {
         let result = super::on_mesh(MeshRequest::new(&[0]), &mut response);
 
         assert_eq!(result, ProductResult::Unsupported);
+    }
+
+    /// A dark lamp answers with all three 16-bit fields zero. The reply is a
+    /// command plus payload only: no frame header, and no lamp command queued.
+    #[test]
+    fn mesh_answers_a_dark_lamp_status_query() {
+        crate::light::reset_for_test();
+        crate::light::transitions::begin_transition(0, 0, 0);
+        let mut response = MeshResponse::new();
+
+        let result = super::on_mesh(
+            MeshRequest::new(&payload(LGT_CMD_LIGHT_READ_STATUS, [0u8; 16])),
+            &mut response,
+        );
+
+        assert_eq!(result, ProductResult::Reply);
+        assert_eq!(response.command, [LGT_CMD_LIGHT_STATUS, 0, 0]);
+        assert_eq!(response.len, 6);
+        assert_eq!(
+            &response.payload[..6],
+            &[0, 0, 0, 0, 0, 0],
+            "cw, ww and brightness are zero"
+        );
+        assert_eq!(
+            &response.payload[6..],
+            &[0u8; 26],
+            "the reply carries no trailing bytes"
+        );
+        assert!(
+            crate::light::transitions::LIGHT_CMD_CHANNEL
+                .try_receive()
+                .is_err(),
+            "a status query queues no lamp command"
+        );
+    }
+
+    /// A lit, mixed-colour lamp reports the same little-endian `val[3..9]` body
+    /// the legacy status builder wrote: cw, ww, then brightness.
+    #[test]
+    fn mesh_answers_a_mixed_lamp_status_query() {
+        crate::light::reset_for_test();
+        crate::light::transitions::begin_transition(8767, 24000, 16384);
+        tlsr8266_pac::fake_mmio::FakeMmio::clear_writes();
+        let mut response = MeshResponse::new();
+
+        let result = super::on_mesh(
+            MeshRequest::new(&payload(LGT_CMD_LIGHT_READ_STATUS, [0xffu8; 16])),
+            &mut response,
+        );
+
+        assert_eq!(result, ProductResult::Reply);
+        assert_eq!(response.command, [LGT_CMD_LIGHT_STATUS, 0, 0]);
+        assert_eq!(response.len, 6);
+        assert_eq!(&response.payload[0..2], &8767u16.to_le_bytes(), "cw");
+        assert_eq!(&response.payload[2..4], &24000u16.to_le_bytes(), "ww");
+        assert_eq!(
+            &response.payload[4..6],
+            &16384u16.to_le_bytes(),
+            "brightness"
+        );
+        assert_eq!(
+            &response.payload[6..],
+            &[0u8; 26],
+            "the request parameters never leak into the reply"
+        );
+        assert_eq!(
+            transition_starts(),
+            0,
+            "answering a status query must not drive the lamp"
+        );
     }
 
     #[test]

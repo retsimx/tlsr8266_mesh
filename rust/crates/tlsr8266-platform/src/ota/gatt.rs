@@ -34,7 +34,7 @@ pub fn on_write<P: Product>(l2cap_len: u16, payload: &[u8]) {
         }
 
         if window::begin_ota(OtaClaimant::Gatt, || {
-            tlsr8266_radio::abort_slave_read_status_if_busy();
+            crate::mesh::response::abort_read_status_if_busy();
             true
         })
         .is_err()

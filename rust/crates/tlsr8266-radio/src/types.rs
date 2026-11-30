@@ -1,21 +1,14 @@
 /// Base address of the MAC/configuration area in 512 KiB flash.
 pub const CFG_ADR_MAC_512K_FLASH: u32 = 0x76000;
 
-// Wire constants shared with the mesh protocol crate. They live in
-// `mesh_protocol::mesh_types`; this is the explicit list of what `sdk::light`
-// re-exports so the existing `use crate::types::*;` sites keep resolving.
+// Protocol constants the radio names. Product opcodes live in
+// `mesh_protocol::mesh_types` and are imported by the layers above; the radio
+// deliberately re-exports none of them.
 pub use mesh_protocol::mesh_types::{
     is_unicast_addr, mesh_status_offline_sweeps, mesh_status_timeout_ms, CMD_END_OTA,
     CMD_NOTIFY_MESH_PAIR_END, CMD_OTA_DATA, CMD_START_OTA, DEVICE_ADDR_MASK_DEFAULT,
     DEV_ADDR_PAR_WITH_MAC, GET_DEV_ADDR, GET_GROUP1, GET_GROUP2, GET_GROUP3, GET_STATUS,
-    GET_USER_NOTIFY, LGT_CMD_CONFIG_DEV_ADDR, LGT_CMD_DEL_PAIR, LGT_CMD_DEV_ADDR_RSP,
-    LGT_CMD_KICK_OUT, LGT_CMD_LIGHT_ACK, LGT_CMD_LIGHT_CONFIG_GRP, LGT_CMD_LIGHT_GRP_REQ,
-    LGT_CMD_LIGHT_GRP_RSP1, LGT_CMD_LIGHT_GRP_RSP2, LGT_CMD_LIGHT_GRP_RSP3, LGT_CMD_LIGHT_ONOFF,
-    LGT_CMD_LIGHT_READ_STATUS, LGT_CMD_LIGHT_STATUS, LGT_CMD_MESH_CMD_NOTIFY, LGT_CMD_MESH_PAIR,
-    LGT_CMD_MESH_PAIR_TIMEOUT, LGT_CMD_NOTIFY_MESH, LGT_CMD_SET_DEV_ADDR, LGT_CMD_SET_LIGHT,
-    LGT_CMD_SET_MAC_ADDR, LGT_CMD_SET_MESH_INFO, LGT_CMD_USER_NOTIFY_REQ, LGT_CMD_USER_NOTIFY_RSP,
-    LGT_PANIC_MSG, LGT_POWER_ON, LIGHT_ADD_GRP_PARAM, LIGHT_DEL_GRP_PARAM, LIGHT_OFF_PARAM,
-    LIGHT_ON_PARAM, MAX_GROUP_COUNT, MESH_NODE_MASK_LEN, MESH_NODE_MAX_NUM,
+    GET_USER_NOTIFY, MAX_GROUP_COUNT, MESH_NODE_MASK_LEN, MESH_NODE_MAX_NUM,
     MESH_STATUS_RECORDS_PER_PACKET, MESH_STATUS_SWEEP_MS, MESH_STATUS_TIMEOUT_SAFETY_FACTOR,
     MESH_STATUS_TX_CADENCE_MS, ONLINE_STATUS_TIMEOUT, PAR_READ_MESH_PAIR_CONFIRM,
 };
@@ -32,12 +25,6 @@ pub const AUTH_TIME: u32 = 60;
 
 pub const LIGHT_RX_BUFF_COUNT: usize = 8;
 pub const BLT_FIFO_TX_PACKET_COUNT: usize = 12;
-
-pub enum LightOpType {
-    OpType1 = 1,
-    OpType2 = 2,
-    OpType3 = 3,
-}
 
 #[derive(Clone, Copy)]
 #[repr(C, align(4))]

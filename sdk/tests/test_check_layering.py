@@ -761,8 +761,8 @@ class TestPathBypasses(unittest.TestCase):
     def test_root_crate_file_may_use_one_super(self) -> None:
         # Module depth, not directory depth: a file directly under the root is
         # one `mod` below the crate root, so one `super::` stays inside the
-        # audited tree.  This is the shape `tlsr8266-radio/src/callbacks.rs`
-        # ships.
+        # audited tree. This is the shape a root-crate file such as
+        # `tlsr8266-radio/src/queues.rs` ships.
         self.assertEqual(
             self._audit(
                 "pub mod test_ota { use super::OtaHooks; }", module=("callbacks",)
@@ -1715,86 +1715,88 @@ class TestUartPurityRule(_TempSrcTree):
         self.assert_clean()
 
 
-class TestMeshPurityRule(_TempSrcTree):
-    """`rust/src/mesh/**` production code may not name `uart` or the lamp."""
+class TestProductPurityRule(_TempSrcTree):
+    """`rust/src/product/**` production code may not name the layers above it."""
 
     def test_uart_import_is_rejected(self) -> None:
         path = self.write_src(
-            "mesh/mod.rs", _lines("use crate::uart::on_mesh_rx_packet;")
+            "product/mod.rs", _lines("use crate::uart::send_message;")
         )
-        out = self.assert_violations("1: mesh-upward-dep: crate::uart")
+        out = self.assert_violations("1: product-upward-dep: crate::uart")
         self.assertEqual(
-            out.splitlines()[0], f"{path}:1: mesh-upward-dep: crate::uart"
+            out.splitlines()[0], f"{path}:1: product-upward-dep: crate::uart"
         )
 
-    def test_light_import_is_rejected(self) -> None:
+    def test_mesh_import_is_rejected(self) -> None:
+        # The mesh runtime lives in the platform crate; a product may not grow
+        # its own edge back to the firmware mesh module.
         self.write_src(
-            "mesh/fsm.rs", _lines("pub fn f() { crate::light::device_status_update(); }")
+            "product/mesh.rs", _lines("pub fn f() { crate::mesh::send_mesh_message(); }")
         )
-        self.assert_violations("1: mesh-upward-dep: crate::light")
+        self.assert_violations("1: product-upward-dep: crate::mesh")
 
     def test_tlsr8266_pac_import_is_rejected(self) -> None:
-        self.write_src("mesh/mod.rs", _lines("use tlsr8266_pac::fake_mmio::FakeMmio;"))
-        self.assert_violations("1: mesh-forbidden-crate: tlsr8266_pac")
+        self.write_src("product/mod.rs", _lines("use tlsr8266_pac::fake_mmio::FakeMmio;"))
+        self.assert_violations("1: product-forbidden-crate: tlsr8266_pac")
 
     def test_tlsr8266_radio_is_allowed(self) -> None:
-        # `mesh` owns the node table and drives the radio glue: it is the only
-        # row whose forbidden-crate set omits `tlsr8266_radio`.
+        # The product hands platform events to the radio; it is the only row
+        # whose forbidden-crate set omits `tlsr8266_radio`.
         self.write_src(
-            "mesh/mod.rs",
+            "product/mod.rs",
             _lines(
-                "use tlsr8266_radio::facade::ble_init;",
+                "use tlsr8266_radio::types::PKT_VAL_MAC_APP_TTC;",
                 "use tlsr8266_hal::mcu::clock::clock_time;",
                 "use crate::logging::UartStream;",
-                "pub fn f() { uprintln!(\"mesh\"); }",
+                "pub fn f() { uprintln!(\"product\"); }",
             ),
         )
         self.assert_clean()
 
     def test_super_logging_call_is_allowed(self) -> None:
         # Control for the expression-path scan: `logging` is absent from the
-        # mesh row, so `super::logging::x()` in `mesh/mod.rs` is `crate::logging`
-        # and stays legal in either spelling.
-        self.write_src("mesh/mod.rs", _lines("pub fn f() { super::logging::x(); }"))
+        # product row, so `super::logging::x()` in `product/mod.rs` is
+        # `crate::logging` and stays legal in either spelling.
+        self.write_src("product/mod.rs", _lines("pub fn f() { super::logging::x(); }"))
         self.assert_clean()
 
     def test_every_forbidden_module_is_rejected(self) -> None:
-        banned = sorted(check_layering.SUBSYSTEM_PURITY["mesh"][0])
+        banned = sorted(check_layering.SUBSYSTEM_PURITY["product"][0])
         for module in banned:
             with self.subTest(module=module):
                 _write(
-                    self.src_root / "mesh" / f"{module}.rs",
+                    self.src_root / "product" / f"{module}.rs",
                     _lines(f"use crate::{module}::thing;"),
                 )
         out = self.assert_violations(*[f"crate::{m}" for m in banned])
         self.assertEqual(len(out.splitlines()), len(banned))
 
     def test_composition_root_and_the_isr_layer_are_rejected(self) -> None:
-        # The subsystem docs claim `mesh` never names `app`; `irq` sits above
-        # it.  Both names must be in the row, or the claim is a comment.
+        # The composition root and the ISR layer sit above the product; both
+        # names must be in the row, or the claim is a comment.
         self.write_src(
-            "mesh/mod.rs",
+            "product/mod.rs",
             _lines(
                 "pub fn f() { crate::app::rf_link_data_callback(); }",
                 "pub fn g() { crate::irq::handler(); }",
             ),
         )
         self.assert_violations(
-            "1: mesh-upward-dep: crate::app", "2: mesh-upward-dep: crate::irq"
+            "1: product-upward-dep: crate::app", "2: product-upward-dep: crate::irq"
         )
         self.assertLessEqual(
-            {"app", "irq"}, set(check_layering.SUBSYSTEM_PURITY["mesh"][0])
+            {"app", "irq"}, set(check_layering.SUBSYSTEM_PURITY["product"][0])
         )
 
     def test_forbidden_import_inside_cfg_test_is_accepted(self) -> None:
         self.write_src(
-            "mesh/mod.rs",
+            "product/mod.rs",
             _lines(
                 "pub fn production() {}",
                 "",
                 "#[cfg(test)]",
                 "mod tests {",
-                "    use crate::light::transitions::LIGHT_CMD_CHANNEL;",
+                "    use crate::uart::UART_HW;",
                 "    use tlsr8266_pac::fake_mmio::FakeMmio;",
                 "}",
             ),
@@ -1855,10 +1857,6 @@ class TestSubsystemPurityTable(unittest.TestCase):
                 {"diagnostics", "factory_reset", "ota", "light", "mesh", "app", "irq"},
                 {"tlsr8266_pac", "tlsr8266_radio"},
             ),
-            "mesh": (
-                {"diagnostics", "factory_reset", "ota", "light", "uart", "app", "irq"},
-                {"tlsr8266_pac"},
-            ),
         }
         actual = {
             name: (set(modules), set(crates))
@@ -1878,13 +1876,13 @@ class TestSubsystemPurityTable(unittest.TestCase):
             with self.subTest(row=name):
                 self.assertIn("tlsr8266_pac", crates)
 
-    def test_only_the_mesh_and_product_rows_allow_the_radio_crate(self) -> None:
+    def test_only_the_product_row_allows_the_radio_crate(self) -> None:
         allowed = {
             name
             for name, (_modules, crates) in check_layering.SUBSYSTEM_PURITY.items()
             if "tlsr8266_radio" not in crates
         }
-        self.assertEqual(allowed, {"mesh", "product"})
+        self.assertEqual(allowed, {"product"})
 
     def test_logging_is_allowed_in_the_rows_that_omit_it(self) -> None:
         allowed = {
@@ -1893,7 +1891,7 @@ class TestSubsystemPurityTable(unittest.TestCase):
             if "logging" not in modules
         }
         # A row never names itself, so `logging` is expected too.
-        self.assertEqual(allowed, {"logging", "light", "product", "uart", "mesh"})
+        self.assertEqual(allowed, {"logging", "light", "product", "uart"})
 
     def test_logging_macro_bans_only_the_leaf_subsystems(self) -> None:
         self.assertEqual(
@@ -1909,7 +1907,7 @@ class TestSubsystemPurityTable(unittest.TestCase):
         roots = check_layering.subsystem_roots("/src")
         self.assertEqual(roots["logging"], os.path.join("/src", "logging.rs"))
         self.assertEqual(roots["uart"], os.path.join("/src", "uart"))
-        self.assertEqual(roots["mesh"], os.path.join("/src", "mesh"))
+        self.assertEqual(roots["product"], os.path.join("/src", "product"))
         self.assertEqual(
             check_layering._subsystem_of("/src/logging.rs", roots), "logging"
         )
@@ -2234,10 +2232,10 @@ class TestUnsafeRatchet(unittest.TestCase):
         self.assertEqual(
             check_layering.MAX_PRODUCTION_UNSAFE_BY_CRATE,
             {
-                "tlsr8266_mesh": 14,
+                "tlsr8266_mesh": 12,
                 "tlsr8266-pac": 6,
                 "tlsr8266-hal": 16,
-                "tlsr8266-radio": 6,
+                "tlsr8266-radio": 3,
                 "tlsr8266-platform": 18,
                 "mesh-protocol": 45,
             },

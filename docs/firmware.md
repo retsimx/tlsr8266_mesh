@@ -18,7 +18,7 @@ The firmware builds entirely with LLVM: a forked ARM backend lowers whole-progra
 
 `sdk/build_firmware.py` (invoked by `make`) orchestrates the whole-module LLVM IR pipeline:
 
-1. **Generate per-crate LLVM IR**: Cargo builds `rust/Cargo.toml` (a five-crate workspace: the `tlsr8266_mesh` binary crate plus `crates/mesh-protocol`, `crates/tlsr8266-pac`, `crates/tlsr8266-hal` and `crates/tlsr8266-radio`; `cargo build --package tlsr8266_mesh --lib --release -Z build-std=core --target thumbv6m-none-eabi --message-format=json`) with `RUSTFLAGS="--emit=llvm-ir"`, emitting `.ll` IR files for `core`, dependencies, and the first-party crates. `sdk/build_firmware.py` maps Cargo's JSON `compiler-artifact` records to their exact `.ll` modules and links all first-party modules.
+1. **Generate per-crate LLVM IR**: Cargo builds `rust/Cargo.toml` (a six-crate workspace: the `tlsr8266_mesh` binary crate plus `crates/mesh-protocol`, `crates/tlsr8266-pac`, `crates/tlsr8266-hal`, `crates/tlsr8266-radio` and `crates/tlsr8266-platform`; `cargo build --package tlsr8266_mesh --lib --release -Z build-std=core --target thumbv6m-none-eabi --message-format=json`) with `RUSTFLAGS="--emit=llvm-ir"`, emitting `.ll` IR files for `core`, dependencies, and the first-party crates. `sdk/build_firmware.py` maps Cargo's JSON `compiler-artifact` records to their exact `.ll` modules and links all first-party modules.
 
 2. **Link and optimize whole-program IR**: `llvm-link` merges all selected `.ll` modules into a single bitcode module (`merged.bc`), and `opt` runs the project optimization pipeline (`OPT_PASSES`, inline threshold `50`) to produce `merged_opt.bc`.
 
@@ -116,8 +116,9 @@ their own implementations through the same functions.
 
 | Seam | Path | Purpose |
 |---|---|---|
-| `set_ble_app_hooks` / `set_ota_hooks` | `tlsr8266_radio::callbacks` | Replace the remaining light/mesh-RX and OTA entry points (pairing is no longer a hook: it is the `RadioCoexistence` trait, implemented by `tlsr8266-platform`) with recording or scripted hooks; `reset_for_test()` restores the host-build defaults. |
-| `reset_for_test` | `tlsr8266_radio::queues` | Clear the mesh RX/TX and UART TX queues, flags and drop counters. |
+| `RadioCoexistence` hooks | `tlsr8266_platform::coex::PlatformRadio<P>` | The radio's only route to application behaviour: status notification polling, the bridge slot, pairing service, auth and identity hooks. The platform implements the trait; the old `BleAppHooks`/`OtaHooks` registry is gone. |
+| `reset_for_test` | `tlsr8266_radio::queues` | Clear the UART TX queue, flags and drop counters. |
+| `queues::reset_for_test` | `tlsr8266_platform::mesh::queues` | Clear the mesh RX/TX queues and their drop counters. |
 
 The boot-time configuration seam is `tlsr8266_platform::set_radio_config(cfg)`:
 it installs the radio configuration and derives the rest of the boot state from
@@ -131,8 +132,7 @@ All of these fakes are process-global singletons (one array or map per test
 binary), which is why the suite runs with `--test-threads=1`: each test resets
 the fakes it owns in its fixture (`FakeMmio::reset()`, `FakeFlash::reset()`,
 `fake_clock::reset()`, `fake_crypto::reset()`,
-`callbacks::reset_for_test()`, `queues::reset_for_test()`) instead of paying to
-rebuild the world per test.
+`queues::reset_for_test()`) instead of paying to rebuild the world per test.
 
 > **Coverage tool version:** `nightly-2026-11-20` (Cargo 1.100+ target layout) requires `cargo-llvm-cov >= 0.8.6`. If an older version is already installed locally, upgrade it with `cargo install cargo-llvm-cov --force`.
 

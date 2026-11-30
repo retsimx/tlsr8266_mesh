@@ -15,11 +15,8 @@ use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Instant};
 use fixed::types::{I16F16, U16F16};
 
-use super::{device_status_update, PMW_MAX_TICK};
+use super::{device_status_update, LightCommand, LightCommandBatch, PMW_MAX_TICK};
 use crate::config::{FLASH_ADR_LUM, FLASH_SECTOR_SIZE, MAX_LUM_BRIGHTNESS_VALUE, PWMID_B, PWMID_G};
-use mesh_protocol::mesh_types::{
-    LGT_CMD_LIGHT_ONOFF, LGT_CMD_SET_LIGHT, LIGHT_OFF_PARAM, LIGHT_ON_PARAM,
-};
 use tlsr8266_hal::common::sync::CriticalSectionMutex;
 use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_read_page, flash_write_page};
 use tlsr8266_hal::drivers::pwm::pwm_set_cmp;
@@ -34,12 +31,6 @@ const LIGHT_SAVE_VALID_FLAG: u8 = 0xA5;
 /// Raw mutex backing the light command channel: masks interrupts for the
 /// (short, allocation-free) critical section inside `embassy-sync`.
 type CsRawMutex = embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-
-#[derive(Copy, Clone, Debug)]
-pub struct Message {
-    pub cmd: u8,
-    pub params: [u8; 16],
-}
 
 #[derive(Copy, Clone, Debug)]
 pub struct LightState {
@@ -159,46 +150,60 @@ impl LightTransitionCore {
         }
     }
 
-    fn handle_on_off(&mut self, on: u8) {
-        self.light_onoff_inner(match on {
-            LIGHT_ON_PARAM => true,
-            LIGHT_OFF_PARAM => false,
-            _ => true,
-        });
-    }
-
-    fn handle_transition(&mut self, params: &[u8; 16]) {
+    /// Fold one decoded batch into a single lamp transition.
+    ///
+    /// Must be called with [`LIGHT_HW`] already held: it calls
+    /// `transition_step_inner` through [`Self::begin_transition_inner`] instead
+    /// of the public `transition_step()`. Every present command is accumulated
+    /// into one `(cw, ww, brightness)` decision and applied with exactly one
+    /// `begin_transition_inner` call, so a combined-mask frame keeps one
+    /// transition, one timer start and one persistence decision. `None` slots
+    /// are skipped.
+    ///
+    /// A batch without an on/off gate always re-applies the level, even when no
+    /// mask bit was set: a `SET_LIGHT` frame has always started one transition,
+    /// and a frame that arrives mid-fade therefore parks the lamp where it is.
+    pub(super) fn apply_batch(&mut self, batch: &LightCommandBatch) {
         let mut brightness = self.brightness;
         let mut cw = self.cw_tr.current.to_num();
         let mut ww = self.ww_tr.current.to_num();
+        let mut gate = None;
 
-        if params[8] & 0x1 != 0 {
-            // Brightness
-            brightness = (params[1] as u16) << 8 | params[0] as u16;
+        for command in batch.iter().flatten() {
+            match *command {
+                // On/off only gates the brightness transition, so it takes its
+                // own route below; a decoded batch never mixes it with a level.
+                LightCommand::OnOff(on) => gate = Some(on),
+                LightCommand::SetLevel(level) => {
+                    // Brightness
+                    brightness = level;
 
-            // If we're really changing the brightness, then we should save it soon
-            if self.brightness != brightness {
-                self.last_transition_time = clock_time();
+                    // If we're really changing the brightness, then we should save it soon
+                    if self.brightness != brightness {
+                        self.last_transition_time = clock_time();
+                    }
+
+                    self.brightness = brightness;
+                }
+                LightCommand::SetTemperature(value) => {
+                    // Temperature
+                    cw = MAX_LUM_BRIGHTNESS_VALUE - value;
+                    ww = value;
+                }
+                LightCommand::SetChannels {
+                    cw: channel_cw,
+                    ww: channel_ww,
+                } => {
+                    // Temperature (independent CW/WW)
+                    cw = channel_cw;
+                    ww = channel_ww;
+                }
             }
-
-            self.brightness = brightness
         }
 
-        if params[8] & 0x2 != 0 {
-            // Temperature
-            let value = (params[3] as u16) << 8 | params[2] as u16;
-
-            cw = MAX_LUM_BRIGHTNESS_VALUE - value;
-            ww = value;
-        }
-
-        if params[8] & 0x4 != 0 {
-            // Temperature (independent CW/WW)
-            cw = (params[3] as u16) << 8 | params[2] as u16;
-            ww = (params[5] as u16) << 8 | params[4] as u16;
-        }
-
-        if self.is_light_off() {
+        if let Some(on) = gate {
+            self.light_onoff_inner(on);
+        } else if self.is_light_off() {
             self.begin_transition_inner(cw, ww, 0);
         } else {
             self.begin_transition_inner(cw, ww, brightness);
@@ -276,7 +281,10 @@ pub static LIGHT_HW: CriticalSectionMutex<LightTransitionCore> =
     CriticalSectionMutex::new(LightTransitionCore::new());
 
 /// Commands handed from the BLE stack / main loop to [`super::light_manager_task`].
-pub static LIGHT_CMD_CHANNEL: Channel<CsRawMutex, Message, 10> = Channel::new();
+///
+/// One queue slot is one wire frame, so a combined-mask `SET_LIGHT` frame stays
+/// one batch and reaches [`LightTransitionCore::apply_batch`] as one transition.
+pub static LIGHT_CMD_CHANNEL: Channel<CsRawMutex, LightCommandBatch, 10> = Channel::new();
 
 fn calculate_lumen_map(val: I16F16) -> u32 {
     static COEFF1: U16F16 = U16F16::lit("5.2221");
@@ -387,19 +395,6 @@ pub fn get_current_light_state() -> LightState {
         } else {
             core.brightness_tr.current
         },
-    }
-}
-
-/// Apply one queued command. Each arm takes [`LIGHT_HW`] once; the status
-/// report is a separate lock-once call, so no guard is ever held twice.
-pub(super) fn dispatch_message(msg: Message) {
-    match msg.cmd {
-        LGT_CMD_LIGHT_ONOFF => {
-            LIGHT_HW.lock().handle_on_off(msg.params[0]);
-            device_status_update();
-        }
-        LGT_CMD_SET_LIGHT => LIGHT_HW.lock().handle_transition(&msg.params),
-        _ => {}
     }
 }
 
@@ -592,7 +587,10 @@ pub fn reset_for_test() {
 #[coverage(off)]
 mod tests {
     use super::*;
-    use crate::light::status_probe;
+    use crate::light::{apply, decode_light_command, status_probe};
+    use mesh_protocol::mesh_types::{
+        LGT_CMD_LIGHT_ONOFF, LGT_CMD_SET_LIGHT, LIGHT_OFF_PARAM, LIGHT_ON_PARAM,
+    };
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
     use tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog;
     use tlsr8266_hal::mcu::clock::fake_clock;
@@ -677,64 +675,49 @@ mod tests {
         FakeFlash::write_slice(FLASH_ADR_LUM, &sector);
     }
 
-    /// Create test message for on/off command
-    fn create_onoff_message(on: u8) -> Message {
-        Message {
-            cmd: LGT_CMD_LIGHT_ONOFF,
-            params: [on, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        }
+    /// The on/off parameter block the wire carries for `LGT_CMD_LIGHT_ONOFF`.
+    fn onoff_params(on: u8) -> [u8; 16] {
+        let mut params = [0u8; 16];
+        params[0] = on;
+        params
     }
 
-    /// Create test message for light transition with brightness
-    fn create_brightness_message(brightness: u16) -> Message {
+    /// A `LGT_CMD_SET_LIGHT` block with only the brightness mask bit set.
+    fn brightness_params(brightness: u16) -> [u8; 16] {
         let brightness_bytes = brightness.to_le_bytes();
-        Message {
-            cmd: LGT_CMD_SET_LIGHT,
-            params: [
-                brightness_bytes[0],
-                brightness_bytes[1],
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0x1, // Brightness flag
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ],
-        }
+        let mut params = [0u8; 16];
+        params[0] = brightness_bytes[0];
+        params[1] = brightness_bytes[1];
+        params[8] = 0x1; // Brightness flag
+        params
     }
 
-    /// Create test message for temperature change
-    fn create_temperature_message(temperature: u16) -> Message {
+    /// A `LGT_CMD_SET_LIGHT` block with only the temperature mask bit set.
+    fn temperature_params(temperature: u16) -> [u8; 16] {
         let temp_bytes = temperature.to_le_bytes();
-        Message {
-            cmd: LGT_CMD_SET_LIGHT,
-            params: [
-                0,
-                0,
-                temp_bytes[0],
-                temp_bytes[1],
-                0,
-                0,
-                0,
-                0,
-                0x2, // Temperature flag
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ],
-        }
+        let mut params = [0u8; 16];
+        params[2] = temp_bytes[0];
+        params[3] = temp_bytes[1];
+        params[8] = 0x2; // Temperature flag
+        params
+    }
+
+    /// Decode a lamp frame. Every caller here passes a lamp opcode, so a `None`
+    /// (a frame this product does not own) is a bug; that distinction is pinned
+    /// directly in `light/mod.rs`.
+    fn decode_lamp(op: u8, params: &[u8; 16]) -> LightCommandBatch {
+        decode_light_command(op, params).expect("lamp opcode")
+    }
+
+    /// Queue one wire frame the way the mesh ingress does, then apply it the way
+    /// [`super::super::light_manager_task`] does: the queue is the only path from
+    /// an ingress byte to the lamp.
+    fn queue_and_apply(batch: LightCommandBatch) {
+        crate::light::send_light_commands(batch);
+        let queued = LIGHT_CMD_CHANNEL
+            .try_receive()
+            .expect("the batch must be queued");
+        crate::light::apply(queued);
     }
 
     // --- Basic Initialization Tests ---
@@ -770,40 +753,44 @@ mod tests {
         assert_eq!(state.brightness.to_num::<u16>(), 0);
     }
 
-    // --- Message Sending Tests ---
+    // --- Queue Tests ---
 
     #[test]
-    fn test_send_message_adds_to_channel() {
-        // This test verifies that send_light_message correctly adds messages to the channel
+    fn test_send_batch_adds_to_channel() {
+        // A decoded frame lands in the channel as one batch, unchanged.
 
         reset_for_test();
-        let test_params = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 
-        crate::light::send_light_message(LGT_CMD_LIGHT_ONOFF, test_params);
+        let batch = decode_lamp(LGT_CMD_LIGHT_ONOFF, &onoff_params(LIGHT_ON_PARAM));
+        crate::light::send_light_commands(batch);
 
         assert_eq!(LIGHT_CMD_CHANNEL.len(), 1);
-        let msg = LIGHT_CMD_CHANNEL.try_receive().unwrap();
-        assert_eq!(msg.cmd, LGT_CMD_LIGHT_ONOFF);
-        assert_eq!(msg.params, test_params);
+        assert_eq!(LIGHT_CMD_CHANNEL.try_receive().unwrap(), batch);
     }
 
     #[test]
-    fn test_send_message_does_not_overflow_channel() {
-        // This test verifies that send_light_message doesn't add messages when channel is full
+    fn test_send_batch_does_not_overflow_channel() {
+        // A full queue drops the frame instead of blocking the IRQ caller.
 
         reset_for_test();
 
         // Fill the channel (capacity is 10)
         for i in 0..10 {
-            crate::light::send_light_message(LGT_CMD_LIGHT_ONOFF, [i; 16]);
+            crate::light::send_light_commands(decode_lamp(
+                LGT_CMD_SET_LIGHT,
+                &brightness_params(i),
+            ));
         }
 
         // Try to add one more - should be ignored
-        crate::light::send_light_message(LGT_CMD_LIGHT_ONOFF, [99; 16]);
+        crate::light::send_light_commands(decode_lamp(LGT_CMD_SET_LIGHT, &brightness_params(99)));
 
-        // All 10 retained messages are received in order and the 11th was dropped
+        // All 10 retained batches are received in order and the 11th was dropped
         for i in 0..10 {
-            assert_eq!(LIGHT_CMD_CHANNEL.try_receive().unwrap().params[0], i);
+            assert_eq!(
+                LIGHT_CMD_CHANNEL.try_receive().unwrap(),
+                decode_lamp(LGT_CMD_SET_LIGHT, &brightness_params(i))
+            );
         }
         assert!(LIGHT_CMD_CHANNEL.try_receive().is_err());
     }
@@ -813,7 +800,7 @@ mod tests {
     #[test]
     fn test_handle_on_off_turns_light_on() {
         reset_fakes();
-        // This test verifies that handle_on_off correctly processes LIGHT_ON_PARAM
+        // This test verifies that `LIGHT_ON_PARAM` gates the lamp on
 
         reset_for_test();
         reset_mmio_for_start();
@@ -823,7 +810,10 @@ mod tests {
         // First transition_step call (at t=0, brightness=0)
         fake_clock::set_ticks(1000);
 
-        dispatch_message(create_onoff_message(LIGHT_ON_PARAM));
+        queue_and_apply(decode_lamp(
+            LGT_CMD_LIGHT_ONOFF,
+            &onoff_params(LIGHT_ON_PARAM),
+        ));
 
         // New state should target the saved brightness
         assert_eq!(with_core(|core| core.brightness_tr.to.to_num::<u16>()), 500);
@@ -847,7 +837,10 @@ mod tests {
         // Initial transition_step at brightness=1000
         fake_clock::set_ticks(1000);
 
-        dispatch_message(create_onoff_message(LIGHT_OFF_PARAM));
+        queue_and_apply(decode_lamp(
+            LGT_CMD_LIGHT_ONOFF,
+            &onoff_params(LIGHT_OFF_PARAM),
+        ));
 
         // New state should target brightness 0
         assert_eq!(with_core(|core| core.brightness_tr.to.to_num::<u16>()), 0);
@@ -868,7 +861,10 @@ mod tests {
         // Initial transition_step at brightness=0
         fake_clock::set_ticks(1000);
 
-        dispatch_message(create_onoff_message(0x99)); // Invalid value
+        queue_and_apply(decode_lamp(
+            LGT_CMD_LIGHT_ONOFF,
+            &onoff_params(0x99), // Invalid value
+        ));
 
         assert_eq!(with_core(|core| core.brightness_tr.to.to_num::<u16>()), 300);
 
@@ -880,7 +876,7 @@ mod tests {
     #[test]
     fn test_handle_transition_brightness_only() {
         reset_fakes();
-        // This test verifies that handle_transition correctly processes brightness changes
+        // This test verifies that a brightness-only batch reaches the lamp
 
         reset_for_test();
         reset_mmio_for_start();
@@ -901,7 +897,7 @@ mod tests {
         fake_clock::set_ticks(1000);
         // Initial transition_step at brightness=100 (pwm_set_lum scales values down)
 
-        LIGHT_HW.lock().handle_transition(&params);
+        apply(decode_lamp(LGT_CMD_SET_LIGHT, &params));
 
         assert_eq!(with_core(|core| core.brightness), 0x1234);
         assert_eq!(
@@ -916,7 +912,7 @@ mod tests {
     #[test]
     fn test_handle_transition_temperature_only() {
         reset_fakes();
-        // This test verifies that handle_transition correctly processes temperature changes
+        // This test verifies that a temperature-only batch reaches the lamp
 
         reset_for_test();
         reset_mmio_for_start();
@@ -936,7 +932,7 @@ mod tests {
         // Initial transition_step at brightness=500, cw=MAX
         fake_clock::set_ticks(1000);
 
-        LIGHT_HW.lock().handle_transition(&params);
+        apply(decode_lamp(LGT_CMD_SET_LIGHT, &params));
 
         // CW should be MAX - temperature, WW should be temperature
         assert_eq!(
@@ -951,7 +947,7 @@ mod tests {
     #[test]
     fn test_handle_transition_independent_cw_ww() {
         reset_fakes();
-        // This test verifies that handle_transition correctly processes independent CW/WW
+        // This test verifies that a channels-only batch reaches the lamp
 
         reset_for_test();
         reset_mmio_for_start();
@@ -971,7 +967,7 @@ mod tests {
         // Initial transition_step at brightness=500, cw=MAX
         fake_clock::set_ticks(1000);
 
-        LIGHT_HW.lock().handle_transition(&params);
+        apply(decode_lamp(LGT_CMD_SET_LIGHT, &params));
 
         assert_eq!(with_core(|core| core.cw_tr.to.to_num::<u16>()), 0x1234);
         assert_eq!(with_core(|core| core.ww_tr.to.to_num::<u16>()), 0x5678);
@@ -999,7 +995,7 @@ mod tests {
 
         fake_clock::set_ticks(1000);
 
-        LIGHT_HW.lock().handle_transition(&params);
+        apply(decode_lamp(LGT_CMD_SET_LIGHT, &params));
 
         // Brightness should be set to 0 even though 0x1234 was requested
         assert_eq!(with_core(|core| core.brightness_tr.to.to_num::<u16>()), 0);
@@ -1633,12 +1629,12 @@ mod tests {
         assert_tmr1_started();
     }
 
-    // --- Message Processing Tests ---
+    // --- Queue Processing Tests ---
 
     #[test]
-    fn test_process_message_handles_onoff() {
+    fn test_queued_onoff_reaches_the_lamp() {
         reset_fakes();
-        // This test verifies process_message correctly handles on/off messages
+        // The queue is the only ingress: a queued batch applies in task context.
 
         reset_for_test();
         reset_mmio_for_start();
@@ -1648,10 +1644,10 @@ mod tests {
         // Initial transition_step at brightness=0
         fake_clock::set_ticks(1000);
 
-        let msg = create_onoff_message(LIGHT_ON_PARAM);
-
-        crate::light::send_light_message(msg.cmd, msg.params);
-        dispatch_message(LIGHT_CMD_CHANNEL.try_receive().unwrap());
+        queue_and_apply(decode_lamp(
+            LGT_CMD_LIGHT_ONOFF,
+            &onoff_params(LIGHT_ON_PARAM),
+        ));
 
         assert_eq!(with_core(|core| core.brightness_tr.to.to_num::<u16>()), 500);
 
@@ -1683,11 +1679,13 @@ mod tests {
         assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));
         assert!(LIGHT_CMD_CHANNEL.is_empty());
 
-        // A message wakes the parked receive.
-        let msg = create_onoff_message(LIGHT_ON_PARAM);
-        crate::light::send_light_message(msg.cmd, msg.params);
+        // A batch wakes the parked receive.
+        crate::light::send_light_commands(decode_lamp(
+            LGT_CMD_LIGHT_ONOFF,
+            &onoff_params(LIGHT_ON_PARAM),
+        ));
 
-        // The task consumes and dispatches it, then parks on the empty channel
+        // The task consumes and applies it, then parks on the empty channel
         // again, so the poll as a whole is still pending.
         assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));
 
@@ -1699,9 +1697,9 @@ mod tests {
     }
 
     #[test]
-    fn test_process_message_handles_transition() {
+    fn test_queued_brightness_reaches_the_lamp() {
         reset_fakes();
-        // This test verifies process_message correctly handles transition messages
+        // This test verifies a queued brightness frame changes the target level
 
         reset_for_test();
         reset_mmio_for_start();
@@ -1713,10 +1711,7 @@ mod tests {
         // Initial transition_step at brightness=500, cw=MAX
         fake_clock::set_ticks(1000);
 
-        let msg = create_brightness_message(1000);
-
-        crate::light::send_light_message(msg.cmd, msg.params);
-        dispatch_message(LIGHT_CMD_CHANNEL.try_receive().unwrap());
+        queue_and_apply(decode_lamp(LGT_CMD_SET_LIGHT, &brightness_params(1000)));
 
         assert_eq!(with_core(|core| core.brightness), 1000);
         assert_eq!(
@@ -1725,25 +1720,6 @@ mod tests {
         );
 
         assert_tmr1_started();
-    }
-
-    #[test]
-    fn test_process_message_ignores_unknown_command() {
-        // This test verifies process_message ignores unknown command types
-
-        reset_for_test();
-        let old_brightness = with_core(|core| core.brightness);
-
-        let msg = Message {
-            cmd: 0xFF, // Unknown command
-            params: [0; 16],
-        };
-
-        crate::light::send_light_message(msg.cmd, msg.params);
-        dispatch_message(LIGHT_CMD_CHANNEL.try_receive().unwrap());
-
-        // State should be unchanged
-        assert_eq!(with_core(|core| core.brightness), old_brightness);
     }
 
     // --- Integration Tests ---
@@ -1804,8 +1780,8 @@ mod tests {
         // Initial transition_step at brightness=1000, cw=MAX
 
         // Adjust to warm white (WW high, CW low)
-        let params = create_temperature_message(MAX_LUM_BRIGHTNESS_VALUE - 100);
-        LIGHT_HW.lock().handle_transition(&params.params);
+        let params = temperature_params(MAX_LUM_BRIGHTNESS_VALUE - 100);
+        apply(decode_lamp(LGT_CMD_SET_LIGHT, &params));
 
         assert_eq!(with_core(|core| core.cw_tr.to.to_num::<u16>()), 100);
         assert_eq!(

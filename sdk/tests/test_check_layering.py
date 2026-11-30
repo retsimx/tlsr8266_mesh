@@ -314,7 +314,11 @@ class TestRealTrees(unittest.TestCase):
                 ),
                 f"{path} references the PAC in production code",
             )
-        for path in check_layering.rust_files(str(PLATFORM_ROOT)):
+        platform_paths = check_layering.rust_files(str(PLATFORM_ROOT))
+        test_modules = check_layering.test_only_module_files(platform_paths)
+        for path in platform_paths:
+            if os.path.normpath(path) in test_modules:
+                continue
             text = Path(path).read_text(encoding="utf-8")
             self.assertEqual(
                 check_layering.audit_platform_purity_source(text, path),
@@ -1092,6 +1096,45 @@ class TestPlatformPurityRule(unittest.TestCase):
         violations = check_layering.audit_platform_purity_source(text, "rust/crates/tlsr8266-platform/src/api.rs")
         self.assertEqual(violations, [])
 
+    def test_cfg_test_module_body_is_not_production(self) -> None:
+        # A rejection test has to name the opcodes it rejects.  `#[cfg(test)]`
+        # strips an inline module, so resolving `#[cfg(test)] mod tests;` must
+        # put a separate body file on the same footing.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "tlsr8266-platform" / "src"
+        parent = _write(
+            root / "legacy" / "mod.rs",
+            _lines("pub fn decode() {}", "#[cfg(test)]", "mod tests;"),
+        )
+        body = _write(
+            root / "legacy" / "tests.rs",
+            _lines("pub const LGT_CMD_SET_LIGHT: u8 = 1;"),
+        )
+        self.assertEqual(
+            check_layering.test_only_module_files([str(parent), str(body)]),
+            {os.path.normpath(str(body))},
+        )
+        violations, _ = check_layering.audit_universal(
+            [str(parent), str(body)],
+            str(root),
+            crate_name="tlsr8266-platform",
+        )
+        self.assertEqual(violations, [])
+
+        # Without the `#[cfg(test)]` declaration the same body is production and
+        # the rule fires, so the exemption is the declaration, not the filename.
+        _write(root / "legacy" / "mod.rs", _lines("pub fn decode() {}", "mod tests;"))
+        violations, _ = check_layering.audit_universal(
+            [str(parent), str(body)],
+            str(root),
+            crate_name="tlsr8266-platform",
+        )
+        self.assertTrue(
+            any(item.rule == "platform-purity" for item in violations),
+            violations,
+        )
+
 
 class TestOtaPurityRule(_TempSrcTree):
     """`rust/src/ota/**` production code may not name the layers above it."""
@@ -1792,8 +1835,21 @@ class TestSubsystemPurityTable(unittest.TestCase):
                 {"tlsr8266_pac", "tlsr8266_radio"},
             ),
             "light": (
-                {"diagnostics", "factory_reset", "ota", "uart", "mesh", "app", "irq"},
+                {
+                    "diagnostics",
+                    "factory_reset",
+                    "ota",
+                    "product",
+                    "uart",
+                    "mesh",
+                    "app",
+                    "irq",
+                },
                 {"tlsr8266_pac", "tlsr8266_radio"},
+            ),
+            "product": (
+                {"diagnostics", "factory_reset", "ota", "uart", "mesh", "app", "irq"},
+                {"tlsr8266_pac"},
             ),
             "uart": (
                 {"diagnostics", "factory_reset", "ota", "light", "mesh", "app", "irq"},
@@ -1822,13 +1878,13 @@ class TestSubsystemPurityTable(unittest.TestCase):
             with self.subTest(row=name):
                 self.assertIn("tlsr8266_pac", crates)
 
-    def test_only_the_mesh_row_allows_the_radio_crate(self) -> None:
+    def test_only_the_mesh_and_product_rows_allow_the_radio_crate(self) -> None:
         allowed = {
             name
             for name, (_modules, crates) in check_layering.SUBSYSTEM_PURITY.items()
             if "tlsr8266_radio" not in crates
         }
-        self.assertEqual(allowed, {"mesh"})
+        self.assertEqual(allowed, {"mesh", "product"})
 
     def test_logging_is_allowed_in_the_rows_that_omit_it(self) -> None:
         allowed = {
@@ -1837,7 +1893,7 @@ class TestSubsystemPurityTable(unittest.TestCase):
             if "logging" not in modules
         }
         # A row never names itself, so `logging` is expected too.
-        self.assertEqual(allowed, {"logging", "light", "uart", "mesh"})
+        self.assertEqual(allowed, {"logging", "light", "product", "uart", "mesh"})
 
     def test_logging_macro_bans_only_the_leaf_subsystems(self) -> None:
         self.assertEqual(

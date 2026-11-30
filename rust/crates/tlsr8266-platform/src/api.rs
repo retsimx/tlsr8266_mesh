@@ -179,6 +179,15 @@ pub enum PlatformEvent {
     OtaFailed,
     AuthWindowExpired,
     Pairing(PairingEvent),
+    /// A group was added to (`added`) or removed from this node's group table.
+    GroupChanged {
+        added: bool,
+        group: u16,
+    },
+    /// A new device address was assigned and validated.
+    AddressAssigned {
+        addr: u16,
+    },
 }
 
 /// Completion indication immediately before reboot.

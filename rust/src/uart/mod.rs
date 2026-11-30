@@ -1196,6 +1196,40 @@ mod tests {
         );
     }
 
+    /// Opcode `0x03` still resolves to [`UartCommand::EnableStatusReporting`]
+    /// and dispatches exactly that command, once, with the zero sequence number
+    /// a non-mesh command is acknowledged with. It never resolves to a light
+    /// command: the status refresh belongs to the platform, not the product.
+    #[test]
+    fn test_light_status_opcode_resolves_and_dispatches_the_platform_refresh() {
+        reset_for_test();
+        reset_recorder();
+        set_command_handler(recording_handler);
+        start_bridge();
+
+        let mut msg = empty_frame();
+        msg.data[MSG_TYPE_INDEX] = 0x03;
+        compute_crc(&mut msg);
+
+        assert_eq!(
+            u8::from(UartMsg::LightStatus),
+            0x03,
+            "0x03 is the light-status opcode on the wire"
+        );
+        assert_eq!(
+            decode_command(&msg),
+            Some(UartCommand::EnableStatusReporting),
+            "the status opcode must decode to the platform refresh"
+        );
+
+        assert_eq!(handle_received_frame(&msg), Some([0; 3]));
+        assert_eq!(
+            dispatched().as_slice(),
+            &[UartCommand::EnableStatusReporting],
+            "the transport dispatches the refresh exactly once"
+        );
+    }
+
     #[test]
     fn test_prepare_outgoing_message_updates_counter_crc_and_fingerprint() {
         reset_for_test();

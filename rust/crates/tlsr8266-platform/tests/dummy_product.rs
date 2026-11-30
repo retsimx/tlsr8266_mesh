@@ -304,6 +304,107 @@ fn dummy_products_dispatch_and_coexist_without_hook_swapping() {
     assert_eq!(SENSOR_REBOOT_COUNT.load(Ordering::Relaxed), 1);
 }
 
+// --- product-owned mesh semantics -------------------------------------------------
+
+use mesh_protocol::mesh_types::{
+    LGT_CMD_CONFIG_DEV_ADDR, LGT_CMD_LIGHT_CONFIG_GRP, LGT_CMD_LIGHT_ONOFF, LGT_CMD_SET_LIGHT,
+    LIGHT_ADD_GRP_PARAM, LIGHT_DEL_GRP_PARAM,
+};
+use tlsr8266_platform::mesh::legacy::{decode_admin, AdminCommand};
+
+/// The platform codec owns the legacy administration set, with no product in
+/// the picture: a group-config frame and a device-address frame decode to their
+/// typed [`AdminCommand`].
+#[test]
+fn admin_codec_decodes_administration_payloads_without_a_product() {
+    let mut add_group = [0u8; 16];
+    add_group[0] = LIGHT_ADD_GRP_PARAM;
+    add_group[1] = 0x34;
+    add_group[2] = 0x12;
+    assert_eq!(
+        decode_admin(LGT_CMD_LIGHT_CONFIG_GRP, &add_group),
+        Some(AdminCommand::AddGroup(0x1234)),
+    );
+
+    let mut remove_group = add_group;
+    remove_group[0] = LIGHT_DEL_GRP_PARAM;
+    assert_eq!(
+        decode_admin(LGT_CMD_LIGHT_CONFIG_GRP, &remove_group),
+        Some(AdminCommand::RemoveGroup(0x1234)),
+    );
+
+    // The MAC-match byte at `params[2]` is carried through untouched; the codec
+    // does not interpret it.
+    let mut assign = [0u8; 16];
+    assign[0] = 0x78;
+    assign[1] = 0x56;
+    assign[2] = 0x01;
+    assert_eq!(
+        decode_admin(LGT_CMD_CONFIG_DEV_ADDR, &assign),
+        Some(AdminCommand::AssignAddress {
+            addr: 0x5678,
+            params: assign,
+        }),
+    );
+}
+
+/// The codec never claims a lamp frame: both light opcodes decode to `None`, so
+/// the composition root hands them to the product untouched.
+#[test]
+fn admin_codec_never_claims_a_lamp_frame() {
+    let mut onoff = [0u8; 16];
+    onoff[0] = 1;
+    assert_eq!(
+        decode_admin(LGT_CMD_LIGHT_ONOFF, &onoff),
+        None,
+        "an on/off frame is the lamp's, not the platform's",
+    );
+
+    let mut set_light = [0u8; 16];
+    set_light[8] = 0x07;
+    assert_eq!(
+        decode_admin(LGT_CMD_SET_LIGHT, &set_light),
+        None,
+        "a set-light frame is the lamp's, not the platform's",
+    );
+}
+
+/// A non-light product supplies its own mesh semantics with no platform edit:
+/// [`DummySwitch`] answers the canonical payload by its own rule (it has neither
+/// lamp nor group semantics, so the administration bytes are `Ignored`) and
+/// still `Reply`s with `b"switch"` to its own payload, while [`DummySensor`]
+/// reports `Unsupported` for the same bytes.
+#[test]
+fn non_light_products_own_their_mesh_semantics() {
+    // The canonical `[op, params…]` payload `app.rs` builds for the group-add
+    // frame decoded above.
+    let mut payload = [0u8; 17];
+    payload[0] = LGT_CMD_LIGHT_CONFIG_GRP;
+    payload[1] = LIGHT_ADD_GRP_PARAM;
+    payload[2] = 0x34;
+    payload[3] = 0x12;
+
+    let mut response = MeshResponse::new();
+    assert_eq!(
+        Platform::<DummySwitch>::on_mesh(MeshRequest::new(&payload), &mut response),
+        ProductResult::Ignored,
+        "the switch owns neither lamp nor group frames",
+    );
+    assert_eq!(response.len, 0, "an ignored frame builds no reply");
+
+    assert_eq!(
+        Platform::<DummySensor>::on_mesh(MeshRequest::new(&payload), &mut response),
+        ProductResult::Unsupported,
+        "the sensor refuses every mesh payload",
+    );
+
+    assert_eq!(
+        Platform::<DummySwitch>::on_mesh(MeshRequest::new(b"switch"), &mut response),
+        ProductResult::Reply,
+    );
+    assert_eq!(&response.payload[..response.len as usize], b"switch");
+}
+
 #[test]
 fn independent_profiles_and_gatt_servers_coexist() {
     let switch_profile = PlatformGatt::<DummySwitch>::profile_view(&SWITCH_PLATFORM_PROFILE);

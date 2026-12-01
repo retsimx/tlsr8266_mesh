@@ -156,7 +156,7 @@ impl Product for DummySensor {
     }
 
     fn on_uart(request: UartRequest<'_>, response: &mut UartResponse) -> ProductResult {
-        if request.payload == b"sensor" {
+        if request.payload.starts_with(b"sensor") {
             response.payload[0..6].copy_from_slice(b"sensor");
             response.len = 6;
             ProductResult::Reply
@@ -302,6 +302,44 @@ fn dummy_products_dispatch_and_coexist_without_hook_swapping() {
     assert_eq!(SENSOR_EVENT_COUNT.load(Ordering::Relaxed), 1);
     assert_eq!(SWITCH_REBOOT_COUNT.load(Ordering::Relaxed), 1);
     assert_eq!(SENSOR_REBOOT_COUNT.load(Ordering::Relaxed), 1);
+}
+
+// --- UART bridge routing ----------------------------------------------------------
+
+use mesh_protocol::uart::{compute_crc, UartData, UART_DATA_LEN, UART_PAYLOAD_OFFSET};
+
+/// The declared `Product::on_uart` contract is live, not dormant: a reserved
+/// opcode routed through `bridge::dispatch` reaches a real product and comes back
+/// as a frame with the same opcode.
+#[test]
+fn reserved_uart_opcode_reaches_a_real_product_through_the_bridge() {
+    tlsr8266_platform::uart::reset_for_test();
+
+    let mut frame = UartData {
+        len: UART_DATA_LEN as u32,
+        data: [0; UART_DATA_LEN],
+    };
+    frame.data[2] = mesh_protocol::uart::PRODUCT_OPCODE_MIN;
+    frame.data[UART_PAYLOAD_OFFSET..UART_PAYLOAD_OFFSET + 6].copy_from_slice(b"sensor");
+    compute_crc(&mut frame);
+
+    let dispatch = tlsr8266_platform::uart::bridge::dispatch::<DummySensor>(&frame);
+
+    let reply = dispatch
+        .reply
+        .expect("DummySensor answers a product opcode");
+    assert_eq!(reply.data[2], mesh_protocol::uart::PRODUCT_OPCODE_MIN);
+    assert_eq!(
+        &reply.data[UART_PAYLOAD_OFFSET..UART_PAYLOAD_OFFSET + 6],
+        b"sensor"
+    );
+    assert_eq!(dispatch.sno, [0; 3]);
+    assert!(
+        tlsr8266_platform::uart::bridge::dispatch::<DummySwitch>(&frame)
+            .reply
+            .is_none(),
+        "a product that only handles the request emits no frame"
+    );
 }
 
 // --- product-owned mesh semantics -------------------------------------------------

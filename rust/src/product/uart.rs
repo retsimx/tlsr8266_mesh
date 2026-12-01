@@ -1,9 +1,9 @@
 //! UART ingress for the light product.
 //!
-//! The product has no UART opcode of its own: the bridge owns its frames (the
-//! `0x02`/`0x03` light-control and status ones included) and executes them
-//! above this adapter. The method is therefore total, panic-free and
-//! unreachable in production — the same shape the empty GATT profile has.
+//! The lamp owns no product opcode: the bridge runs the platform opcodes
+//! (`0x02`/`0x03` included) itself and forwards only the reserved `0x80..=0xFE`
+//! range here. The method is therefore reachable but always returns
+//! `Unsupported`, the same shape the empty GATT profile has.
 
 use tlsr8266_platform::api::{ProductResult, UartRequest, UartResponse};
 

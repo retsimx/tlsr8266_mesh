@@ -127,7 +127,6 @@ mod tests {
         tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog::reset();
         tlsr8266_hal::mcu::clock::fake_clock::reset();
         tlsr8266_hal::mcu::crypto::fake_crypto::reset();
-        crate::queues::reset_for_test();
         BLE_ADVERTISING_ENABLED.set(false);
         MESH_DEVICE_ONLINE_STATUS.set(false);
         LIGHT_RX_BUFFER_WRITE_POINTER.set(0);

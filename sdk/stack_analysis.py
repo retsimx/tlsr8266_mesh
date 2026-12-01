@@ -26,11 +26,12 @@ Model and caveats (reported alongside the result):
     the linked symbols). That covers every remaining fn-pointer seam: the light
     subsystem's status-update hook (``light::notify_status_update``, which the
     composition root points at ``platform::mesh::node::update_local_status``)
-    and the ``logging`` / ``uart`` seams C-8 (#70) introduced (``LogSinks``,
-    ``UartTxOps`` and the UART command handler). C-10 (#72) moved the app
-    callback dispatchers into ``tlsr8266-radio``; F-8 (#119) and F-11 (#122)
-    deleted them along with ``BleAppHooks`` / ``MeshEventHooks``, so the table
-    is now 8 legacy edges and carries no app-callback, mesh-relay or OTA row.
+    plus the three embassy-channel waker pads F-11 (#122) inlined. The
+    ``logging`` / ``uart`` seams C-8 (#70) introduced (``LogSinks``,
+    ``UartTxOps`` and the UART command handler) were retired by F-12 (#123):
+    the transport lives in ``tlsr8266-platform::uart`` and names its callers
+    directly, so the table is now 4 legacy edges and carries no app-callback,
+    mesh-relay, OTA or UART/log row.
     An indirect dispatch pushes a return address,
     so it is modelled as a *normal* call, never a tail call. Every entry must
     resolve to exactly one function; otherwise the gate fails rather than
@@ -50,7 +51,7 @@ Usage:
     python3 sdk/stack_analysis.py [--elf _build/lightblemesh] [--top 15]
 
 Strict GATT/project-indirect modeling is the direct-CLI default. Pass
-``--legacy`` only to opt out to the compatibility 8-edge graph.
+``--legacy`` only to opt out to the compatibility 4-edge graph.
 
 It also acts as a build gate: it derives the main/IRQ stack budgets from the
 ELF's linker symbols and exits non-zero if either margin drops below
@@ -120,8 +121,10 @@ WORD_RE = re.compile(
 # instead of a silently missing edge.
 #
 # C-8 (#70) added the ``logging`` / ``uart`` seams: ``LogSinks``, ``UartTxOps``
-# plus the UART command handler. The last four entries below are those slots, in
-# registration order.
+# plus the UART command handler. F-12 (#123) retired all four rows (and the
+# seams themselves): the transport, bridge and panic sink now live in
+# ``tlsr8266-platform::uart`` and ``logging`` names ``send_message`` directly,
+# so no UART or log edge remains here.
 #
 # F-8 (#119) deleted the pairing seams: the radio asks the platform to service
 # pairing through the static ``RadioCoexistence::service_pairing`` call
@@ -150,17 +153,14 @@ WORD_RE = re.compile(
 # ``embassy_executor::raw::waker::wake``. Those three rows keep the pad's real
 # callee charged instead of scoring it as 0 B.
 #
-# The table is 8 entries. A row for a symbol that no longer exists is a hard gate
-# failure (``_resolve_one``), so leaving a stale row in would fail every build.
+# The table is 4 entries. A row for a symbol that no longer exists is a hard
+# gate failure (``_resolve_one``), so leaving a stale row in would fail every
+# build.
 INDIRECT_EDGES: dict[str, tuple[str, ...]] = {
     "notify_status_update": ("update_local_status",),
     "mesh::queues::submit_frame": ("waker::wake",),
     "mesh::queues::enqueue_mesh_tx": ("waker::wake",),
     "mesh::router::dispatch_local": ("waker::wake",),
-    "dispatch_uart_cmd": ("uart_command_hook",),
-    "uart_tx_ops_push": ("enqueue_uart_tx_hook",),
-    "uart_tx_ops_dropped": ("dropped_uart_tx_hook",),
-    "dispatch_log_async": ("log_async_tx_hook",),
 }
 
 # Narrow runtime allowlist used only by strict indirect classification.
@@ -429,7 +429,7 @@ def apply_indirect_edges(
 def apply_strict_indirect_edges(
     funcs: dict[str, Func],
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    """Resolve and append the 8 stable legacy indirect mappings.
+    """Resolve and append the 4 stable legacy indirect mappings.
 
     Project GATT callbacks are intentionally absent: monomorphized ATT dispatch
     must contain no GATT indirect branches, and strict classification fails

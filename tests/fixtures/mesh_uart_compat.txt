@@ -10,6 +10,8 @@ uart.op.light_ctrl = 02
 uart.op.light_status = 03
 uart.op.node_status = 07
 uart.op.ack = ff
+uart.op.product_min = 80
+uart.op.product_max = fe
 
 uart.light_ctrl.dst_start = 3
 uart.light_ctrl.dst_end = 5

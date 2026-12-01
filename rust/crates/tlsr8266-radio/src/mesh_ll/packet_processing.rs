@@ -466,7 +466,6 @@ mod tests {
     fn reset_test_state() {
         crate::coex::TestRadioCoexistence::reset();
         reset_host_fakes();
-        crate::queues::reset_for_test();
     }
 
     // ================================================================================

@@ -1,10 +1,10 @@
 //! Host tests for [`super`]: moved verbatim from `node/mod.rs`.
 
 use super::*;
+use crate::uart::queues::TX_CHANNEL;
 use mesh_protocol::uart::UART_DATA_LEN;
 use tlsr8266_hal::mcu::clock::fake_clock;
 use tlsr8266_radio::host_mmio::FakeMmio;
-use tlsr8266_radio::queues::UART_TX_CHANNEL;
 
 include!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -26,7 +26,7 @@ fn reset_node_state() {
     fake_clock::set_ticks(10 * 32_000_000);
 
     queues::reset_for_test();
-    tlsr8266_radio::queues::reset_for_test();
+    crate::uart::queues::reset_for_test();
     crate::mesh::addressing::reset_for_test();
     crate::mesh::addressing::set_device_address(0x10);
     observations::set_enabled(false);
@@ -54,11 +54,11 @@ fn node(dev_adr: u8, sn: u8, par: [u8; MESH_NODE_ST_PAR_LEN]) -> MeshNodeStValT 
 }
 
 fn uart_frames() -> usize {
-    UART_TX_CHANNEL.len()
+    TX_CHANNEL.len()
 }
 
 fn drain_uart() {
-    while UART_TX_CHANNEL.try_receive().is_ok() {}
+    while TX_CHANNEL.try_receive().is_ok() {}
 }
 
 /// Seed one remote at `index` with `miss` as its sweep age.
@@ -583,7 +583,7 @@ fn test_sweep_reports_a_timed_out_node_offline() {
     assert_eq!(node_at(1).miss, 0);
     assert_eq!(uart_frames(), 1);
 
-    let msg = UART_TX_CHANNEL.try_receive().expect("offline observation");
+    let msg = TX_CHANNEL.try_receive().expect("offline observation");
     assert_eq!(&msg.data[3..6], &[0x20, 0, 1], "offline with par[0] set");
 }
 
@@ -791,7 +791,7 @@ fn test_report_enable_sends_the_initial_dump() {
     report_enable(true);
 
     assert_eq!(uart_frames(), 1);
-    let msg = UART_TX_CHANNEL.try_receive().expect("dump frame");
+    let msg = TX_CHANNEL.try_receive().expect("dump frame");
     assert_eq!(
         &msg.data[3..12],
         &[0x10, 1, 1, 0x20, 1, 0, 0x30, 0, 1],
@@ -832,8 +832,8 @@ fn test_report_enable_initial_dump_batches_over_thirteen() {
 
     report_enable(true);
 
-    let first = UART_TX_CHANNEL.try_receive().expect("first batch");
-    let second = UART_TX_CHANNEL.try_receive().expect("second batch");
+    let first = TX_CHANNEL.try_receive().expect("first batch");
+    let second = TX_CHANNEL.try_receive().expect("second batch");
     assert_eq!(first.data, expected(0xA0, 13));
     assert_eq!(second.data, expected(0xAD, 7));
 }
@@ -1055,7 +1055,7 @@ fn test_update_local_status_stores_the_parameters() {
     assert_eq!(report_mask_for_test()[0] & 1, 1, "self is flagged");
     assert_eq!(uart_frames(), 1);
 
-    let msg = UART_TX_CHANNEL.try_receive().expect("self observation");
+    let msg = TX_CHANNEL.try_receive().expect("self observation");
     assert_eq!(&msg.data[3..6], &[0x10, 1, 1]);
 }
 

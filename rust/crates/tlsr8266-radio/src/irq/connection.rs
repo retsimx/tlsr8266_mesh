@@ -519,12 +519,6 @@ mod tests {
         // The coexistence plan is process-wide too: start every test on the
         // pass-through plan so the connected-state handler runs its full body.
         crate::coex::TestRadioCoexistence::reset();
-
-        // Reset the radio-owned transport queue so each test starts from a
-        // known-clean state. The mesh RX/TX queues and the UART statics belong
-        // to the platform and the firmware fixture now, not to this crate, so
-        // they are deliberately not touched here.
-        crate::queues::reset_for_test();
     }
 
     /// Tests that the connection event counter is incremented on every call.

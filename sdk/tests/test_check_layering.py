@@ -284,8 +284,21 @@ class TestRealTrees(unittest.TestCase):
         # asserts the real tree, which is what makes the table a ratchet rather
         # than a migration.
         roots = check_layering.subsystem_roots(str(SRC_ROOT))
-        purity = check_layering.subsystem_roots(str(SRC_ROOT))
+        skipped = set()
         for name, subsystem_root in roots.items():
+            # A row may outlive its subsystem: F-12 (#123) moved the UART
+            # transport into `tlsr8266-platform` and kept the row as a
+            # regression guard, so an absent root has nothing to audit.  Only a
+            # declared retired subsystem may be absent — a second disappearance
+            # must fail the equality assertion below.
+            if not os.path.exists(subsystem_root):
+                self.assertIn(
+                    name,
+                    check_layering.RETIRED_SUBSYSTEMS,
+                    f"{name} is absent but is not declared retired",
+                )
+                skipped.add(name)
+                continue
             with self.subTest(subsystem=name):
                 # `logging` is a single module file, not a directory.
                 paths = (
@@ -298,9 +311,10 @@ class TestRealTrees(unittest.TestCase):
                     paths,
                     str(SRC_ROOT),
                     enforce_budget=False,
-                    purity_roots=purity,
+                    purity_roots=roots,
                 )
                 self.assertEqual(violations, [])
+        self.assertEqual(skipped, set(check_layering.RETIRED_SUBSYSTEMS))
 
     def test_shipping_additional_rules_are_clean(self) -> None:
         # `app-pac` and `logging-macro` are live rules on the real tree, so they
@@ -1134,6 +1148,57 @@ class TestPlatformPurityRule(unittest.TestCase):
             any(item.rule == "platform-purity" for item in violations),
             violations,
         )
+
+    def test_file_module_resolves_its_test_body_and_the_source_stays_audited(
+        self,
+    ) -> None:
+        # F-12 (#123): `uart/bridge.rs` declares `#[cfg(test)] mod tests;`, so the
+        # body lives in `uart/bridge/tests.rs`. Both module shapes must resolve —
+        # and the declaring source file is still production.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "tlsr8266-platform" / "src"
+        dir_parent = _write(
+            root / "legacy" / "mod.rs",
+            _lines("pub fn decode() {}", "#[cfg(test)]", "mod tests;"),
+        )
+        dir_body = _write(
+            root / "legacy" / "tests.rs",
+            _lines("pub const LGT_CMD_SET_LIGHT: u8 = 1;"),
+        )
+        file_parent = _write(
+            root / "bridge.rs",
+            _lines("pub fn decode() {}", "#[cfg(test)]", "mod tests;"),
+        )
+        file_body = _write(
+            root / "bridge" / "tests.rs",
+            _lines("pub const LGT_CMD_SET_LIGHT: u8 = 1;"),
+        )
+
+        paths = [str(dir_parent), str(dir_body), str(file_parent), str(file_body)]
+        self.assertEqual(
+            check_layering.test_only_module_files(paths),
+            {os.path.normpath(str(dir_body)), os.path.normpath(str(file_body))},
+        )
+        violations, _ = check_layering.audit_universal(
+            paths, str(root), crate_name="tlsr8266-platform"
+        )
+        self.assertEqual(violations, [])
+
+        # The declaring file has no exemption of its own: a forbidden term in it
+        # is still a violation while its declared test body stays clean.
+        _write(
+            root / "bridge.rs",
+            _lines(
+                "pub const LGT_CMD_SET_LIGHT: u8 = 1;",
+                "#[cfg(test)]",
+                "mod tests;",
+            ),
+        )
+        violations, _ = check_layering.audit_universal(
+            paths, str(root), crate_name="tlsr8266-platform"
+        )
+        self.assertEqual([item.rule for item in violations], ["platform-purity"])
 
 
 class TestOtaPurityRule(_TempSrcTree):

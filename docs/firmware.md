@@ -117,7 +117,7 @@ their own implementations through the same functions.
 | Seam | Path | Purpose |
 |---|---|---|
 | `RadioCoexistence` hooks | `tlsr8266_platform::coex::PlatformRadio<P>` | The radio's only route to application behaviour: status notification polling, the bridge slot, pairing service, auth and identity hooks. The platform implements the trait; the old `BleAppHooks`/`OtaHooks` registry is gone. |
-| `reset_for_test` | `tlsr8266_radio::queues` | Clear the UART TX queue, flags and drop counters. |
+| `reset_for_test` | `tlsr8266_platform::uart` | Clear the platform UART transport: TX/RX queue contents, latches, flags and drop counters. |
 | `queues::reset_for_test` | `tlsr8266_platform::mesh::queues` | Clear the mesh RX/TX queues and their drop counters. |
 
 The boot-time configuration seam is `tlsr8266_platform::set_radio_config(cfg)`:

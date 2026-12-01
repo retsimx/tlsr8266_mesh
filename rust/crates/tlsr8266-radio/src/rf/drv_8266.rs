@@ -1060,7 +1060,6 @@ mod tests {
     /// Reset the ingress double and the radio globals the SPP path touches.
     fn reset_packet_state() {
         reset_host_fakes();
-        crate::queues::reset_for_test();
         crate::facade::reset_radio_state_for_test();
         SLAVE_LINK_INTERVAL.set(1000 * CLOCK_SYS_CLOCK_1US);
         write_reg_system_tick(0xaabbccdd);

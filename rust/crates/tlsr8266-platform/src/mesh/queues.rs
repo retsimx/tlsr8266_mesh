@@ -68,8 +68,9 @@ static DROPPED_MESH_TX: AtomicU32 = AtomicU32::new(0);
 ///
 /// `fetch_add` needs a 32-bit atomic read-modify-write, which the Cortex-M0 core
 /// does not provide, so the update is a masked load-modify-store. Producers run
-/// in both task and interrupt context.
-fn count_drop(counter: &AtomicU32) {
+/// in both task and interrupt context. [`crate::uart::queues`] shares it: both
+/// queues sit in this crate and drop for the same reason.
+pub(crate) fn count_drop(counter: &AtomicU32) {
     critical_section::with(|_| {
         counter.store(
             counter.load(Ordering::Relaxed).wrapping_add(1),

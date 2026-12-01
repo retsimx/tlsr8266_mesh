@@ -3,15 +3,17 @@
 //! The application-layer `uprintln!` logging sink for the TLSR8266 mesh
 //! lighting firmware.
 //!
-//! ## Why the transport is injected
+//! ## Where the bytes go
 //!
 //! Formatting a log line is application work and it is reached from the panic
-//! handler, but the UART transport itself sits *above* this module: the async
-//! sink queues through `queues::enqueue_uart_tx` and the panic sink writes the
-//! DMA buffer directly. `logging` therefore names no transport at all. [`LogSinks`]
-//! is installed once by `app::main_task` (before the boot banner), and every
-//! queued line routes through it. With nothing registered the send is a no-op,
-//! which is what makes `logging` sit below `uart` in the layering graph.
+//! handler, but the transport lives in `tlsr8266-platform`. The async sink
+//! queues each chunk through `tlsr8266_platform::uart::send_message`; the panic
+//! path writes the DMA buffer directly through
+//! `tlsr8266_platform::uart::send_sync_panic`, which `lib.rs` passes to
+//! `send_blocking_with` as its explicit sink. Naming the platform — and never
+//! `tlsr8266_pac` or `tlsr8266_radio` — is what keeps this module below the
+//! transport in the layering graph. There is no registration seam: a queued
+//! frame that cannot fit the transmit channel is dropped and counted there.
 //!
 //! ## Key Responsibilities:
 //! - `UartStream<const N: usize>`: a fixed-capacity byte sink implementing
@@ -21,91 +23,13 @@
 //!   sinks, each with one RTT mirror
 //! - `uprintln!`, `print_to_uart` and `get_uart_stream`
 
-use core::cell::Cell;
 use core::cmp::min;
 use core::fmt::{self, Write};
 use core::slice;
 
-use critical_section::Mutex;
 use mesh_protocol::uart::{
     UartData, UartMsg, UART_DATA_LEN, UART_PAYLOAD_MAX_SIZE, UART_PAYLOAD_OFFSET,
 };
-
-/// The UART transport sink every queued log line is handed to.
-///
-/// The slot is a plain `fn` pointer so the struct is `Copy` and can be copied
-/// out of the critical section in one go — the lock is never held across a sink
-/// call. The panic path does not route through here: `lib.rs` names
-/// `uart::send_sync_panic` directly, through `UartStream::send_blocking_with`,
-/// so the panic call graph keeps a direct edge to the transport.
-///
-/// Ownership runs `app.rs` → `logging`: the provider lives above this module, so
-/// the composition root installs it once, before the boot banner, and a line
-/// logged earlier is dropped rather than routed somewhere unexpected.
-#[derive(Copy, Clone)]
-pub struct LogSinks {
-    /// Queue one frame on the async transport; `true` only when it was queued.
-    pub async_tx: fn(&UartData) -> bool,
-}
-
-/// Test-only stand-in for the sink `app::main_task` registers.
-///
-/// Before this module became sink-injected it reached `uart` directly,
-/// so a host test in another module that logs without registering (the UART RX
-/// drop-report line) still expects its frame. This adapter keeps that
-/// behaviour for test builds only; [`LOG_SINKS`] starts empty in production, so
-/// a line logged before `app::main_task` registers is dropped.
-#[cfg(test)]
-mod test_sinks {
-    use super::UartData;
-
-    pub(super) fn async_tx(msg: &UartData) -> bool {
-        crate::uart::send_message(msg).is_ok()
-    }
-}
-
-#[cfg(test)]
-const TEST_LOG_SINKS: LogSinks = LogSinks {
-    async_tx: test_sinks::async_tx,
-};
-
-#[cfg(not(test))]
-static LOG_SINKS: Mutex<Cell<Option<LogSinks>>> = Mutex::new(Cell::new(None));
-
-#[cfg(test)]
-static LOG_SINKS: Mutex<Cell<Option<LogSinks>>> = Mutex::new(Cell::new(Some(TEST_LOG_SINKS)));
-
-/// Registers the UART sinks.
-///
-/// Called once from `app::main_task` before the boot banner. `#[inline(never)]`
-/// keeps the one-off registration out of `main_task`'s future; the dispatchers
-/// below carry the symbol names `sdk/stack_analysis.py` resolves.
-#[inline(never)]
-pub fn set_log_sinks(sinks: LogSinks) {
-    critical_section::with(|cs| LOG_SINKS.borrow(cs).set(Some(sinks)));
-}
-
-/// Copies the registered sinks out of the critical section, if any.
-fn log_sinks() -> Option<LogSinks> {
-    critical_section::with(|cs| LOG_SINKS.borrow(cs).get())
-}
-
-/// Hands one frame to the async sink. `#[inline(never)]` is load-bearing:
-/// `sdk/stack_analysis.py`'s indirect-edge table binds `dispatch_log_async` to
-/// `app::log_async_tx_hook`, and `OPT_INLINE_THRESHOLD=50` would otherwise fold
-/// this one-call shim into its caller and erase the symbol from the ELF.
-#[inline(never)]
-fn dispatch_log_async(frame: &UartData) -> bool {
-    match log_sinks() {
-        Some(sinks) => (sinks.async_tx)(frame),
-        None => false,
-    }
-}
-
-#[cfg(test)]
-fn reset_log_sinks_for_test() {
-    critical_section::with(|cs| LOG_SINKS.borrow(cs).set(None));
-}
 
 // Define a function to get a new UartStream rather than using a static mutable
 #[inline]
@@ -230,12 +154,13 @@ impl<const N: usize> UartStream<N> {
         unsafe { slice::from_raw_parts(self.out_buffer.as_ptr(), self.length) }
     }
 
-    /// Queues the stream on the async UART channel, one chunk at a time.
+    /// Queues the stream on the platform UART transmit channel, one chunk at a
+    /// time.
     ///
     /// Every log line is mirrored into the SWire ring exactly once, up front.
-    /// The chunks then go to the registered [`LogSinks::async_tx`] (which
-    /// reaches the transport queue), so this sink must never be called from the
-    /// panic handler.
+    /// A chunk the bounded channel cannot take is dropped and counted by the
+    /// transport, exactly like every other producer; logging has no fallback
+    /// path and must never be called from the panic handler.
     pub fn send_async(&self, is_panic: bool) {
         let mut buffer = self.as_bytes();
 
@@ -245,7 +170,7 @@ impl<const N: usize> UartStream<N> {
         while !buffer.is_empty() {
             let len = min(UART_PAYLOAD_MAX_SIZE, buffer.len());
 
-            let _ = dispatch_log_async(&build_uart_frame(buffer, is_panic));
+            let _ = tlsr8266_platform::uart::send_message(&build_uart_frame(buffer, is_panic));
 
             // SAFETY: (5) panic/RTT call graph. `len == min(UART_PAYLOAD_MAX_SIZE,
             // buffer.len())`, so `add(len)` stays inside `buffer` and the remaining length
@@ -258,11 +183,11 @@ impl<const N: usize> UartStream<N> {
     /// mirror.
     ///
     /// This is the panic handler's path: `lib.rs` passes
-    /// `uart::send_sync_panic` by name, so the call is a direct edge on
-    /// the panic call graph (the static stack gate and
-    /// `sdk/stack_analysis.py` both rely on it) rather than an indirect one
-    /// through the registered async sink. `sink` is called on a monomorphised
-    /// generic, so nothing is lost to a dynamic dispatch.
+    /// `tlsr8266_platform::uart::send_sync_panic` by name, so the call is a
+    /// direct edge on the panic call graph (the static stack gate and
+    /// `sdk/stack_analysis.py` both rely on it) rather than the async
+    /// transmit channel. `sink` is called on a monomorphised generic, so
+    /// nothing is lost to a dynamic dispatch.
     ///
     /// The mirror happens exactly once, here: the caller must not mirror the
     /// same bytes again.
@@ -307,10 +232,10 @@ impl<const N: usize> Write for UartStream<N> {
 #[coverage(off)]
 mod tests {
     use super::*;
-    use crate::uart::reset_for_test;
     use core::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Mutex as StdMutex, MutexGuard};
-    use tlsr8266_radio::queues::UART_TX_CHANNEL;
+    use tlsr8266_platform::uart::queues::TX_CHANNEL;
+    use tlsr8266_platform::uart::reset_for_test;
 
     /// The 44-byte frame `build_uart_frame` must produce for `payload`.
     ///
@@ -328,31 +253,8 @@ mod tests {
         }
     }
 
-    /// Installs the test stand-in for `app::main_task`'s log sink, so the
-    /// assertions below observe the frames `logging` produced through the
-    /// registered sink.
-    fn install_test_sinks() {
-        set_log_sinks(TEST_LOG_SINKS);
-    }
-
-    /// Frames the recording sinks were handed, in call order.
-    ///
-    /// `LogSinks` is the module's documented hook seam: [`set_log_sinks`] is
-    /// what `app::main_task` calls in production, so a test that wants to see
-    /// the exact bytes `logging` produces installs a recorder and asserts on
-    /// the recording instead of mocking the transport one layer down.
-    static RECORDED_ASYNC: StdMutex<Vec<UartData>> = StdMutex::new(Vec::new());
     /// Frames handed to the direct sink (`send_blocking_with`'s argument).
     static RECORDED_DIRECT: StdMutex<Vec<UartData>> = StdMutex::new(Vec::new());
-
-    const RECORDING_SINKS: LogSinks = LogSinks {
-        async_tx: record_async,
-    };
-
-    fn record_async(msg: &UartData) -> bool {
-        recorded(&RECORDED_ASYNC).push(*msg);
-        true
-    }
 
     fn record_direct(msg: &UartData) {
         recorded(&RECORDED_DIRECT).push(*msg);
@@ -362,33 +264,8 @@ mod tests {
         sink.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn async_frames() -> Vec<UartData> {
-        recorded(&RECORDED_ASYNC).clone()
-    }
-
     fn direct_frames() -> Vec<UartData> {
         recorded(&RECORDED_DIRECT).clone()
-    }
-
-    /// Installs [`RECORDING_SINKS`] and restores the test default on drop.
-    ///
-    /// The sink is process-wide, so an RAII guard keeps a failing assertion
-    /// from leaking the recorder into the next test.
-    struct RecordingSinks;
-
-    impl RecordingSinks {
-        fn install() -> Self {
-            recorded(&RECORDED_ASYNC).clear();
-            recorded(&RECORDED_DIRECT).clear();
-            set_log_sinks(RECORDING_SINKS);
-            Self
-        }
-    }
-
-    impl Drop for RecordingSinks {
-        fn drop(&mut self) {
-            install_test_sinks();
-        }
     }
 
     /// Calls made to the direct sink in the `send_blocking_with` test.
@@ -399,12 +276,11 @@ mod tests {
     }
 
     /// A single-chunk line must reach the sink exactly once, framed as a print
-    /// message, and must never reach the async sink.
+    /// message, and must never reach the async transmit channel.
     #[test]
     fn test_send_blocking_with_single_chunk_frame() {
         reset_for_test();
-        // The registered sink is installed and must stay untouched.
-        let _sinks = RecordingSinks::install();
+        recorded(&RECORDED_DIRECT).clear();
 
         let mut stream = UartStream::<128>::new();
         let test_data = b"Hello UART";
@@ -419,7 +295,7 @@ mod tests {
             "the exact frame must reach the sink, exactly once"
         );
         assert!(
-            async_frames().is_empty(),
+            TX_CHANNEL.try_receive().is_err(),
             "a direct send must never reach the async sink"
         );
     }
@@ -427,7 +303,7 @@ mod tests {
     #[test]
     fn test_send_blocking_with_panic_mode() {
         reset_for_test();
-        let _sinks = RecordingSinks::install();
+        recorded(&RECORDED_DIRECT).clear();
 
         let mut stream = UartStream::<128>::new();
         let test_data = b"Panic message!";
@@ -441,7 +317,7 @@ mod tests {
             vec![expected_frame(test_data, UartMsg::PanicMessage)],
             "the exact frame must reach the sink, exactly once"
         );
-        assert!(async_frames().is_empty());
+        assert!(TX_CHANNEL.try_receive().is_err());
     }
 
     #[test]
@@ -452,32 +328,30 @@ mod tests {
     #[test]
     fn test_uart_stream_send_async_routes_through_queue() {
         reset_for_test();
-        install_test_sinks();
 
         let mut stream = UartStream::<128>::new();
         let test_data = b"Hello async";
         assert_eq!(stream.write_all(test_data), Ok(()));
 
-        // The async sink routes through the transport queue, never the driver.
+        // The async sink names the platform transport directly; the driver is
+        // never touched from this module.
         stream.send_async(false);
 
-        let queued = UART_TX_CHANNEL.try_receive().expect("one frame queued");
+        let queued = TX_CHANNEL.try_receive().expect("one frame queued");
         assert_eq!(queued, expected_frame(test_data, UartMsg::PrintMessage));
         assert!(
-            UART_TX_CHANNEL.try_receive().is_err(),
+            TX_CHANNEL.try_receive().is_err(),
             "one chunk means exactly one frame"
         );
     }
 
     /// `send_blocking_with` must hand every chunk to the sink it was given and
-    /// mirror the whole line into the ring exactly once: it neither consults the
-    /// registered sinks nor routes the frames a second time, so a 100-byte line
-    /// produces three frames, not six.
+    /// mirror the whole line into the ring exactly once: it never queues on the
+    /// async transport, so a 100-byte line produces three direct calls, not six.
     #[test]
     fn test_send_blocking_with_hands_each_chunk_to_the_given_sink_once() {
         reset_for_test();
-        // The registered sinks are installed and must stay untouched.
-        let _sinks = RecordingSinks::install();
+        recorded(&RECORDED_DIRECT).clear();
         DIRECT_SINK_CALLS.store(0, Ordering::Relaxed);
 
         let mut stream = UartStream::<128>::new();
@@ -490,35 +364,12 @@ mod tests {
         assert_eq!(
             DIRECT_SINK_CALLS.load(Ordering::Relaxed),
             3,
-            "one call per chunk, and the mirror/registration paths add none"
+            "one call per chunk, and the mirror path adds none"
         );
         assert!(
-            direct_frames().is_empty() && async_frames().is_empty(),
-            "the registered sink must not see the frames of a direct send"
+            direct_frames().is_empty() && TX_CHANNEL.try_receive().is_err(),
+            "a direct send must not reach the recording or the async transport"
         );
-    }
-
-    /// Before `app::main_task` registers the sink, a log line must be dropped:
-    /// no transport may be reached from this module.
-    ///
-    /// This is the one test that clears the crate-wide test default, so it puts
-    /// it back: other modules' tests log without registering (see `test_sinks`).
-    #[test]
-    fn test_unregistered_sink_drops_log_lines() {
-        reset_for_test();
-        reset_log_sinks_for_test();
-
-        let mut stream = UartStream::<128>::new();
-        assert_eq!(stream.write_all(b"lost line"), Ok(()));
-
-        stream.send_async(false);
-
-        assert!(
-            UART_TX_CHANNEL.try_receive().is_err(),
-            "an unregistered sink must not reach the async transport"
-        );
-
-        install_test_sinks();
     }
 
     #[test]

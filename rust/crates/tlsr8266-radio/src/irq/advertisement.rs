@@ -177,7 +177,6 @@ mod tests {
         tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog::reset();
         tlsr8266_hal::mcu::clock::fake_clock::reset();
         tlsr8266_hal::mcu::crypto::fake_crypto::reset();
-        crate::queues::reset_for_test();
     }
 
     /// Helper function to reset global state to known values for test isolation.

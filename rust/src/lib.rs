@@ -18,7 +18,6 @@ mod ota;
 mod product;
 #[cfg(target_os = "none")]
 mod startup;
-mod uart;
 pub mod version;
 
 /// Bit-manipulation macros live in the PAC crate; re-exported here so existing
@@ -57,10 +56,10 @@ pub fn panic(info: &PanicInfo) -> ! {
 
         let _ = core::fmt::Write::write_fmt(&mut stream, format_args!("{}", info));
 
-        // The sink is named directly (not the registered sinks) so the panic
-        // path keeps a direct call edge to it. One RTT mirror happens inside
-        // `send_blocking_with`; do not mirror again.
-        stream.send_blocking_with(true, uart::send_sync_panic);
+        // The sink is named directly (not the async transmit channel) so the
+        // panic path keeps a direct call edge to the platform transport. One
+        // RTT mirror happens inside `send_blocking_with`; do not mirror again.
+        stream.send_blocking_with(true, tlsr8266_platform::uart::send_sync_panic);
         diagnostics::write_panic_bytes(stream.as_bytes());
 
         tlsr8266_hal::pm::light_sw_reboot();

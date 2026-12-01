@@ -23,6 +23,18 @@ pub const UART_CRC_OFFSET: usize = 42;
 /// Bytes available to a frame payload between the command byte and the CRC.
 pub const UART_PAYLOAD_MAX_SIZE: usize = UART_CRC_OFFSET - UART_PAYLOAD_OFFSET; // 39 bytes
 
+/// First opcode reserved for product-local commands.
+pub const PRODUCT_OPCODE_MIN: u8 = 0x80;
+
+/// Last opcode reserved for product-local commands (`0xFF` is the ACK marker).
+pub const PRODUCT_OPCODE_MAX: u8 = 0xfe;
+
+/// Whether `op` is in the product-local range the platform forwards to
+/// `Product::on_uart`. Platform opcodes (`0x01-0x07`) and the `0xFF` ACK are not.
+pub const fn is_product_opcode(op: u8) -> bool {
+    op >= PRODUCT_OPCODE_MIN && op <= PRODUCT_OPCODE_MAX
+}
+
 /// UART DMA frame.
 ///
 /// This struct must be a multiple of 16 bytes in size to ensure proper
@@ -57,12 +69,23 @@ pub fn verify_crc(msg: &UartData) -> bool {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum UartMsg {
     //EnableUart = 0x01,      // Sent by the client to enable uart comms - not handled, just a dummy message
-    LightCtrl = 0x02,    // Sent by the client to control the mesh
-    LightStatus = 0x03, // Sent by us to notify when a bulk status message is sent. Sent by the client to force a full refresh of light statuses
-    MeshMessage = 0x04, // Sent by us to notify when a mesh message is sent
-    PanicMessage = 0x05, // Sent by us to provide details of a panic
-    PrintMessage = 0x06, // Sent by us to provide print output
-    NodeStatus = 0x07, // Sent by us for individual node online/offline and on/off change events. Payload: groups of [node_id, online, on_off] (3 bytes each, up to 13 per packet)
+    /// `0x02` — mesh-bridge send: the host asks the platform to relay one mesh
+    /// command. The legacy wire name is `LightCtrl`; the platform owns no lamp
+    /// semantics.
+    LightCtrl = 0x02,
+    /// `0x03` — status refresh / host lifecycle: the host asks for a full status
+    /// refresh (`LightStatus` is the legacy name).
+    LightStatus = 0x03,
+    /// `0x04` — mesh observation: the device relays one accepted mesh frame.
+    MeshMessage = 0x04,
+    /// `0x05` — panic record: the device reports why the previous boot ended.
+    PanicMessage = 0x05,
+    /// `0x06` — log text: the device streams one log line.
+    PrintMessage = 0x06,
+    /// `0x07` — node status: `[node_id, online, on_off]` triples, up to 13 per
+    /// packet.
+    NodeStatus = 0x07,
+    /// `0xff` — ACK marker: byte 1 of a frame answering a host counter.
     Ack = 0xff,
 }
 
@@ -159,6 +182,22 @@ mod tests {
             !verify_crc(&msg),
             "a zeroed trailer must not pass the CRC check"
         );
+    }
+
+    /// The reserved range is exactly `0x80..=0xFE`: both ends included, the
+    /// platform opcodes below it and the `0xFF` ACK above it excluded.
+    #[test]
+    fn is_product_opcode_matches_only_the_reserved_range() {
+        assert_eq!(PRODUCT_OPCODE_MIN, 0x80);
+        assert_eq!(PRODUCT_OPCODE_MAX, 0xfe);
+
+        assert!(is_product_opcode(0x80), "the first reserved opcode");
+        assert!(is_product_opcode(0xfe), "the last reserved opcode");
+
+        assert!(!is_product_opcode(0x00), "no opcode");
+        assert!(!is_product_opcode(0x07), "the last platform opcode");
+        assert!(!is_product_opcode(0x7f), "just below the range");
+        assert!(!is_product_opcode(0xff), "the ACK marker");
     }
 
     #[test]

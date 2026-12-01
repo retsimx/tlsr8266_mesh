@@ -8,8 +8,7 @@
 //! crates and the HAL, and nothing else: **it must never name the application
 //! layer** (`app`, `config`, `version`, `ota`, `uart`, `mesh`, `light`,
 //! `diagnostics`, `logging`). Everything the firmware owes the radio arrives
-//! through the [`queues`] seam, installed once at boot by the composition root,
-//! or through the [`RadioCoexistence`] hooks.
+//! through the [`RadioCoexistence`] hooks.
 //!
 //! Module map (normative, issue #72 / design 032 §3):
 //!
@@ -70,7 +69,6 @@ pub mod host_mmio {
 
 pub mod facade;
 pub mod irq;
-pub mod queues;
 pub mod types;
 
 /// The radio surface the firmware names: identity, pairing, link state and the

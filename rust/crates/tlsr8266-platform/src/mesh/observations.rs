@@ -9,9 +9,9 @@
 //!   traffic this device relayed or consumed.
 //!
 //! Both wire layouts are contracts with the host daemon and do not change here.
-//! Transport is not this module's business: frames go onto the radio's UART
-//! transmit channel, which a task drains. Reporting is opt-in, so a device with
-//! no host attached produces no frames.
+//! Transport is not this module's business: frames go onto the platform's UART
+//! transmit channel, which the UART transport task drains. Reporting is opt-in,
+//! so a device with no host attached produces no frames.
 //!
 //! Raw-frame reporting used to live on the product contract
 //! (`Product::on_mesh_observed`) because the UART bridge sat above the mesh.
@@ -155,7 +155,7 @@ pub fn observe_frame(pkt: &Packet) {
     msg.data[VALUE_VENDOR..VALUE_VENDOR + 2].copy_from_slice(&value.vendor_id.to_le_bytes());
     msg.data[VALUE_PAR..VALUE_PAR + 10].copy_from_slice(&value.par);
 
-    let _ = tlsr8266_radio::queues::enqueue_uart_tx(&msg);
+    let _ = crate::uart::queues::enqueue_tx(&msg);
 }
 
 /// Restore this module's statics to their power-on values.
@@ -189,15 +189,15 @@ pub fn send_node_changes(entries: &[(u8, u8, u8)]) {
             uart_msg.data[3 + i * 3 + 1] = online;
             uart_msg.data[3 + i * 3 + 2] = on_off;
         }
-        let _ = tlsr8266_radio::queues::enqueue_uart_tx(&uart_msg);
+        let _ = crate::uart::queues::enqueue_tx(&uart_msg);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uart::queues::TX_CHANNEL;
     use mesh_protocol::packet_types::{PacketL2capHead, PacketLlApp};
-    use tlsr8266_radio::queues::UART_TX_CHANNEL;
 
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -207,7 +207,7 @@ mod tests {
     /// The process-wide UART channel and this module's statics survive between
     /// tests.
     fn reset_uart() {
-        tlsr8266_radio::queues::reset_for_test();
+        crate::uart::queues::reset_for_test();
         reset_for_test();
         addressing::set_device_address(0);
     }
@@ -253,7 +253,7 @@ mod tests {
 
         send_node_changes(&[]);
 
-        assert_eq!(UART_TX_CHANNEL.len(), 0);
+        assert_eq!(TX_CHANNEL.len(), 0);
     }
 
     #[test]
@@ -263,7 +263,7 @@ mod tests {
 
         send_node_changes(&[(0x20, 1, 1)]);
 
-        assert_eq!(UART_TX_CHANNEL.len(), 0);
+        assert_eq!(TX_CHANNEL.len(), 0);
     }
 
     #[test]
@@ -286,8 +286,8 @@ mod tests {
 
         send_node_changes(&[(0x10, 1, 1), (0x20, 1, 0), (0x30, 0, 1)]);
 
-        assert_eq!(UART_TX_CHANNEL.len(), 1);
-        let msg = UART_TX_CHANNEL.try_receive().expect("NodeStatus frame");
+        assert_eq!(TX_CHANNEL.len(), 1);
+        let msg = TX_CHANNEL.try_receive().expect("NodeStatus frame");
         assert_eq!(msg.len as usize, UART_DATA_LEN);
         assert_eq!(msg.data[2], UartMsg::NodeStatus as u8);
         assert_eq!(&msg.data[3..12], &[0x10, 1, 1, 0x20, 1, 0, 0x30, 0, 1]);
@@ -304,9 +304,9 @@ mod tests {
         let entries: [(u8, u8, u8); 14] = core::array::from_fn(|i| (i as u8 + 1, 1, 0));
         send_node_changes(&entries);
 
-        assert_eq!(UART_TX_CHANNEL.len(), 2);
-        let first = UART_TX_CHANNEL.try_receive().expect("first frame");
-        let second = UART_TX_CHANNEL.try_receive().expect("second frame");
+        assert_eq!(TX_CHANNEL.len(), 2);
+        let first = TX_CHANNEL.try_receive().expect("first frame");
+        let second = TX_CHANNEL.try_receive().expect("second frame");
         assert_eq!(first.data[3], 1);
         assert_eq!(first.data[3 + 12 * 3], 13);
         assert_eq!(second.data[3], 14);
@@ -350,8 +350,8 @@ mod tests {
         ];
         send_node_changes(entries.as_slice());
 
-        assert_eq!(UART_TX_CHANNEL.len(), 1);
-        let msg = UART_TX_CHANNEL.try_receive().expect("NodeStatus frame");
+        assert_eq!(TX_CHANNEL.len(), 1);
+        let msg = TX_CHANNEL.try_receive().expect("NodeStatus frame");
         assert_eq!(msg.data[2], fixture.u8("uart.op.node_status").unwrap());
         assert_eq!(msg.len as u8, fixture.u8("uart.packet_length").unwrap());
         assert_eq!(&msg.data[3..12], &[0x20, 1, off, 0x21, 1, on, 0x22, 1, on]);
@@ -373,7 +373,7 @@ mod tests {
 
         observe_frame(&packet);
 
-        assert_eq!(UART_TX_CHANNEL.len(), 0);
+        assert_eq!(TX_CHANNEL.len(), 0);
     }
 
     /// A unicast frame this device sent is not relayed back to its own host.
@@ -387,7 +387,7 @@ mod tests {
 
         observe_frame(&packet);
 
-        assert_eq!(UART_TX_CHANNEL.len(), 0);
+        assert_eq!(TX_CHANNEL.len(), 0);
     }
 
     /// A frame whose `dst`..`par` span was already recorded is not relayed
@@ -406,7 +406,7 @@ mod tests {
 
         observe_frame(&packet);
 
-        assert_eq!(UART_TX_CHANNEL.len(), 0);
+        assert_eq!(TX_CHANNEL.len(), 0);
     }
 
     /// The fingerprint table is a 12-entry FIFO: the oldest entry leaves when
@@ -444,8 +444,8 @@ mod tests {
 
         observe_frame(&packet);
 
-        assert_eq!(UART_TX_CHANNEL.len(), 1);
-        let sent = UART_TX_CHANNEL.try_receive().expect("MeshMessage frame");
+        assert_eq!(TX_CHANNEL.len(), 1);
+        let sent = TX_CHANNEL.try_receive().expect("MeshMessage frame");
         assert_eq!(sent.len as usize, UART_DATA_LEN);
         assert_eq!(sent.data[2], u8::from(UartMsg::MeshMessage));
 

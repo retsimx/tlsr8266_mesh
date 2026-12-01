@@ -18,13 +18,17 @@ All UART packets are exactly **44 bytes** long and have the following layout:
 
 | Offset | Length | Field | Description |
 |--------|--------|-------|-------------|
-| 0 | 1 | Counter | Rolling packet counter (increments with each send) |
-| 1 | 1 | Command type | Command category (see [Command Codes](#command-codes)) |
-| 2 | 1 | Command code | Specific command within the category (or unused for ACK) |
+| 0 | 1 | Counter | Rolling packet counter (mirrored by the ACK) |
+| 1 | 1 | ACK marker | `0xFF` marks an ACK frame, `0x00` otherwise |
+| 2 | 1 | Opcode | Command code (see [Command Codes](#command-codes)) |
 | 3–41 | 39 | Payload | Command-specific data |
 | 42–43 | 2 | CRC16 | CRC-16 checksum of bytes 0–41 (little-endian) |
 
-ACK packets use `0xFF` in the command type field; all other fields are ignored.
+An ACK frame sets `0xFF` in byte 1, and byte 0 mirrors the counter of the frame it
+answers. Bytes 2–4 carry the 3-byte mesh sequence number the mesh assigned to a
+`0x02` (mesh-bridge send); for every other host frame the ACK carries a zero
+sequence number. The remaining payload bytes are zero and the CRC is a normal
+trailer, so an ACK is a well-formed 44-byte packet like any other.
 
 ## Command Codes
 
@@ -33,7 +37,8 @@ ACK packets use `0xFF` in the command type field; all other fields are ignored.
 | Code | Name | Description |
 |------|------|-------------|
 | `0x01` | `ENABLE_UART` | Enable UART reporting mode on the connected device |
-| `0x02` | `LIGHT_CTRL` | Send a mesh command or OTA sub-command to a mesh node |
+| `0x02` | `LIGHT_CTRL` | Mesh-bridge send: relay one mesh command to a mesh node (or carry an OTA sub-command to it). The name is legacy — the firmware treats the opcode as a transport command, not as lamp semantics (see [LIGHT_CTRL Payload Layout](#light_ctrl-payload-layout)) |
+| `0x03` | `LIGHT_STATUS` | Status-refresh request: ask the device to re-enable both report paths and re-send its initial node dump. The ACK for it carries a zero sequence number (`00 00 00`) |
 
 ### Device → Host
 
@@ -43,7 +48,27 @@ ACK packets use `0xFF` in the command type field; all other fields are ignored.
 | `0x04` | `MESH_MESSAGE` | Forwarded mesh network message |
 | `0x05` | `PANIC_MESSAGE` | Firmware panic / error report |
 | `0x06` | `PRINT_MESSAGE` | Debug print output from firmware |
-| `0xFF` | `ACK` | Acknowledgment of a received host command |
+| `0x07` | `NODE_STATUS` | Node liveness and on/off report: up to 13 `[node_id, online, on_off]` triples per packet, starting at payload offset 0 |
+| `0xFF` | `ACK` | Acknowledgment of a received host frame (an ACK marker in byte 1, not an opcode) |
+
+### Product-Local Range
+
+| Code | Name | Description |
+|------|------|-------------|
+| `0x80`–`0xFE` | Product opcodes | Reserved for product-local commands |
+
+Only this range is forwarded to a product handler: the firmware hands the product
+the 39-byte payload and frames any reply with the same opcode. `0xFF` is the ACK
+code and stays outside the range, as do the platform opcodes `0x01`–`0x07`. No
+product opcode exists yet — this firmware's product rejects one as `Unsupported`,
+so a frame in this range is acknowledged with a zero sequence number and produces
+no reply.
+
+A product reply is queued for the transmit task while the request's ACK takes the
+direct path, so a reply may reach the host **before** the ACK for the same
+request. Correlate them by opcode and by the ACK counter in byte 0, never by
+arrival order. No shipped product replies today, so this is unobservable in
+practice.
 
 ## OTA Sub-Commands
 
@@ -59,14 +84,21 @@ OTA update commands are transported inside `LIGHT_CTRL` (`0x02`) packets. The su
 
 ## LIGHT_CTRL Payload Layout
 
-When sending a mesh command (including OTA sub-commands), the `LIGHT_CTRL` payload is structured as follows:
+The legacy `LIGHT_CTRL` name is a wire artefact: on the platform the opcode means
+"relay one mesh command", so the firmware never reads the payload as lamp state.
+It forwards a fixed 13-byte slice to the mesh and records the transport fields
+around it:
 
 | Offset (within payload) | Length | Field | Description |
 |-------------------------|--------|-------|-------------|
 | 0–1 | 2 | Target address | Mesh node address (little-endian 16-bit) |
-| 2 | 1 | Sub-command | OTA command code (e.g. `0x24` for `OTA_START`) |
-| 3 | 1 | Sub-command flags | Additional flags (e.g. `0x00` for none) |
-| 4+ | up to 15 | Data | Sub-command-specific data |
+| 2–14 | 13 | Mesh payload | The 13 bytes relayed into the mesh, unchanged |
+| 15 | 1 | Retransmit count | Mesh retransmission budget for the relayed command |
+| 16 | 1 | ACK-request flag | Non-zero asks the mesh for an acknowledgement |
+
+The ACK for this opcode carries the 3-byte mesh sequence number the mesh assigned
+to the relayed command (see [Packet Structure](#packet-structure)). For OTA, the
+13-byte mesh payload starts with the sub-command and its flags described below.
 
 ## OTA Update Flow
 

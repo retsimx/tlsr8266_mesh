@@ -8,6 +8,7 @@ pub mod gatt;
 pub mod mesh;
 pub mod ota;
 pub mod tasks;
+pub mod uart;
 pub mod window;
 
 pub use tlsr8266_radio::{

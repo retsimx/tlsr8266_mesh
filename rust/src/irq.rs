@@ -98,7 +98,7 @@ fn handle_system_interrupts() {
     }
 
     // Handle UART interrupts for external communication
-    crate::uart::take_rx_and_ack_tx_irq();
+    tlsr8266_platform::uart::take_rx_and_ack_tx_irq();
 }
 
 /// Handles one `SYSTEM_TIMER` interrupt: the BLE state machine.
@@ -188,7 +188,7 @@ mod tests {
         FakeFlash::reset();
         engine::reset_for_test();
         tlsr8266_platform::reset_radio_state_for_test();
-        tlsr8266_radio::queues::reset_for_test();
+        tlsr8266_platform::uart::reset_for_test();
         crate::light::transitions::reset_for_test();
         // The receive buffer pointer is process-global and not part of any reset
         // helper, so pin it before a test drives the RX path.

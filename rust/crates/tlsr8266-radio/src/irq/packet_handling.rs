@@ -469,10 +469,6 @@ mod tests {
         tlsr8266_hal::mcu::clock::fake_clock::reset();
         tlsr8266_hal::mcu::crypto::fake_crypto::reset();
 
-        // Global queues and the duplicate-detection cache outlive every test in
-        // this process: clear them.
-        crate::queues::reset_for_test();
-
         LIGHT_RX_BUFFER_WRITE_POINTER.set(0);
         BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Disconnected);
         BLE_PERIPHERAL_CONNECTION_ACTIVE.set(false);

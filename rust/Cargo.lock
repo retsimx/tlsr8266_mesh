@@ -690,7 +690,6 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "critical-section",
- "embassy-sync",
  "embassy-time",
  "heapless",
  "mesh-protocol",

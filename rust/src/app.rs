@@ -16,11 +16,9 @@ use crate::factory_reset::{self, ResetAction};
 use crate::light::effects::{adv_private_to_bytes, build_vendor_adv_data, led_indicate_step};
 use crate::light::{device_status_update, LightFlashStore, PMW_MAX_TICK};
 use crate::product::{LightPlatform, LightPlatformGatt, LightPlatformRadio, LightProduct};
-use crate::uart::{self, uart_receiver, uart_sender, UartCommand, UartTxOps};
 use crate::uprintln;
 use crate::version::BUILD_VERSION;
 use mesh_protocol::packet_types::Packet;
-use mesh_protocol::uart::UartData;
 use tlsr8266_hal::drivers::pwm::{pwm_set_duty, pwm_start};
 use tlsr8266_hal::mcu::clock::{
     clock_init, is_16mhz_xtal, CLOCK_SYS_CLOCK_1S, CLOCK_SYS_CLOCK_1US,
@@ -70,9 +68,9 @@ pub(crate) const RADIO_CONFIG: tlsr8266_radio::RadioConfig = tlsr8266_radio::Rad
 ///
 /// Boot order is normative (design 018 §5): OTA recovery runs in
 /// `main_entrypoint` before any clock or IRQ exists, then this task brings the
-/// peripherals up, registers every SDK seam **before** `rf_drv_init(true)`
-/// populates the radio, and only then spawns the per-owner tasks and enters the
-/// main loop.
+/// peripherals and the platform UART transport up, installs the remaining
+/// cross-layer hook **before** `rf_drv_init(true)` populates the radio, and only
+/// then spawns the per-owner tasks and enters the main loop.
 #[embassy_executor::task]
 pub async fn main_task(spawner: Spawner) {
     // Minimal compile-time product composition reference. Live callback
@@ -82,31 +80,15 @@ pub async fn main_task(spawner: Spawner) {
     let _light_gatt = LightPlatformGatt::legacy_profile();
     let _light_rf_plan = <LightPlatformRadio as tlsr8266_radio::RadioCoexistence>::auxiliary_rf();
 
-    // Initialise various subsystems needed by uart
+    // Initialise various subsystems needed by the UART transport
     clock_init();
     dma_init();
     gpio_init();
     irq_init();
 
-    // Get uart ready to go early
-    uart::init();
-
-    // Wire the transport's outbound edges to the SDK queue and the command
-    // handler before any traffic (or log line) can occur. `uart` sits below the
-    // SDK, so these adapters — not a compiled-in import — are the only edge from
-    // a frame to a queue slot or a mesh send.
-    uart::set_tx_ops(UartTxOps {
-        enqueue_tx: enqueue_uart_tx_hook,
-        dropped_tx: dropped_uart_tx_hook,
-    });
-    uart::set_command_handler(uart_command_hook);
-
-    // Point the log sink at the UART transport before the first line. `logging`
-    // sits below `uart`, so this adapter — not a compiled-in import — is the only
-    // edge from a log line to the wire.
-    crate::logging::set_log_sinks(crate::logging::LogSinks {
-        async_tx: log_async_tx_hook,
-    });
+    // Get the platform-owned UART transport ready to go early, before the first
+    // log line, so the boot banner reaches a host that is already attached.
+    tlsr8266_platform::uart::init();
 
     // Report why the previous boot ended and mark this one as running
     let reason = boot_init();
@@ -148,14 +130,18 @@ pub async fn main_task(spawner: Spawner) {
         crate::product::light_platform_tasks::mesh_rx(),
     );
 
-    // Start the UART tasks. `uart_sender` parks on `started_signal` until the
+    // Start the UART tasks. `uart_tx` parks on `UART_STARTED_SIGNAL` until the
     // first valid host frame arrives, so a headless light never retries DMA TX
     // for the boot banners.
-    spawn_boot_task(spawner, "uart_receiver", uart_receiver());
     spawn_boot_task(
         spawner,
-        "uart_sender",
-        uart_sender(&tlsr8266_radio::queues::UART_TX_CHANNEL),
+        "uart_rx",
+        crate::product::light_platform_tasks::uart_rx(),
+    );
+    spawn_boot_task(
+        spawner,
+        "uart_tx",
+        crate::product::light_platform_tasks::uart_tx(),
     );
 
     // Start the light command consumer
@@ -184,7 +170,7 @@ pub async fn main_task(spawner: Spawner) {
         main_loop(&mut flash_store).await;
 
         // Clear any uart errors if they've occurred
-        uart::clear_error();
+        tlsr8266_platform::uart::clear_error();
     }
 }
 
@@ -258,60 +244,6 @@ fn log_boot_reset_reason(reason: BootResetReason) {
                 body,
                 ellipsis
             );
-        }
-    }
-}
-
-/// `logging::LogSinks::async_tx`: queue one log frame on the UART transport.
-///
-/// `#[inline(never)]` and no closure on purpose: `sdk/stack_analysis.py`'s
-/// indirect-edge table binds `dispatch_log_async` to this symbol, and a closure
-/// would mangle to `main_task::{{closure}}` and be rejected.
-#[inline(never)]
-fn log_async_tx_hook(msg: &UartData) -> bool {
-    crate::uart::send_message(msg).is_ok()
-}
-
-/// `uart::UartTxOps::enqueue_tx`: one queue slot on the SDK's UART TX channel.
-///
-/// `#[inline(never)]` and no closure: `sdk/stack_analysis.py`'s indirect-edge
-/// table binds `uart_tx_ops_push` to this symbol.
-#[inline(never)]
-fn enqueue_uart_tx_hook(msg: &UartData) -> bool {
-    tlsr8266_radio::queues::enqueue_uart_tx(msg)
-}
-
-/// `uart::UartTxOps::dropped_tx`: how many frames the queue has dropped.
-///
-/// `#[inline(never)]`: the `INDIRECT_EDGES` key for `uart_tx_ops_dropped`.
-#[inline(never)]
-fn dropped_uart_tx_hook() -> u32 {
-    tlsr8266_radio::queues::dropped_uart_tx()
-}
-
-/// `uart::set_command_handler`: execute one host command and return the mesh
-/// sequence number its UART ACK frame must carry.
-///
-/// Every arm returns `[0; 3]` except a light command, whose ACK carries the
-/// real mesh `sno` so the host can correlate the ack with the traffic it
-/// caused. `HostAttached` enables status reporting *before* the initial node
-/// dump that enabling performs, or that first dump is filtered out.
-///
-/// `#[inline(never)]` and no closure on purpose: `sdk/stack_analysis.py`'s
-/// indirect-edge table binds `dispatch_uart_cmd` to this symbol.
-#[inline(never)]
-fn uart_command_hook(cmd: UartCommand) -> [u8; 3] {
-    match cmd {
-        UartCommand::LightCtrl {
-            dst,
-            payload,
-            retransmit,
-            ack,
-        } => tlsr8266_platform::mesh::tx::send_message(&payload, dst, retransmit, ack),
-        UartCommand::EnableStatusReporting | UartCommand::HostAttached => {
-            tlsr8266_platform::mesh::observations::set_enabled(true);
-            tlsr8266_platform::mesh::node::report_enable(true);
-            [0; 3]
         }
     }
 }
@@ -442,6 +374,15 @@ static LAST_REPORTED_RX_DROPS: AtomicU32 = AtomicU32::new(0);
 /// Last mesh TX drop count turned into a log line.
 static LAST_REPORTED_TX_DROPS: AtomicU32 = AtomicU32::new(0);
 
+/// Last UART RX drop count turned into a log line.
+static LAST_REPORTED_UART_RX_DROPS: AtomicU32 = AtomicU32::new(0);
+
+/// Last UART TX drop count turned into a log line.
+static LAST_REPORTED_UART_TX_DROPS: AtomicU32 = AtomicU32::new(0);
+
+/// Last UART TX **queue-overflow** count turned into a log line.
+static LAST_REPORTED_UART_TX_QUEUE_DROPS: AtomicU32 = AtomicU32::new(0);
+
 /// Surface mesh TX queue overflow, one log line per change.
 ///
 /// The platform only counts drops; turning a counter delta into a line here
@@ -492,11 +433,89 @@ fn report_mesh_queue_drops() {
     report_rx_queue_drops();
 }
 
+/// Surface UART transmit drops, one log line per change.
+///
+/// Reads `tx_dropped()`, the retry loop's episode counter — **not**
+/// `queues::dropped_tx()`, the transmit-channel overflow count that
+/// [`report_uart_tx_queue_drops`] below reports. The platform's retry loop bumps
+/// `tx_dropped()` at most once per unresponsive episode (its
+/// `UART_DROP_LOG_PENDING` latch), so the delta here is an episode count and
+/// this cannot report-storm itself.
+fn report_uart_tx_drops() {
+    let tx = tlsr8266_platform::uart::tx_dropped();
+    let delta = critical_section::with(|_| {
+        let last = LAST_REPORTED_UART_TX_DROPS.load(Ordering::Relaxed);
+        if tx == last {
+            None
+        } else {
+            LAST_REPORTED_UART_TX_DROPS.store(tx, Ordering::Relaxed);
+            Some(tx.wrapping_sub(last))
+        }
+    });
+
+    if let Some(delta) = delta {
+        uprintln!("uart tx drop: +{} (total {})", delta, tx);
+    }
+}
+
+/// Surface UART receive-queue overflow, one log line per change.
+fn report_uart_rx_drops() {
+    let rx = tlsr8266_platform::uart::dropped_rx();
+    let delta = critical_section::with(|_| {
+        let last = LAST_REPORTED_UART_RX_DROPS.load(Ordering::Relaxed);
+        if rx == last {
+            None
+        } else {
+            LAST_REPORTED_UART_RX_DROPS.store(rx, Ordering::Relaxed);
+            Some(rx.wrapping_sub(last))
+        }
+    });
+
+    if let Some(delta) = delta {
+        uprintln!("uart rx queue full: +{} (total {})", delta, rx);
+    }
+}
+
+/// Surface UART transmit-queue overflow, one log line per change.
+///
+/// Reads `queues::dropped_tx()`, the counter bumped when the host bridge's
+/// transmit channel is full — a different failure from the retry episode above.
+/// Only reported once the backlog has drained past the halfway mark: a log line
+/// is itself a frame on the queue that overflowed, so reporting into a saturated
+/// queue would drop the report, bump the counter and report again — a storm that
+/// keeps the queue full. Waiting for headroom means the line fits, and the mark
+/// only advances when the report is emitted, so a suppressed delta is delivered
+/// on a later tick instead of being lost.
+fn report_uart_tx_queue_drops() {
+    let total = tlsr8266_platform::uart::queues::dropped_tx();
+    if total == LAST_REPORTED_UART_TX_QUEUE_DROPS.load(Ordering::Relaxed) {
+        return;
+    }
+
+    // Headroom guard: do not advance the mark, so the delta survives.
+    if tlsr8266_platform::uart::queues::TX_CHANNEL.len()
+        > tlsr8266_platform::uart::queues::TX_CAPACITY / 2
+    {
+        return;
+    }
+
+    let delta = critical_section::with(|_| {
+        let last = LAST_REPORTED_UART_TX_QUEUE_DROPS.load(Ordering::Relaxed);
+        LAST_REPORTED_UART_TX_QUEUE_DROPS.store(total, Ordering::Relaxed);
+        total.wrapping_sub(last)
+    });
+
+    uprintln!("uart queue full: tx +{} (total {})", delta, total);
+}
+
 pub async fn main_loop(flash_store: &mut LightFlashStore) {
     #[cfg(not(test))]
     Timer::after(Duration::from_micros(LOOP_INTERVAL_US)).await;
 
     report_mesh_queue_drops();
+    report_uart_tx_drops();
+    report_uart_tx_queue_drops();
+    report_uart_rx_drops();
     light_user_func(flash_store);
     rf_link_slave_proc::<LightPlatformRadio>();
 
@@ -566,10 +585,9 @@ mod tests {
         LED_EVENT_FLASH_2HZ_2S,
     };
     use crate::light::status_probe;
-    use crate::light::transitions::{begin_transition, is_light_off, LIGHT_CMD_CHANNEL};
-    use crate::uart::reset_for_test;
+    use crate::light::transitions::begin_transition;
     use futures::executor::block_on;
-    use mesh_protocol::mesh_types::{LGT_CMD_LIGHT_ONOFF, LGT_PANIC_MSG, LIGHT_ON_PARAM};
+    use mesh_protocol::mesh_types::LGT_PANIC_MSG;
     use mesh_protocol::packet_types::PacketL2capHead;
     use mesh_protocol::uart::{UartData, UartMsg, UART_DATA_LEN};
     use tlsr8266_hal::drivers::flash::fake_flash::{FakeFlash, FakeFlashMode};
@@ -585,13 +603,15 @@ mod tests {
         AdminAction, CredentialChange, PairingEvent, PairingPhase, PlatformEvent,
     };
     use tlsr8266_platform::mesh::addressing::{set_device_address, set_mac_id};
-    use tlsr8266_platform::mesh::node::{MESH_NODE_MAX, MESH_NODE_REPORT_ENABLE};
+    use tlsr8266_platform::mesh::node::MESH_NODE_MAX;
     use tlsr8266_platform::mesh::queues as mesh_queues;
+    use tlsr8266_platform::uart::queues as uart_queues;
+    use tlsr8266_platform::uart::queues::TX_CHANNEL;
+    use tlsr8266_platform::uart::reset_for_test;
     use tlsr8266_platform::{
         is_mesh_pair_enabled, is_security_enabled, pair_setting_flag, set_pair_setting_flag,
         set_paired_login, set_security_enabled, PairAuthState,
     };
-    use tlsr8266_radio::queues::UART_TX_CHANNEL;
     use tlsr8266_radio::rf::drv_8266::BLE_PERIPHERAL_ADVERTISING_ENABLED;
     use tlsr8266_radio::rf::drv_8266::{BLE_SCAN_RESPONSE_INTERVAL_US, PKT_ADV};
     use tlsr8266_radio::{
@@ -644,44 +664,24 @@ mod tests {
         got[0]
     }
 
-    /// How many lamp transitions the fake device saw started.
+    /// Frames the logging sink queued on the platform transport, in order.
     ///
-    /// `tmr1_start` zeroes the 32-bit TMR1 tick counter (0x634) once per
-    /// `begin_transition_inner` / `light_onoff_inner`, so the count of those
-    /// writes is the count of lamp transitions.
-    fn transition_starts() -> usize {
-        FakeMmio::writes()
-            .into_iter()
-            .filter(|write| {
-                write.addr == (0x634 | tlsr8266_pac::REG_BASE_ADDR)
-                    && write.width == 4
-                    && write.value == 0
-            })
-            .count()
-    }
-
-    /// Frames the async log sink recorded, in order.
-    static LOG_FRAMES: std::sync::Mutex<std::vec::Vec<UartData>> =
-        std::sync::Mutex::new(std::vec::Vec::new());
-
-    fn record_log_frame(frame: &UartData) -> bool {
-        LOG_FRAMES.lock().unwrap().push(*frame);
-        true
-    }
-
-    /// Install the recording log sinks and drop every frame captured so far.
-    fn install_log_recorder() {
-        LOG_FRAMES.lock().unwrap().clear();
-        crate::logging::set_log_sinks(crate::logging::LogSinks {
-            async_tx: record_log_frame,
-        });
+    /// Logging names `tlsr8266_platform::uart` directly now, so a line lands on
+    /// the 12-slot transmit channel instead of a registered adapter. The tests
+    /// drain the channel; every line they drive is short enough to fit.
+    fn log_frames() -> std::vec::Vec<UartData> {
+        let mut frames = std::vec::Vec::new();
+        while let Ok(frame) = TX_CHANNEL.try_receive() {
+            frames.push(frame);
+        }
+        frames
     }
 
     // --- Helper Functions ---
 
     /// Resets global state for testing, including the drop-report marks.
     ///
-    /// `LAST_REPORTED_RX/TX_DROPS` are process-wide, so a test that drives
+    /// `LAST_REPORTED*_DROPS` are process-wide, so a test that drives
     /// `main_loop` must start from a zero mark or it inherits the previous
     /// test's delta and logs a line it did not create.
     fn reset_test_globals() {
@@ -690,6 +690,9 @@ mod tests {
         set_first_connection_timestamp(0);
         LAST_REPORTED_RX_DROPS.store(0, Ordering::Relaxed);
         LAST_REPORTED_TX_DROPS.store(0, Ordering::Relaxed);
+        LAST_REPORTED_UART_RX_DROPS.store(0, Ordering::Relaxed);
+        LAST_REPORTED_UART_TX_DROPS.store(0, Ordering::Relaxed);
+        LAST_REPORTED_UART_TX_QUEUE_DROPS.store(0, Ordering::Relaxed);
     }
 
     /// Creates a test Packet with default values
@@ -697,65 +700,6 @@ mod tests {
         Packet {
             head: PacketL2capHead::default(),
         }
-    }
-
-    /// `main_task` is the composition root for the SDK callback seams, but it
-    /// cannot be executed on the host: `rf_drv_init` and `user_init` both touch
-    /// hardware registers, and the slots they fill are private statics owned by
-    /// `sdk::app_att_light` and `sdk::rf_drv`.
-    ///
-    /// What can be pinned here is the structural invariant that makes the wiring
-    /// safe: every registration lives in `main_task`'s body and precedes
-    /// `rf_drv_init(true)`, so an accidental reorder or deletion fails this test.
-    /// That the slots are populated afterwards is proven on target by the HIL
-    /// acceptance run (boot, pairing LED flash, OTA).
-    #[test]
-    fn test_uart_command_hook_light_ctrl_returns_the_mesh_sno() {
-        reset_for_test();
-        mesh_queues::reset_for_test();
-        tlsr8266_platform::mesh::observations::set_enabled(false);
-        set_device_address(0x1234);
-        fake_clock::set_ticks(0x5000);
-
-        let sno = uart_command_hook(UartCommand::LightCtrl {
-            dst: 0x1234,
-            payload: [7; 13],
-            retransmit: 3,
-            ack: true,
-        });
-
-        // The platform builder owns the sequence number; the hook returns it so
-        // the host can correlate the ACK with the command it asked for.
-        assert_eq!(sno, [0x34, 0x62, 0x00]);
-        let local = mesh_queues::MESH_RX_CHANNEL
-            .try_receive()
-            .expect("a device-addressed command is delivered locally");
-        assert!(matches!(
-            local.tag,
-            tlsr8266_radio::FrameIngressTag::RfValidatedAux
-        ));
-        let local_dst = local.packet.ll_app().value.dst;
-        let local_sno = local.packet.ll_app().value.sno;
-        assert_eq!(local_dst, 0x1234);
-        assert_eq!(local_sno, [0x34, 0x62, 0x00]);
-        assert_eq!(
-            sno, local_sno,
-            "the ACK carries the queued command's sequence number"
-        );
-        assert_eq!(
-            mesh_queues::tx_len_for_test(),
-            0,
-            "a device-addressed command has nowhere to be re-transmitted"
-        );
-        assert!(
-            !tlsr8266_platform::mesh::observations::enabled(),
-            "a light command must not touch status reporting"
-        );
-        assert_eq!(
-            UART_TX_CHANNEL.len(),
-            0,
-            "a light command must not emit a status frame"
-        );
     }
 
     /// A mesh queue overflow is logged once per claimed delta, and the mark
@@ -788,23 +732,20 @@ mod tests {
         // wiring, not just the helper.
         block_on(main_loop(&mut LightFlashStore::default()));
 
-        {
-            let frames = LOG_FRAMES.lock().unwrap();
-            assert_eq!(frames.len(), 2, "one line per queue");
-            assert_eq!(
-                frames[0],
-                expected_print(b"mesh queue full: tx +1 (total 1)\n")
-            );
-            assert_eq!(
-                frames[1],
-                expected_print(b"mesh queue full: rx +1 (total 1)\n")
-            );
-        }
+        let frames = log_frames();
+        assert_eq!(frames.len(), 2, "one line per queue");
+        assert_eq!(
+            frames[0],
+            expected_print(b"mesh queue full: tx +1 (total 1)\n")
+        );
+        assert_eq!(
+            frames[1],
+            expected_print(b"mesh queue full: rx +1 (total 1)\n")
+        );
 
         report_mesh_queue_drops();
-        assert_eq!(
-            LOG_FRAMES.lock().unwrap().len(),
-            2,
+        assert!(
+            log_frames().is_empty(),
             "unchanged counters must not log again"
         );
 
@@ -814,166 +755,69 @@ mod tests {
         );
         report_mesh_queue_drops();
 
-        let frames = LOG_FRAMES.lock().unwrap();
-        assert_eq!(frames.len(), 3, "the new delta is logged");
+        let frames = log_frames();
+        assert_eq!(frames.len(), 1, "the new delta is logged");
         assert_eq!(
-            frames[2],
+            frames[0],
             expected_print(b"mesh queue full: rx +1 (total 2)\n")
         );
-        drop(frames);
 
         // Leave the process-wide queues and marks clean for the next test.
         mesh_queues::reset_for_test();
         reset_test_globals();
     }
 
-    /// The `HostAttached` arm enables status reporting *before* the node dump
-    /// that enabling performs, or the first dump is filtered out.
+    /// The UART transmit-queue overflow line waits for the backlog to drain.
+    ///
+    /// The counter can be ahead of the shown value while the queue is saturated:
+    /// the line is itself a frame on that queue, so writing it then would drop
+    /// the report, bump the counter and report again. The mark advances only when
+    /// a line is actually written, so the pending delta lands on a later pass.
     #[test]
-    fn test_uart_command_hook_host_attached_enables_reporting_before_the_dump() {
-        reset_for_test();
-        mesh_queues::reset_for_test();
-        set_device_address(0x0034);
-        tlsr8266_platform::mesh::node::reset_for_test();
-        tlsr8266_platform::mesh::node::init_table();
-        tlsr8266_platform::mesh::observations::set_enabled(false);
-        MESH_NODE_REPORT_ENABLE.store(false, Ordering::Relaxed);
+    fn test_report_uart_tx_queue_drops_waits_for_headroom() {
+        reset_log_capture();
+        reset_test_globals();
 
-        assert_eq!(uart_command_hook(UartCommand::HostAttached), [0; 3]);
-
-        assert!(tlsr8266_platform::mesh::observations::enabled());
-        assert!(
-            MESH_NODE_REPORT_ENABLE.load(Ordering::Relaxed),
-            "the platform's mesh reporting is enabled too"
-        );
-        // The initial dump only reaches the host because the flag was set first.
-        let frame = UART_TX_CHANNEL
-            .try_receive()
-            .expect("the node dump must reach the host");
-        assert_eq!(frame.data[2], UartMsg::NodeStatus as u8);
-        assert_eq!(frame.data[3], 0x34, "the dump reports this node");
-        assert_eq!(frame.data[4], 1, "this node is online");
-    }
-
-    /// The status-refresh arm re-runs the dump and acknowledges with zeros.
-    #[test]
-    fn test_uart_command_hook_enable_status_reporting_reruns_the_dump() {
-        reset_for_test();
-        mesh_queues::reset_for_test();
-        set_device_address(0x0034);
-        tlsr8266_platform::mesh::node::reset_for_test();
-        tlsr8266_platform::mesh::node::init_table();
-        tlsr8266_platform::mesh::observations::set_enabled(false);
-        MESH_NODE_REPORT_ENABLE.store(false, Ordering::Relaxed);
-
-        assert_eq!(
-            uart_command_hook(UartCommand::EnableStatusReporting),
-            [0; 3]
-        );
-
-        assert!(tlsr8266_platform::mesh::observations::enabled());
-        assert!(
-            MESH_NODE_REPORT_ENABLE.load(Ordering::Relaxed),
-            "the platform call ran and enabled mesh reporting"
-        );
-    }
-
-    /// A UART `LightCtrl` frame is a mesh command, never a local lamp command:
-    /// the platform mesh bridge sends it and the lamp command channel stays
-    /// empty, so host traffic can never become an in-process lamp transition.
-    #[test]
-    fn test_uart_light_ctrl_bridges_to_the_mesh_and_never_queues_a_lamp_command() {
-        reset_for_test();
-        mesh_queues::reset_for_test();
-        crate::light::reset_for_test();
-        set_device_address(0x1234);
-        fake_clock::set_ticks(0x5000);
-        FakeMmio::clear_writes();
-
-        // Byte 0 is the operation and bytes 3..13 are its parameters; bytes 1-2
-        // are overwritten with the vendor id on the way out. This payload would
-        // decode as a lamp on/off frame if it reached the product, but the
-        // bridge treats it as an opaque mesh command.
-        let mut payload = [0_u8; 13];
-        payload[0] = LGT_CMD_LIGHT_ONOFF;
-        payload[3] = LIGHT_ON_PARAM;
-
-        let sno = uart_command_hook(UartCommand::LightCtrl {
-            dst: 0x1234,
-            payload,
-            retransmit: 3,
-            ack: true,
-        });
-
-        // The platform builder owns the sequence number and the hook returns it
-        // so the host can correlate the ACK with the command it asked for.
-        assert_eq!(sno, [0x34, 0x62, 0x00]);
-        let local = mesh_queues::MESH_RX_CHANNEL
-            .try_receive()
-            .expect("a device-addressed bridge frame is delivered locally");
-        let local_dst = local.packet.ll_app().value.dst;
-        assert_eq!(
-            local_dst, 0x1234,
-            "the bridge frame keeps the host's destination"
-        );
-        let local_op = local.packet.ll_app().value.op & 0x3f;
-        let local_param = local.packet.ll_app().value.par[0];
-        assert_eq!(
-            local_op, LGT_CMD_LIGHT_ONOFF,
-            "the bridge keeps the host's operation byte"
-        );
-        assert_eq!(
-            local_param, LIGHT_ON_PARAM,
-            "the bridge keeps the host's parameter bytes, uninterpreted"
-        );
-        assert!(
-            LIGHT_CMD_CHANNEL.is_empty(),
-            "a UART bridge frame must never become a local lamp command"
-        );
-        assert_eq!(
-            transition_starts(),
-            0,
-            "the bridge drives no lamp transition"
-        );
-        assert!(is_light_off(), "the lamp keeps its state");
-    }
-
-    /// The UART command handler must reach the platform mesh bridge and nothing
-    /// else: its body may not name a product UART ingress, and `main_task` must
-    /// install exactly this handler. A product that wants a UART opcode needs a
-    /// platform-owned command, not a call from the bridge.
-    #[test]
-    fn test_uart_command_handler_never_reaches_the_product_uart_ingress() {
-        let src = include_str!("app.rs");
-
-        let hook_start = src
-            .find("fn uart_command_hook(cmd: UartCommand) -> [u8; 3] {")
-            .expect("app.rs must define the UART command handler");
-        // Search only the handler body: later tests in this file contain the
-        // needles as string literals.
-        let hook_tail = &src[hook_start..];
-        let hook_body = &hook_tail[..hook_tail
-            .find("\n}\n")
-            .expect("uart_command_hook must be a well-formed body")];
-
-        for needle in ["on_uart(", "LightPlatform::on_uart"] {
-            assert!(
-                !hook_body.contains(needle),
-                "the UART bridge must not call a product's `{needle}`: a host \
-                 frame becomes a mesh command, never a product command"
-            );
+        let msg = UartData {
+            len: UART_DATA_LEN as u32,
+            data: [0; UART_DATA_LEN],
+        };
+        for _ in 0..uart_queues::TX_CAPACITY {
+            assert!(uart_queues::enqueue_tx(&msg));
         }
-        assert!(
-            hook_body.contains("tlsr8266_platform::mesh::tx::send_message("),
-            "the light-control arm must hand the frame to the platform mesh bridge"
+        assert!(!uart_queues::enqueue_tx(&msg), "the TX channel is full");
+        assert_eq!(uart_queues::dropped_tx(), 1);
+
+        report_uart_tx_queue_drops();
+        assert_eq!(
+            TX_CHANNEL.len(),
+            uart_queues::TX_CAPACITY,
+            "no report is written into a saturated queue"
         );
 
-        // The handler `main_task` installs is this function, not a product seam.
-        let head = &src[..hook_start];
-        assert!(
-            head.contains("uart::set_command_handler(uart_command_hook)"),
-            "main_task must install this handler as the transport's command edge"
+        // Drain to exactly halfway: `len > capacity / 2` is false, so the
+        // suppressed delta is delivered now.
+        for _ in 0..uart_queues::TX_CAPACITY / 2 {
+            assert!(TX_CHANNEL.try_receive().is_ok());
+        }
+        report_uart_tx_queue_drops();
+
+        let frames = log_frames();
+        assert_eq!(
+            frames.last(),
+            Some(&expected_print(b"uart queue full: tx +1 (total 1)\n")),
+            "the pending delta is reported once there is headroom"
         );
+
+        report_uart_tx_queue_drops();
+        assert!(
+            TX_CHANNEL.try_receive().is_err(),
+            "an unchanged counter must not log again"
+        );
+
+        // Leave the process-wide queue and marks clean for the next test.
+        reset_for_test();
+        reset_test_globals();
     }
 
     /// `try_send_terminate_packet` must report `false` without a free packet slot
@@ -1631,10 +1475,10 @@ mod tests {
         message
     }
 
-    /// Asserts the async log sink received exactly `text`, chunked the way
+    /// Asserts the logging sink queued exactly `text`, chunked the way
     /// `UartStream::send` packets it.
     fn assert_uart_print(text: &[u8]) {
-        let frames = LOG_FRAMES.lock().unwrap();
+        let frames = log_frames();
         let expected: std::vec::Vec<UartData> =
             text.chunks(PAYLOAD_CHUNK).map(expected_print).collect();
         assert_eq!(
@@ -1647,15 +1491,19 @@ mod tests {
         }
     }
 
-    /// Clears the module statics and the HAL host seams, then installs the
-    /// recording log sinks so a log line is captured instead of reaching the
-    /// real 12-slot UART channel.
+    /// Clears the platform UART transport and the HAL host seams.
+    ///
+    /// Logging queues straight onto the transport, so resetting it is what
+    /// empties the captured frames and the drop counters; the marks are cleared
+    /// too, or the first `main_loop` tick would report an earlier test's drops.
     fn reset_log_capture() {
         reset_for_test();
+        LAST_REPORTED_UART_RX_DROPS.store(0, Ordering::Relaxed);
+        LAST_REPORTED_UART_TX_DROPS.store(0, Ordering::Relaxed);
+        LAST_REPORTED_UART_TX_QUEUE_DROPS.store(0, Ordering::Relaxed);
         FakeMmio::reset();
         FakeAnalog::reset();
         FakeFlash::reset();
-        install_log_recorder();
     }
 
     /// Seed the panic-info sector with the layout `write_panic_bytes` produces:
@@ -1699,10 +1547,7 @@ mod tests {
 
         log_boot_reset_reason(BootResetReason::Clean);
 
-        assert!(
-            LOG_FRAMES.lock().unwrap().is_empty(),
-            "no line may be logged"
-        );
+        assert!(log_frames().is_empty(), "no line may be logged");
     }
 
     #[test]
@@ -1829,10 +1674,7 @@ mod tests {
         });
 
         // No line at all: the invalid flag short-circuits before the length read.
-        assert!(
-            LOG_FRAMES.lock().unwrap().is_empty(),
-            "no line may be logged"
-        );
+        assert!(log_frames().is_empty(), "no line may be logged");
     }
 
     /// AC4: a length beyond the 256-byte sector record is rejected before any
@@ -1848,10 +1690,7 @@ mod tests {
             breadcrumb: CRUMB_MAIN_LOOP,
         });
 
-        assert!(
-            LOG_FRAMES.lock().unwrap().is_empty(),
-            "no line may be logged"
-        );
+        assert!(log_frames().is_empty(), "no line may be logged");
     }
 
     /// AC4: the bounded read can end inside a multi-byte character. The partial

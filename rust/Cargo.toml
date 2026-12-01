@@ -35,6 +35,10 @@ embassy-time = { version = "0.5", features = ["tick-hz-32_000_000"] }
 embassy-executor = { version = "0.10", features = [] }
 embassy-sync = "0.8"
 static_cell = "2"
+# Not named by firmware source: `static_cell` pulls `portable-atomic` in with no
+# atomic RMW on thumbv6m, so this dependency exists only to turn on the
+# `critical-section` fallback. Removing it fails `cargo check --target
+# thumbv6m-none-eabi` in `static_cell` (E0277 `HasCompareExchange`).
 portable-atomic = { version = "1", features = ["critical-section"] }
 heapless = "0.9"
 critical-section = { version = "1.2", features = ["restore-state-u8"] }

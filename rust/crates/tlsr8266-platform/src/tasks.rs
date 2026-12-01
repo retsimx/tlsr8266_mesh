@@ -35,6 +35,16 @@ macro_rules! define_platform_tasks {
             pub async fn heartbeat() {
                 $crate::tasks::platform_heartbeat_loop::<$product>().await;
             }
+
+            #[embassy_executor::task]
+            pub async fn uart_rx() {
+                $crate::uart::runtime::uart_rx_loop::<$product>().await;
+            }
+
+            #[embassy_executor::task]
+            pub async fn uart_tx() {
+                $crate::uart::runtime::uart_tx_loop::<$product>().await;
+            }
         }
     };
 }

@@ -82,7 +82,7 @@ fn reset() {
     crate::mesh::security::reset_security_state_for_test();
     crate::mesh::router::reset_for_test();
     crate::mesh::observations::reset_for_test();
-    tlsr8266_radio::queues::reset_for_test();
+    crate::uart::queues::reset_for_test();
     addressing::reset_for_test();
     addressing::set_device_address(DEVICE);
     MESH_CALLS.store(0, Ordering::Relaxed);
@@ -229,13 +229,13 @@ fn tx_self_addressed_packet_is_report_only() {
 
     block_on(mesh_tx_iteration::<TestProduct>());
 
-    let observed = tlsr8266_radio::queues::UART_TX_CHANNEL
+    let observed = crate::uart::queues::TX_CHANNEL
         .try_receive()
         .expect("the host saw the report-only packet");
     assert_eq!(&observed.data[6..8], &DEVICE.to_le_bytes());
     assert_eq!(&observed.data[8..10], &DEVICE.to_le_bytes());
     assert_eq!(
-        tlsr8266_radio::queues::UART_TX_CHANNEL.len(),
+        crate::uart::queues::TX_CHANNEL.len(),
         0,
         "the host saw it once"
     );
@@ -313,13 +313,13 @@ fn rx_iteration_routes_a_submitted_frame() {
 
     assert_eq!(queues::MESH_RX_CHANNEL.len(), 0, "the frame was consumed");
     assert_eq!(MESH_CALLS.load(Ordering::Relaxed), 1, "local delivery");
-    let observed = tlsr8266_radio::queues::UART_TX_CHANNEL
+    let observed = crate::uart::queues::TX_CHANNEL
         .try_receive()
         .expect("the host saw the routed frame");
     assert_eq!(&observed.data[6..8], &0x20u16.to_le_bytes());
     assert_eq!(&observed.data[8..10], &DEVICE.to_le_bytes());
     assert_eq!(
-        tlsr8266_radio::queues::UART_TX_CHANNEL.len(),
+        crate::uart::queues::TX_CHANNEL.len(),
         0,
         "the host saw it once"
     );

@@ -129,6 +129,27 @@ class MeshUartFixtureTests(unittest.TestCase):
         self.assertEqual(MESH_UART.as_u8("uart.node_status_entry_len"), 3)
         self.assertEqual(MESH_UART.as_u8("uart.node_status_max_entries"), 13)
 
+    def test_product_opcode_range_is_reserved(self):
+        """Only `0x80..=0xFE` is forwarded to `Product::on_uart`."""
+        low_text = MESH_UART.as_str("uart.op.product_min")
+        high_text = MESH_UART.as_str("uart.op.product_max")
+        self.assertEqual(low_text, f"{0x80:02x}")
+        self.assertEqual(high_text, f"{0xFE:02x}")
+        low = int(low_text, 16)
+        high = int(high_text, 16)
+        self.assertLess(low, high)
+        for platform_opcode in (
+            uart_constants.LIGHT_CTRL,
+            uart_constants.LIGHT_STATUS,
+            uart_constants.NODE_STATUS,
+            uart_constants.ACK,
+        ):
+            self.assertFalse(
+                low <= platform_opcode <= high,
+                f"platform opcode {platform_opcode:#04x} must stay outside the "
+                "product range",
+            )
+
     def test_mesh_status_geometry_and_opcode_constants(self):
         self.assertEqual(MESH_UART.as_u8("mesh.status.node_val_len"), 4)
         self.assertEqual(MESH_UART.as_u8("mesh.status.node_par_len"), 2)

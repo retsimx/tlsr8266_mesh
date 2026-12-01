@@ -64,16 +64,19 @@ siblings and layers *above* its subsystem, never its own name, so the DAG is
 enforced from both ends.  Each file under ``rust/src/<name>/`` (``logging`` is a
 single module file, declared in ``SUBSYSTEM_ROOT_OVERRIDES``) gets that row's
 ``<name>-upward-dep`` and ``<name>-forbidden-crate`` rules.  A subsystem that is
-*not* listed keeps the edge legal — ``light``, ``uart`` and ``product`` may all
-name ``crate::logging`` because ``logging`` is absent from their rows, and
+*not* listed keeps the edge legal — ``light`` and ``product`` may both name
+``crate::logging`` because ``logging`` is absent from their rows, and
 ``product`` is the only row allowed ``tlsr8266_radio``.  There is no ``mesh``
 row: the mesh runtime moved into ``tlsr8266-platform``, so ``rust/src/mesh`` no
-longer exists.
+longer exists.  The ``uart`` row has likewise outlived its subsystem: F-12
+(#123) moved the transport into ``tlsr8266-platform::uart``, and the row stays
+as a regression guard.
 
 ``logging-macro`` bans ``uprintln!`` / ``uprint!`` in the leaf subsystems
-``diagnostics``, ``factory_reset`` and ``ota``; the transport (``uart``), the
-lamp, the node table and the composition root may log.  Like every isolation
-rule it reads ``production_code()``, so ``#[cfg(test)]`` code stays exempt.
+``diagnostics``, ``factory_reset`` and ``ota``; the lamp, the node table and the
+composition root may log, and the platform transport owns the wire.  Like every
+isolation rule it reads ``production_code()``, so ``#[cfg(test)]`` code stays
+exempt.
 
 Every row rule resolves real module paths, so a spelling cannot dodge it.  A
 ``super::`` chain that lands on the crate root is the same inversion as
@@ -249,8 +252,8 @@ CARGO_MANIFEST_LABEL = os.path.join("rust", "Cargo.toml")
 # One row per subsystem directly under `rust/src/`: the `crate::` modules its
 # production code may never name, and the external crate roots it may never
 # import.  A row lists the siblings and layers *above* the subsystem, never its
-# own name, so the DAG is enforced from both ends (`uart` forbids `mesh`).  An
-# edge a row does *not* list stays legal — `light`, `uart` and `product` are
+# own name, so the DAG is enforced from both ends (`logging` forbids `uart`).  An
+# edge a row does *not* list stays legal — `light` and `product` are
 # allowed `crate::logging` exactly because `logging` is absent from their rows.
 #
 # Every row bans `tlsr8266_pac`: peripheral registers arrive through
@@ -275,9 +278,10 @@ SUBSYSTEM_PURITY = {
         ),
         frozenset({"tlsr8266_pac", "tlsr8266_radio"}),
     ),
-    # `logging` sits above `diagnostics` and below `uart`.  The transport is
-    # reached through the `LogSinks` fn-pointer seam `app.rs` registers, which
-    # is what keeps this row possible.
+    # `logging` queues through `tlsr8266_platform::uart` and keeps no fn-pointer
+    # seam of its own. Its row is unchanged: it still may not reach `uart`,
+    # `tlsr8266_pac` or `tlsr8266_radio`, so a reintroduced firmware transport
+    # is still policed.
     "logging": (
         frozenset({"factory_reset", "ota", "light", "uart", "mesh", "app", "irq"}),
         frozenset({"tlsr8266_pac", "tlsr8266_radio"}),
@@ -335,9 +339,10 @@ SUBSYSTEM_PURITY = {
         frozenset({"diagnostics", "factory_reset", "ota", "uart", "mesh", "app", "irq"}),
         frozenset({"tlsr8266_pac"}),
     ),
-    # The UART bridge: framing, ACK/retry and its two embassy tasks.  Host
-    # command execution arrives through a seam and mesh observations belong to
-    # the platform, so `mesh` and `app` stay out.
+    # The firmware's UART bridge was retired in F-12 (#123): the transport,
+    # bridge and tasks now live in `tlsr8266-platform::uart`. The row is kept
+    # byte-identical as a regression guard, so a reintroduced `rust/src/uart`
+    # is still policed against `mesh`, `app` and the register crates.
     "uart": (
         frozenset({"diagnostics", "factory_reset", "ota", "light", "mesh", "app", "irq"}),
         frozenset({"tlsr8266_pac", "tlsr8266_radio"}),
@@ -349,6 +354,13 @@ SUBSYSTEM_PURITY = {
 # each row's root as `rust/src/<name>` unless the name appears here, and the
 # purity match accepts an exact file path as well as a directory.
 SUBSYSTEM_ROOT_OVERRIDES = {"logging": "logging.rs"}
+
+# Rows whose subsystem no longer ships.  A row outlives its root on purpose — it
+# is a regression guard against a re-created module — but an absent root is only
+# acceptable for a name declared here.  Any other disappearance means the audit
+# silently lost a tree, so the test that skips a missing root asserts the skipped
+# set is exactly this one.
+RETIRED_SUBSYSTEMS = frozenset({"uart"})
 
 LOGGING_MACROS = ("uprintln", "uprint")
 # The leaf subsystems are not allowed to log: they sit below the transport, and
@@ -432,7 +444,11 @@ _CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 # carries no `#[cfg(test)]` of its own.  Resolving the declaration keeps
 # `#[cfg(test)] mod tests;` on the same footing as an inline test module.
 _CFG_TEST_MOD_RE = re.compile(
-    r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+"
+    r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]"
+    # Other outer attributes may sit between the test gate and the declaration:
+    # `#[cfg(test)] #[coverage(off)] mod tests;` is the workspace's usual shape.
+    r"(?:\s*#\s*\[[^\[\]]*\])*"
+    r"\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+"
     r"([A-Za-z_][A-Za-z0-9_]*)\s*;"
 )
 # `#[cfg(not(target_os = "none"))]` marks code that only builds for the host.
@@ -1031,6 +1047,14 @@ def test_only_module_files(paths: list[str]) -> set[str]:
     here keeps both test layouts on the same footing for rules that read
     ``production_code()``. The set is closed transitively so a test module may
     declare further test modules.
+
+    A parent has two possible homes, and both are searched because the
+    declaration does not say which shape the module uses:
+
+    - ``<dir>/mod.rs`` (or a crate root such as ``lib.rs``) keeps its children
+      in ``<dir>/``: ``<dir>/tests.rs`` / ``<dir>/tests/mod.rs``;
+    - any other ``<dir>/<stem>.rs`` keeps them in ``<dir>/<stem>/``:
+      ``<dir>/<stem>/tests.rs`` / ``<dir>/<stem>/tests/mod.rs``.
     """
     known = {os.path.normpath(path) for path in paths}
     found: set[str] = set()
@@ -1043,16 +1067,24 @@ def test_only_module_files(paths: list[str]) -> set[str]:
         except OSError:
             continue
         code = blank_copy(text, mask_source(text))
+        directory = os.path.dirname(path)
+        stem = os.path.splitext(os.path.basename(path))[0]
+        bases = [directory]
+        # `mod.rs` and the crate roots are their own directory; every other file
+        # owns a subdirectory named after it.
+        if stem not in {"mod", "lib", "main"}:
+            bases.append(os.path.join(directory, stem))
         for match in _CFG_TEST_MOD_RE.finditer(code):
-            directory = os.path.dirname(path)
-            for candidate in (
-                os.path.join(directory, f"{match.group(1)}.rs"),
-                os.path.join(directory, match.group(1), "mod.rs"),
-            ):
-                candidate = os.path.normpath(candidate)
-                if candidate in known and candidate not in found:
-                    found.add(candidate)
-                    pending.append(candidate)
+            name = match.group(1)
+            for base in bases:
+                for candidate in (
+                    os.path.join(base, f"{name}.rs"),
+                    os.path.join(base, name, "mod.rs"),
+                ):
+                    candidate = os.path.normpath(candidate)
+                    if candidate in known and candidate not in found:
+                        found.add(candidate)
+                        pending.append(candidate)
     return found
 
 

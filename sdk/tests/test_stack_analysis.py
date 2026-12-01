@@ -113,8 +113,10 @@ SECTIONS = {
 # mesh dispatcher. F-8 (#119) removed the pairing seams, and F-7 (#118) removed
 # the OTA seam; neither has a row in the table.
 #
-# The ``logging`` / ``uart`` seams C-8 (#70) added are unchanged: the UART
-# command handler, the two ``UartTxOps`` slots and the async log sink.
+# F-12 (#123) retired the ``logging`` / ``uart`` seams C-8 (#70) added (the UART
+# command handler, the two ``UartTxOps`` slots and the async log sink). Their
+# symbols stay below as resolver fixtures only: the ambiguity tests need three
+# ``dispatch*`` names, and no shipped row binds them any more.
 FIRMWARE_SHAPED = _text(
     # The boot OTA chain: the only `.ram_code` residents in the fixture. F-7
     # (#118) made it a short, fully RAM-resident chain rooted at
@@ -162,15 +164,18 @@ FIRMWARE_SHAPED = _text(
     # The two queue helpers also inline an embassy channel wake.
     _fn(f"{PLATFORM}::queues::submit_frame", 24, indirect=True),
     _fn(f"{PLATFORM}::queues::enqueue_mesh_tx", 24, indirect=True),
-    # C-8: uart's command handler and its two UartTxOps slots.
-    _fn(f"{MESH}::uart::dispatch_uart_cmd", 24, indirect=True),
+    # F-12 (#123) retired C-8's uart command handler, its two UartTxOps slots
+    # and the async log sink. These symbols stay as resolver fixtures only:
+    # they are not claims about the shipped binary, and the table no longer
+    # binds them.
+    _fn(f"{MESH}::uart::dispatch_uart_cmd", 24),
     _fn(f"{MESH}::app::uart_command_hook", 24),
-    _fn(f"{MESH}::uart::uart_tx_ops_push", 8, indirect=True),
+    _fn(f"{MESH}::uart::uart_tx_ops_push", 8),
     _fn(f"{MESH}::app::enqueue_uart_tx_hook", 8),
-    _fn(f"{MESH}::uart::uart_tx_ops_dropped", 8, indirect=True),
+    _fn(f"{MESH}::uart::uart_tx_ops_dropped", 8),
     _fn(f"{MESH}::app::dropped_uart_tx_hook", 8),
-    # C-8: logging's async sink.
-    _fn(f"{MESH}::logging::dispatch_log_async", 24, indirect=True),
+    # Retired with them: logging's async sink.
+    _fn(f"{MESH}::logging::dispatch_log_async", 24),
     _fn(f"{MESH}::app::log_async_tx_hook", 8),
     # IRQ side: the timer IRQ publishes the same light state. The exported ISR
     # name is on the strict runtime allowlist (it carries a compiler pad).
@@ -322,23 +327,6 @@ class TestApplyIndirectEdges(unittest.TestCase):
                     f"{PLATFORM}::router::dispatch_local",
                     "embassy_executor::raw::waker::wake",
                 ),
-                # The C-8 subsystem seams.
-                (
-                    f"{MESH}::uart::dispatch_uart_cmd",
-                    f"{MESH}::app::uart_command_hook",
-                ),
-                (
-                    f"{MESH}::uart::uart_tx_ops_push",
-                    f"{MESH}::app::enqueue_uart_tx_hook",
-                ),
-                (
-                    f"{MESH}::uart::uart_tx_ops_dropped",
-                    f"{MESH}::app::dropped_uart_tx_hook",
-                ),
-                (
-                    f"{MESH}::logging::dispatch_log_async",
-                    f"{MESH}::app::log_async_tx_hook",
-                ),
             ],
         )
         # The waker implementation is deliberately shared by three call sites.
@@ -376,8 +364,8 @@ class TestApplyIndirectEdges(unittest.TestCase):
     def test_ambiguous_substring_is_rejected(self) -> None:
         """A bare `dispatch` pattern matches three dispatchers.
 
-        `_resolve_one` must reject it rather than pick one; the table names a
-        whole dispatcher (`dispatch_uart_cmd`) instead.
+        `_resolve_one` must reject it rather than pick one; the fixture (and the
+        shipped table) names a whole dispatcher (`dispatch_uart_cmd`) instead.
         """
         funcs = _parse()
         edges = {"dispatch": ("uart_command_hook",)}
@@ -420,27 +408,27 @@ class TestApplyIndirectEdges(unittest.TestCase):
         self.assertEqual(
             sorted(stack_analysis.INDIRECT_EDGES),
             [
-                "dispatch_log_async",
-                "dispatch_uart_cmd",
                 "mesh::queues::enqueue_mesh_tx",
                 "mesh::queues::submit_frame",
                 "mesh::router::dispatch_local",
                 "notify_status_update",
-                "uart_tx_ops_dropped",
-                "uart_tx_ops_push",
             ],
         )
-        self.assertEqual(len(stack_analysis.INDIRECT_EDGES), 8)
+        self.assertEqual(len(stack_analysis.INDIRECT_EDGES), 4)
         for caller, callees in stack_analysis.INDIRECT_EDGES.items():
             self.assertEqual(len(callees), 1, caller)
 
-    def test_retired_ota_seam_is_absent(self) -> None:
-        """F-7 (#118) deleted ``OtaHooks`` / ``OtaRadioOps``: no OTA row survives.
+    def test_retired_seams_are_absent(self) -> None:
+        """F-7 (#118) deleted the OTA seam and F-12 (#123) the UART/log seams.
 
-        An entry for a symbol that no longer links is a hard gate failure, so a
-        reintroduced OTA row would fail every build rather than be ignored.
+        F-7 removed ``OtaHooks`` / ``OtaRadioOps``; F-12 moved the transport,
+        bridge and log sink into ``tlsr8266-platform::uart``, so
+        ``UartTxOps``, the command handler and ``LogSinks`` are gone.  An entry
+        for a symbol that no longer links is a hard gate failure, so a
+        reintroduced row would fail every build rather than be ignored.
         """
         retired = {
+            # F-7 (#118): the OTA seam.
             "dispatch_ota_write",
             "dispatch_ota_snapshot",
             "dispatch_ota_terminate",
@@ -449,6 +437,11 @@ class TestApplyIndirectEdges(unittest.TestCase):
             "radio_read_pkt",
             "radio_terminate_tx",
             "radio_begin_gatt_ota",
+            # F-12 (#123): the UART command and log seams.
+            "dispatch_uart_cmd",
+            "uart_tx_ops_push",
+            "uart_tx_ops_dropped",
+            "dispatch_log_async",
         }
         self.assertEqual(retired & set(stack_analysis.INDIRECT_EDGES), set())
         callees = {
@@ -456,7 +449,15 @@ class TestApplyIndirectEdges(unittest.TestCase):
             for callees in stack_analysis.INDIRECT_EDGES.values()
             for callee in callees
         }
-        for pattern in ("on_gatt_ota_packet", "stage_ota_packet", "ota_status_snapshot_impl"):
+        for pattern in (
+            "on_gatt_ota_packet",
+            "stage_ota_packet",
+            "ota_status_snapshot_impl",
+            "uart_command_hook",
+            "enqueue_uart_tx_hook",
+            "dropped_uart_tx_hook",
+            "log_async_tx_hook",
+        ):
             self.assertNotIn(pattern, callees)
 
     def test_no_pattern_is_a_substring_of_another(self) -> None:
@@ -472,7 +473,7 @@ class TestApplyIndirectEdges(unittest.TestCase):
         patterns = list(stack_analysis.INDIRECT_EDGES)
         for callees in stack_analysis.INDIRECT_EDGES.values():
             patterns.extend(callees)
-        self.assertEqual(len(patterns), 16)
+        self.assertEqual(len(patterns), 8)
         # Caller patterns name distinct dispatchers, so they must be unique; a
         # *callee* pattern may legitimately be shared by two call sites, and the
         # pair test below is over the distinct set.
@@ -642,7 +643,7 @@ class TestStrictIndirectContract(unittest.TestCase):
         )
         self.assertEqual(code, 0, out)
         self.assertIn("strict mode: no project GATT indirect-edge model", out)
-        self.assertIn("legacy indirect dispatch edges (8):", out)
+        self.assertIn("legacy indirect dispatch edges (4):", out)
         self.assertNotIn("strict GATT dispatch edges", out)
 
     def test_legacy_mode_does_not_add_gatt_edges(self) -> None:
@@ -651,7 +652,7 @@ class TestStrictIndirectContract(unittest.TestCase):
             ["--elf", "synthetic.elf", "--top", "3", "--legacy"],
         )
         self.assertEqual(code, 0, out)
-        self.assertIn("indirect dispatch edges (8):", out)
+        self.assertIn("indirect dispatch edges (4):", out)
         self.assertNotIn("strict GATT dispatch edges", out)
 
 
@@ -1220,7 +1221,7 @@ class TestBaselineJson(unittest.TestCase):
             self.assertEqual(baseline["irq_margin"], 1324)
             self.assertGreater(baseline["parsed_functions"], 0)
             self.assertGreater(baseline["indirect_functions"], 0)
-            self.assertEqual(baseline["allowed_indirect"], 8)
+            self.assertEqual(baseline["allowed_indirect"], 4)
             self.assertEqual(baseline["mode"], "legacy")
             self.assertFalse(baseline["strict"])
 
@@ -1251,7 +1252,7 @@ class TestBaselineJson(unittest.TestCase):
 
             self.assertEqual(baseline["mode"], "strict")
             self.assertTrue(baseline["strict"])
-            self.assertEqual(baseline["legacy_edges_resolved"], 8)
+            self.assertEqual(baseline["legacy_edges_resolved"], 4)
             self.assertEqual(baseline["gatt_edges_resolved"], 0)
 
     def test_compare_baseline_prints_structured_delta_without_failing(self) -> None:
@@ -1373,16 +1374,10 @@ class TestIndirectEdgesFeedDepth(unittest.TestCase):
         funcs = _parse()
         roots = set(stack_analysis.all_roots(funcs))
         self.assertIn(f"{PLATFORM}::node::update_local_status", roots)
-        self.assertIn(f"{MESH}::app::uart_command_hook", roots)
-        self.assertIn(f"{MESH}::app::log_async_tx_hook", roots)
         stack_analysis.apply_indirect_edges(funcs)
         roots = set(stack_analysis.all_roots(funcs))
         self.assertNotIn(f"{PLATFORM}::node::update_local_status", roots)
         self.assertNotIn(f"{PLATFORM}::router::dispatch_local", roots)
-        self.assertNotIn(f"{MESH}::app::uart_command_hook", roots)
-        self.assertNotIn(f"{MESH}::app::enqueue_uart_tx_hook", roots)
-        self.assertNotIn(f"{MESH}::app::dropped_uart_tx_hook", roots)
-        self.assertNotIn(f"{MESH}::app::log_async_tx_hook", roots)
         self.assertIn("main_entrypoint", roots)
 
     def test_introducing_a_cycle_fails_the_gate(self) -> None:
@@ -1411,7 +1406,7 @@ class TestMain(unittest.TestCase):
             ["--elf", "synthetic.elf", "--top", "3", "--legacy"],
         )
         self.assertEqual(code, 0, out)
-        self.assertIn("indirect dispatch edges (8):", out)
+        self.assertIn("indirect dispatch edges (4):", out)
         self.assertIn(
             f"{MESH}::light::notify_status_update -> "
             f"{PLATFORM}::node::update_local_status",
@@ -1436,39 +1431,27 @@ class TestMain(unittest.TestCase):
         self.assertNotIn("on_light_response", out)
         self.assertNotIn("on_uart_mesh_rx", out)
         self.assertNotIn("dispatch_uart_mesh_rx", out)
-        # Every remaining C-8 seam still resolves.
-        self.assertIn(
-            f"{MESH}::uart::dispatch_uart_cmd -> "
-            f"{MESH}::app::uart_command_hook",
-            out,
-        )
-        self.assertIn(
-            f"{MESH}::uart::uart_tx_ops_push -> "
-            f"{MESH}::app::enqueue_uart_tx_hook",
-            out,
-        )
-        self.assertIn(
-            f"{MESH}::logging::dispatch_log_async -> "
-            f"{MESH}::app::log_async_tx_hook",
-            out,
-        )
+        # F-12 (#123) retired the C-8 uart/log seams: no row may name them.
+        self.assertNotIn("dispatch_uart_cmd", out)
+        self.assertNotIn("uart_tx_ops_push", out)
+        self.assertNotIn("dispatch_log_async", out)
+        self.assertNotIn("uart_command_hook", out)
         self.assertIn("main: free 4096 B - max 440 B = margin 3656 B", out)
         self.assertIn("irq:  size 1792 B - max 468 B = margin 1324 B", out)
         self.assertIn("PASS", out)
 
     def test_stale_caller_table_fails_closed(self) -> None:
-        # Drop the UART dispatcher: dispatch_uart_cmd now matches nothing.
-        dropped = f"{MESH}::uart::dispatch_uart_cmd"
-        text = FIRMWARE_SHAPED.replace(
-            _fn(dropped, 24, indirect=True) + "\n", ""
-        )
-        self.assertNotIn(dropped, text)
+        # Drop the light hook dispatcher: notify_status_update matches nothing.
+        dropped = f"{MESH}::light::notify_status_update"
+        block = _fn(dropped, 8, indirect=True)
+        text = FIRMWARE_SHAPED.replace(block + "\n", "")
+        self.assertNotIn(block, text)
         code, out = _run_main(
             text,
             ["--elf", "synthetic.elf", "--top", "3", "--legacy"],
         )
         self.assertEqual(code, 1, out)
-        self.assertIn("FAIL: INDIRECT_EDGES['dispatch_uart_cmd']", out)
+        self.assertIn("FAIL: INDIRECT_EDGES['notify_status_update']", out)
         self.assertIn("matches no parsed function", out)
         # Fail closed before any depth number is reported as trustworthy.
         self.assertNotIn("RAM GATE", out)

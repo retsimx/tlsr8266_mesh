@@ -500,16 +500,16 @@ normative — design 018 §5):
    2. Write `setting2` register (drive strength, GPIO/peripheral function select).
    3. Write analog registers 0x0A–0x14 for pull-up/pull-down configuration (2 bits per pin via `analog_write()`).
 8. **IRQ init** — `irq_init()`: write `0x2002` (`TMR1_EN | ZB_RT_EN`) to `reg_irq_mask` (0x640).
-9. **UART init and log wiring** — `uart::init()`, then `uart::set_tx_ops()` and
-   `uart::set_command_handler()`, then `logging::set_log_sinks()`. All three
-   precede the first log line, so the boot banner is not dropped.
+9. **UART transport init** — `tlsr8266_platform::uart::init()` configures the
+   peripheral (GPIO, DMA buffers, 115200 baud) before the first log line, so the
+   boot banner reaches a host that is already attached. It is the only UART boot
+   call: the transport, its queues and its command routing all live in
+   `tlsr8266-platform`, so there are no seams left to wire around it.
 10. **Boot report** — `boot_init()` reports why the previous boot ended (clean,
     watchdog or panic) and prints `Booting FW version <n>, xtal: 12MHz|16MHz`.
-11. **Seam registration** — every callback slot is filled *before*
-    `rf_drv_init(true)`: `uart::set_tx_ops()`, `uart::set_command_handler()`,
-    `logging::set_log_sinks()` and `light::set_status_update_hook()`. The OTA and
-    mesh seams are the platform's `RadioCoexistence` implementation, not a
-    separate registry.
+11. **Seam registration** — every remaining callback slot is filled *before*
+    `rf_drv_init(true)`: `light::set_status_update_hook()`. The OTA and mesh seams
+    are the platform's `RadioCoexistence` implementation, not a separate registry.
 12. **Radio config and GATT identity** — `tlsr8266_platform::set_radio_config(RADIO_CONFIG)`
     seeds the radio config, the pairing credentials and the platform-owned GATT
     identity buffers, so the first advertisement carries the vendor id and the
@@ -550,14 +550,15 @@ normative — design 018 §5):
     15. Init mesh node table via `mesh_node_table_init()`.
     16. Write device info (MAC + build version + CRC16) to memory at 0x808004.
 15. **Spawn the per-owner tasks** — `mesh_packet_sender`, `mesh_packet_rcv`,
-    `uart_receiver`, `uart_sender(&UART_TX_CHANNEL)`, `light_manager`,
-    `panic_check`. `uart_sender` parks on `started_signal` until the first valid
-    host frame arrives, so a headless light never retries DMA TX for the boot
-    banners.
+    `uart_rx`, `uart_tx`, `light_manager`, `panic_check`. The two UART tasks are
+    the platform's `uart::runtime` loops (`define_platform_tasks!` wrappers);
+    `uart_tx` parks on `UART_STARTED_SIGNAL` until the first valid host frame
+    arrives, so a headless light never retries DMA TX for the boot banners.
 16. **Enable interrupts** — `irq_enable()`: write 1 to `reg_irq_en` (0x643).
 17. **Send boot notification** — broadcast `LGT_POWER_ON` mesh message to address 0xFFFF.
 18. **Enter the heartbeat loop** — `loop { HEARTBEAT += 1; wd_clear();
-    main_loop(&mut flash_store).await; uart::clear_error(); }`. `HEARTBEAT` is
+    main_loop(&mut flash_store).await;
+    tlsr8266_platform::uart::clear_error(); }`. `HEARTBEAT` is
     the `AtomicU32` in `lib.rs`; `main_loop` awaits
     `Timer::after(LOOP_INTERVAL_US)` and then runs `light_user_func`,
     `rf_link_slave_proc` and `led_indicate_step`.
@@ -966,8 +967,8 @@ irq_handler()
     │   ├── Clear: write 0x02 to reg_tmr_sta (0x623)
     │   └── Call light::transition_step()
     └── UART IRQ:
-        └── Call uart::take_rx_and_ack_tx_irq()
-            (frame queued for uart_receiver; CRC, bridge start and
+        └── Call tlsr8266_platform::uart::take_rx_and_ack_tx_irq()
+            (frame queued for uart_rx; CRC, bridge start and
              status-report enabling run in that task)
 ```
 

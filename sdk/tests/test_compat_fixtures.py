@@ -115,12 +115,19 @@ class DomainFixtureStructuralTests(unittest.TestCase):
             "uart.packet_length", "uart.payload_offset", "uart.crc_offset",
             "uart.light_ctrl.payload_start", "uart.light_ctrl.payload_end",
             "uart.light_ctrl.retransmit_offset", "uart.light_ctrl.ack_offset",
+            "uart.op.product_min", "uart.op.product_max",
             "mesh.status.node_val_len", "mesh.status.node_par_len",
             "mesh.status.value_len", "mesh.status.records_per_packet",
             "mesh.vendor_id", "mesh.spp_handle_21.ingress", "mesh.uart_02.ingress",
         ):
             self.assertIn(key, mesh)
         self.assertEqual(as_int(mesh, "uart.packet_length", 0xFF), 44)
+        self.assertEqual(int(mesh["uart.op.product_min"], 16), 0x80)
+        self.assertEqual(int(mesh["uart.op.product_max"], 16), 0xFE)
+        self.assertLess(
+            int(mesh["uart.op.product_min"], 16),
+            int(mesh["uart.op.product_max"], 16),
+        )
         self.assertEqual(as_int(mesh, "mesh.status.node_val_len", 0xFF), 4)
         self.assertEqual(as_int(mesh, "mesh.status.node_par_len", 0xFF), 2)
         self.assertEqual(int(mesh["mesh.vendor_id"], 16), 0x0211)

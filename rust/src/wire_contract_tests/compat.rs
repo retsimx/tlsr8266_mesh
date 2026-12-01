@@ -267,7 +267,7 @@ fn domain_fixtures_have_closed_world_key_counts_and_no_implementation_symbols() 
         include_str!("../../../tests/fixtures/mesh_uart_compat.txt"),
         include_str!("../../../tests/fixtures/ota_flash_adv_compat.txt"),
     ];
-    const COUNTS: [usize; 3] = [269, 105, 161];
+    const COUNTS: [usize; 3] = [269, 107, 161];
 
     for (source, expected_count) in FILES.iter().zip(COUNTS.iter()) {
         let p = Parser::parse(source).unwrap();

@@ -4,10 +4,14 @@ use super::*;
 use mesh_protocol::packet_types::PacketL2capData;
 use tlsr8266_hal::drivers::flash::fake_flash::{FakeFlash, SECTOR_SIZE_BYTES};
 
-/// Flash sector base, taken from the live configuration so the tests track
-/// the shipped layout.
+/// The map's device/group sector, so the tests track the shipped layout.
 fn flash_base() -> u32 {
-    radio_config().flash_adr_dev_grp_adr
+    FLASH_MAP.region(RegionKind::DeviceGroup).start
+}
+
+/// The map's MAC sector.
+fn mac_sector() -> u32 {
+    FLASH_MAP.region(RegionKind::Mac).start
 }
 
 /// Blank every process-wide input this module reads or writes.
@@ -48,10 +52,7 @@ fn identity_accessors_round_trip() {
 
     set_device_address(0x1234);
     set_group_addresses([0x8001, 0x8002, 0, 0, 0, 0, 0, 0]);
-    FakeFlash::write_slice(
-        radio_config().flash_adr_mac,
-        &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
-    );
+    FakeFlash::write_slice(mac_sector(), &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
     set_mac_id([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
 
     assert_eq!(device_address(), 0x1234);
@@ -377,10 +378,7 @@ fn delete_groups_from_flash_stops_after_eight_deletions() {
 #[test]
 fn boot_load_derives_the_default_address_from_the_mac() {
     reset_state();
-    FakeFlash::write_slice(
-        radio_config().flash_adr_mac,
-        &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
-    );
+    FakeFlash::write_slice(mac_sector(), &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
 
     retrieve_dev_grp_address();
 
@@ -393,10 +391,7 @@ fn boot_load_derives_the_default_address_from_the_mac() {
 #[test]
 fn boot_load_prefers_the_last_device_address_in_the_log() {
     reset_state();
-    FakeFlash::write_slice(
-        radio_config().flash_adr_mac,
-        &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
-    );
+    FakeFlash::write_slice(mac_sector(), &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
     FakeFlash::write_slice(flash_base(), &0x1111u16.to_le_bytes());
     FakeFlash::write_slice(flash_base() + 2, &0x8007u16.to_le_bytes());
     FakeFlash::write_slice(flash_base() + 4, &0x2222u16.to_le_bytes());
@@ -412,10 +407,7 @@ fn boot_load_prefers_the_last_device_address_in_the_log() {
 #[test]
 fn boot_load_wraps_the_group_table_after_eight_groups() {
     reset_state();
-    FakeFlash::write_slice(
-        radio_config().flash_adr_mac,
-        &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
-    );
+    FakeFlash::write_slice(mac_sector(), &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
     for index in 0..9u32 {
         let group = 0x8000u16 + index as u16;
         FakeFlash::write_slice(flash_base() + index * 2, &group.to_le_bytes());
@@ -434,10 +426,7 @@ fn boot_load_wraps_the_group_table_after_eight_groups() {
 #[test]
 fn boot_load_stops_at_the_erase_marker() {
     reset_state();
-    FakeFlash::write_slice(
-        radio_config().flash_adr_mac,
-        &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
-    );
+    FakeFlash::write_slice(mac_sector(), &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
     FakeFlash::write_slice(flash_base(), &0x8001u16.to_le_bytes());
     FakeFlash::write_slice(flash_base() + 2, &0xFFFFu16.to_le_bytes());
     FakeFlash::write_slice(flash_base() + 4, &0x8002u16.to_le_bytes());
@@ -462,10 +451,7 @@ fn boot_load_maps_an_all_zero_mac_to_address_one() {
 #[test]
 fn boot_load_leaves_the_device_cursor_across_a_retired_slot() {
     reset_state();
-    FakeFlash::write_slice(
-        radio_config().flash_adr_mac,
-        &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
-    );
+    FakeFlash::write_slice(mac_sector(), &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
     FakeFlash::write_slice(flash_base(), &0x0000u16.to_le_bytes());
     FakeFlash::write_slice(flash_base() + 2, &0x8001u16.to_le_bytes());
 
@@ -569,10 +555,7 @@ fn dev_addr_with_mac_flag_reads_byte_two() {
 #[test]
 fn dev_addr_with_mac_rsp_writes_the_mac_at_offset_four() {
     reset_state();
-    FakeFlash::write_slice(
-        radio_config().flash_adr_mac,
-        &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
-    );
+    FakeFlash::write_slice(mac_sector(), &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
     set_mac_id([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
     let mut par_rsp = [0x99u8; 16];
 
@@ -603,10 +586,7 @@ fn dev_addr_with_mac_match_answers_the_pending_query() {
 #[test]
 fn dev_addr_with_mac_match_compares_the_mac() {
     reset_state();
-    FakeFlash::write_slice(
-        radio_config().flash_adr_mac,
-        &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
-    );
+    FakeFlash::write_slice(mac_sector(), &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
     set_mac_id([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
 
     assert!(dev_addr_with_mac_match(&[

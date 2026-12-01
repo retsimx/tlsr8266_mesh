@@ -4,20 +4,22 @@
 //!
 //! * `rtt` (feature-gated) — a 272 B byte ring in `.bss` exposed as `_TLSR_RTT`,
 //!   so a SWire-attached host can stream log output live.
-//! * `HEARTBEAT` (in `lib.rs`) — a 4 B counter bumped once per main-loop pass.
+//! * `HEARTBEAT` (in `crate::runtime`) — a 4 B counter bumped once per main-loop
+//!   pass.
 //! * `analog 0x3b` / `analog 0x3c` — hardware-retained reset sentinel and last
 //!   breadcrumb, so the next boot can report why the previous one ended.
 //!
-//! This module is the application layer's leaf: it reports values, never log
-//! lines. `app.rs` decides how a reason is printed, and `lib.rs` owns the
-//! workspace panic handler, so nothing here names a sibling subsystem.
+//! This module is the platform's leaf: it reports values, never log lines. The
+//! product decides how a reason is printed (the boot banner lives in its
+//! composition root) and the platform's `crate::panic` handler consumes the
+//! panic-sector writers, so nothing here names a sibling subsystem.
 //!
 //! See `docs/plans/designs/005-rtt-target-hooks.md` (sections 4.1-4.5) for the
 //! contract with the host tools.
 
 use core::ptr::addr_of_mut;
 
-use crate::config::{FLASH_ADR_PANIC_INFO, PANIC_VALID_FLAG};
+use crate::config::{PANIC_SECTOR, PANIC_VALID_FLAG};
 use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_read_page};
 use tlsr8266_hal::mcu::analog::{analog_read, analog_write};
 
@@ -47,8 +49,10 @@ pub use tlsr8266_hal::pm::SENTINEL_CLEAN_REBOOT;
 pub const CRUMB_BOOT: u8 = 1;
 pub const CRUMB_INIT_DONE: u8 = 2;
 pub const CRUMB_MAIN_LOOP: u8 = 3;
-/// Written by the panic handler, which only exists on the target build.
-#[cfg(any(target_os = "none", test))]
+/// The panic handler writes this breadcrumb, so it only ever appears on the
+/// target build or in a test that drives the writer — but it is a plain
+/// constant, and the product's tests assert on its value, so it stays
+/// unconditional across the crate boundary.
 pub const CRUMB_PANIC: u8 = 0xFF;
 
 /// Why the previous boot ended, read from the hardware-retained sentinel.
@@ -78,7 +82,9 @@ pub struct PanicPreview {
 /// rebooting). A panic message read from flash (up to 256 bytes) must still be
 /// clipped first: a panic inside the boot report would reboot into the same
 /// panic forever.
-pub(crate) const PANIC_LOG_BODY_MAX: usize = 72;
+///
+/// Public because the product's boot banner builds its expected line from it.
+pub const PANIC_LOG_BODY_MAX: usize = 72;
 
 /// Only the first `PANIC_LOG_BODY_MAX` bytes are ever logged, so the flash read
 /// buffer is bounded by that (plus UTF-8 slack) — a 256 B buffer cost 180+ B of
@@ -87,7 +93,7 @@ pub(crate) const PANIC_LOG_BODY_MAX: usize = 72;
 /// The 4 slack bytes let a character that straddles the clip point decode
 /// whole, so the cut is decided by the clip (a visible char boundary) rather
 /// than by the read bound; they are never printed themselves.
-pub(crate) const PANIC_READ_MAX: usize = PANIC_LOG_BODY_MAX + 4;
+pub const PANIC_READ_MAX: usize = PANIC_LOG_BODY_MAX + 4;
 
 /// Records how far this boot got, so the next boot can report where it died.
 pub fn record_breadcrumb(tag: u8) {
@@ -130,15 +136,16 @@ pub fn boot_init() -> BootResetReason {
 /// always fits one log line. `Ok(None)` means the sector holds no trusted
 /// record; `Err(())` means the flash bus failed, so the caller reports the
 /// message as unreadable rather than printing a partial body.
+#[allow(clippy::result_unit_err)]
 pub fn read_panic_preview() -> Result<Option<PanicPreview>, ()> {
     let mut flag: u8 = 0;
-    flash_read_page(FLASH_ADR_PANIC_INFO, 1, addr_of_mut!(flag))?;
+    flash_read_page(PANIC_SECTOR, 1, addr_of_mut!(flag))?;
     if flag != PANIC_VALID_FLAG {
         return Ok(None);
     }
 
     let mut len_bytes: [u8; 2] = [0; 2];
-    flash_read_page(FLASH_ADR_PANIC_INFO + 1, 2, len_bytes.as_mut_ptr())?;
+    flash_read_page(PANIC_SECTOR + 1, 2, len_bytes.as_mut_ptr())?;
     let len = u16::from_le_bytes(len_bytes) as usize;
     if len > 256 {
         return Ok(None);
@@ -148,7 +155,7 @@ pub fn read_panic_preview() -> Result<Option<PanicPreview>, ()> {
     // sector record above.
     let read = len.min(PANIC_READ_MAX);
     let mut message: [u8; PANIC_READ_MAX] = [0; PANIC_READ_MAX];
-    flash_read_page(FLASH_ADR_PANIC_INFO + 3, read as u32, message.as_mut_ptr())?;
+    flash_read_page(PANIC_SECTOR + 3, read as u32, message.as_mut_ptr())?;
 
     // The bounded read can end mid-codepoint, so keep only the prefix that
     // decodes to valid UTF-8.
@@ -194,9 +201,10 @@ fn clip_to_uart_budget(msg: &str) -> &str {
 /// rather than the only one. `Err(())` means the flash bus failed; `out` may
 /// hold a partial prefix and must be discarded, and the sector is left
 /// intact so the record can be retried after the next reset.
+#[allow(clippy::result_unit_err)]
 pub fn read_panic_report(out: &mut [u8; 256]) -> Result<Option<usize>, ()> {
     let mut flag: u8 = 0;
-    flash_read_page(FLASH_ADR_PANIC_INFO, 1, addr_of_mut!(flag))?;
+    flash_read_page(PANIC_SECTOR, 1, addr_of_mut!(flag))?;
 
     // If the panic info flag isn't set, there's nothing to do
     if flag != PANIC_VALID_FLAG {
@@ -204,7 +212,7 @@ pub fn read_panic_report(out: &mut [u8; 256]) -> Result<Option<usize>, ()> {
     }
 
     let mut len_bytes: [u8; 2] = [0; 2];
-    flash_read_page(FLASH_ADR_PANIC_INFO + 1, 2, len_bytes.as_mut_ptr())?;
+    flash_read_page(PANIC_SECTOR + 1, 2, len_bytes.as_mut_ptr())?;
     let length = u16::from_le_bytes(len_bytes) as usize;
 
     // A zero length or a length beyond the sector record cannot be a record this
@@ -213,11 +221,11 @@ pub fn read_panic_report(out: &mut [u8; 256]) -> Result<Option<usize>, ()> {
     if length == 0 || length > out.len() {
         // The corrupt record is erased so it is not retried on every boot; a
         // failed erase still leaves the same reject path, so it is discarded.
-        let _ = flash_erase_sector(FLASH_ADR_PANIC_INFO);
+        let _ = flash_erase_sector(PANIC_SECTOR);
         return Ok(None);
     }
 
-    flash_read_page(FLASH_ADR_PANIC_INFO + 3, length as u32, out.as_mut_ptr())?;
+    flash_read_page(PANIC_SECTOR + 3, length as u32, out.as_mut_ptr())?;
 
     Ok(Some(length))
 }
@@ -226,7 +234,7 @@ pub fn read_panic_report(out: &mut [u8; 256]) -> Result<Option<usize>, ()> {
 pub fn clear_panic_report() {
     // A failure here only means the report may be delivered again after the
     // next reset, which is the pre-existing behaviour on a bad bus.
-    let _ = flash_erase_sector(FLASH_ADR_PANIC_INFO);
+    let _ = flash_erase_sector(PANIC_SECTOR);
 }
 
 /// Persists the panic message for the next boot.
@@ -239,7 +247,7 @@ pub fn clear_panic_report() {
 /// nothing rather than a half-written message.
 #[cfg(any(target_os = "none", test))]
 pub fn write_panic_bytes(bytes: &[u8]) {
-    let panic_addr = FLASH_ADR_PANIC_INFO;
+    let panic_addr = PANIC_SECTOR;
 
     // Clear the panic info sector for writing just in case. This runs in the
     // panic handler: with `panic = "abort"` a hardware failure here is already
@@ -279,29 +287,34 @@ mod tests {
     use super::*;
     use tlsr8266_hal::drivers::flash::fake_flash::{FakeFlash, FakeFlashMode};
     use tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog;
-    use tlsr8266_pac::fake_mmio::FakeMmio;
-    use tlsr8266_pac::FLD_MASTER_SPI;
+    // The platform crate names the radio's re-export rather than the PAC: the
+    // host MMIO bank is the same object every other platform test drives.
+    use tlsr8266_radio::host_mmio::FakeMmio;
 
     /// `reg_master_spi_ctrl`: chip select and busy bits.
     const REG_MASTER_SPI_CTRL: u32 = 0x0d;
+    /// `FLD_MASTER_SPI::BUSY`: bit 4 of `reg_master_spi_ctrl`.
+    const MASTER_SPI_BUSY: u8 = 0x10;
 
-    /// Restores the host default (the in-memory NOR device) even if the owning
-    /// test panics, so a failure cannot strand later tests in `SpiRegisters`
-    /// mode. The device is process-global, hence the guard.
+    /// Restores the host default (the in-memory NOR device) and clears the
+    /// register bank even if the owning test panics, so a failure cannot strand
+    /// later tests in `SpiRegisters` mode or leave the dead-bus hook installed.
+    /// Both devices are process-global, hence the guard.
     struct RestoreInMemory;
 
     impl Drop for RestoreInMemory {
         fn drop(&mut self) {
             FakeFlash::set_mode(FakeFlashMode::InMemory);
+            FakeMmio::reset();
         }
     }
 
     /// Seed the panic-info sector with the layout `write_panic_bytes` produces:
     /// valid flag at `+0`, `len` at `+1`, `body` at `+3`.
     fn seed_panic_info(body: &[u8], len: u16) {
-        FakeFlash::write_slice(FLASH_ADR_PANIC_INFO, &[PANIC_VALID_FLAG]);
-        FakeFlash::write_slice(FLASH_ADR_PANIC_INFO + 1, &len.to_le_bytes());
-        FakeFlash::write_slice(FLASH_ADR_PANIC_INFO + 3, body);
+        FakeFlash::write_slice(PANIC_SECTOR, &[PANIC_VALID_FLAG]);
+        FakeFlash::write_slice(PANIC_SECTOR + 1, &len.to_le_bytes());
+        FakeFlash::write_slice(PANIC_SECTOR + 3, body);
     }
 
     /// `boot_init` reports a watchdog reset and still marks this boot alive.
@@ -386,7 +399,7 @@ mod tests {
         );
         // `read_panic_report()` owns erasing the sector, not the boot report.
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_PANIC_INFO),
+            FakeFlash::erase_count(PANIC_SECTOR),
             0,
             "the boot report must leave the panic sector intact"
         );
@@ -471,7 +484,7 @@ mod tests {
         let _restore = RestoreInMemory;
 
         // The SPI busy flag never clears: every transfer gives up on its budget.
-        FakeMmio::on_read8(REG_MASTER_SPI_CTRL, |_| FLD_MASTER_SPI::BUSY.bits());
+        FakeMmio::on_read8(REG_MASTER_SPI_CTRL, |_| MASTER_SPI_BUSY);
 
         assert!(
             matches!(read_panic_preview(), Err(())),
@@ -490,7 +503,7 @@ mod tests {
     fn test_read_panic_preview_invalid_flag() {
         FakeFlash::reset();
 
-        FakeFlash::write_slice(FLASH_ADR_PANIC_INFO, &[PANIC_VALID_FLAG ^ 0xFF]);
+        FakeFlash::write_slice(PANIC_SECTOR, &[PANIC_VALID_FLAG ^ 0xFF]);
 
         // None at all: the invalid flag short-circuits before the length read.
         assert!(matches!(read_panic_preview(), Ok(None)));
@@ -571,17 +584,17 @@ mod tests {
         write_panic_bytes(test_data);
 
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_PANIC_INFO),
+            FakeFlash::erase_count(PANIC_SECTOR),
             1,
             "the panic sector must be erased once before the record is written"
         );
 
         let mut flag = [0u8; 1];
-        FakeFlash::read_slice(FLASH_ADR_PANIC_INFO, &mut flag);
+        FakeFlash::read_slice(PANIC_SECTOR, &mut flag);
         assert_eq!(flag[0], PANIC_VALID_FLAG, "the valid flag is written last");
 
         let mut len_bytes = [0u8; 2];
-        FakeFlash::read_slice(FLASH_ADR_PANIC_INFO + 1, &mut len_bytes);
+        FakeFlash::read_slice(PANIC_SECTOR + 1, &mut len_bytes);
         assert_eq!(
             u16::from_le_bytes(len_bytes),
             test_data.len() as u16,
@@ -589,13 +602,13 @@ mod tests {
         );
 
         let mut body = [0u8; 32];
-        FakeFlash::read_slice(FLASH_ADR_PANIC_INFO + 3, &mut body);
+        FakeFlash::read_slice(PANIC_SECTOR + 3, &mut body);
         assert_eq!(&body[..test_data.len()], test_data, "the body sits at +3");
 
         // Only `len` body bytes were programmed; the rest of the erased sector
         // must still read as 0xFF.
         let mut tail = [0u8; 1];
-        FakeFlash::read_slice(FLASH_ADR_PANIC_INFO + 3 + test_data.len() as u32, &mut tail);
+        FakeFlash::read_slice(PANIC_SECTOR + 3 + test_data.len() as u32, &mut tail);
         assert_eq!(tail[0], 0xFF);
     }
 
@@ -609,7 +622,7 @@ mod tests {
         assert_eq!(read_panic_report(&mut buf), Ok(None));
 
         // Nothing was reported, so the sector must not be cleared.
-        assert_eq!(FakeFlash::erase_count(FLASH_ADR_PANIC_INFO), 0);
+        assert_eq!(FakeFlash::erase_count(PANIC_SECTOR), 0);
     }
 
     #[test]
@@ -627,7 +640,7 @@ mod tests {
         assert_eq!(len, test_message.len());
         assert_eq!(&buf[..len], test_message);
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_PANIC_INFO),
+            FakeFlash::erase_count(PANIC_SECTOR),
             0,
             "reading the report must not erase the sector"
         );
@@ -635,9 +648,9 @@ mod tests {
         clear_panic_report();
 
         // The report ends by erasing the sector, so the flag is back to blank.
-        assert_eq!(FakeFlash::erase_count(FLASH_ADR_PANIC_INFO), 1);
+        assert_eq!(FakeFlash::erase_count(PANIC_SECTOR), 1);
         let mut flag = [0u8; 1];
-        FakeFlash::read_slice(FLASH_ADR_PANIC_INFO, &mut flag);
+        FakeFlash::read_slice(PANIC_SECTOR, &mut flag);
         assert_eq!(flag[0], 0xFF, "the panic sector is cleared after reporting");
     }
 
@@ -653,7 +666,7 @@ mod tests {
         assert_eq!(read_panic_report(&mut buf), Ok(None));
         assert_eq!(buf, [0u8; 256]);
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_PANIC_INFO),
+            FakeFlash::erase_count(PANIC_SECTOR),
             1,
             "a corrupt length word must erase the panic sector so it is not retried"
         );
@@ -671,7 +684,7 @@ mod tests {
         assert_eq!(read_panic_report(&mut buf), Ok(None));
         assert_eq!(buf, [0xAAu8; 256], "the caller's buffer is left untouched");
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_PANIC_INFO),
+            FakeFlash::erase_count(PANIC_SECTOR),
             1,
             "a zero length word must erase the panic sector"
         );
@@ -692,7 +705,7 @@ mod tests {
             "a rejected length must not overwrite the 256-byte buffer"
         );
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_PANIC_INFO),
+            FakeFlash::erase_count(PANIC_SECTOR),
             1,
             "the oversized length word must erase the panic sector once"
         );

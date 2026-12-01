@@ -33,12 +33,13 @@
 //!
 //! # Kick-out reset policy
 //!
-//! [`erase_config_sectors`] preserves the MAC sector (`0x76000`) and erases the
-//! reset-count sector (`0x7A000`) last, so a power loss partway through a reset
+//! A kick-out erases the configuration through one platform function,
+//! [`crate::flash::erase_config_sectors`], which drives the flash map's erase
+//! plan: every `Erase` sector ascending, then the reset-count sector
+//! (`0x7A000`) exactly once and last, so a power loss partway through a reset
 //! still leaves the sequence state that points at the erased configuration. The
-//! active reset slot is always inside the `0x7A000` sector, which is why erasing
-//! that sector last is identical to the firmware's "skip the active slot, erase
-//! it at the end" order.
+//! MAC sector (`0x76000`) and the OTA regions are `Preserve`/`Special` in the map
+//! and never erased here.
 
 use heapless::Vec;
 use mesh_protocol::packet_types::PacketAttValue;
@@ -48,21 +49,12 @@ use tlsr8266_hal::pm::mcu_sw_reboot;
 use tlsr8266_radio::radio_config;
 
 use crate::api::{FactoryResult, PairingEvent, PlatformEvent, Product};
-use crate::config::FirmwareIdentity;
+use crate::config::{FirmwareIdentity, RegionKind, FLASH_MAP};
 use crate::mesh::events;
 use crate::mesh::legacy::{self, AdminCommand};
 use crate::mesh::persistence::write_out_of_mesh_credentials;
 use crate::mesh::{addressing, node, repair, response, tx};
 use crate::ota;
-
-/// Flash sector holding the MAC address; preserved by a kick-out.
-const FLASH_ADR_MAC: u32 = 0x76000;
-/// End of the configuration area in 512 KiB flash.
-const FLASH_ADR_PAR_MAX: u32 = 0x80000;
-/// The reset-count sector, erased last so the reset state survives a power loss.
-const FLASH_ADR_RESET_CNT: u32 = 0x7A000;
-/// Size of one erasable flash sector.
-const SECTOR_SIZE: u32 = 0x1000;
 
 /// Numeric legacy `LGT_POWER_ON`; pinned by the tests.
 const CMD_POWER_ON: u8 = 0x32;
@@ -92,8 +84,8 @@ static FIRMWARE_IDENTITY: CriticalSectionMutex<FirmwareIdentity> =
 
 /// Install the firmware identity the mesh OTA start answer reports.
 ///
-/// The composition root calls this once at boot, before any mesh OTA request
-/// can arrive.
+/// The composition root installs it once at boot through
+/// `tlsr8266_platform::install_config`, before any mesh OTA request can arrive.
 pub fn set_firmware_identity(identity: FirmwareIdentity) {
     *FIRMWARE_IDENTITY.lock() = identity;
 }
@@ -146,32 +138,6 @@ pub fn plan_kick_out(reason: KickoutReason) -> KickoutAction {
     }
 }
 
-/// Erase every configuration sector, preserving the MAC sector.
-///
-/// The reset-count sector is erased **last**: if power is lost partway through
-/// the reset, the sequence byte that points at the partly erased configuration
-/// survives. The active reset slot is always inside the `0x7A000` sector, so
-/// erasing that sector last is identical to the firmware's skip-and-erase-last
-/// order, without a second erase of the same sector.
-pub fn erase_config_sectors() {
-    // Erasing is a multi-step hardware sequence that must not be interrupted.
-    critical_section::with(|_| {
-        // Every sector above the MAC sector except the reset-count sector.
-        for sector in (FLASH_ADR_MAC + SECTOR_SIZE..FLASH_ADR_PAR_MAX).step_by(SECTOR_SIZE as usize)
-        {
-            if sector != FLASH_ADR_RESET_CNT {
-                // A sector that fails to erase simply stays intact; the config
-                // record it holds is then still found by the boot scan.
-                let _ = flash_erase_sector(sector);
-            }
-        }
-
-        // A failed erase of the reset-count sector is not fatal: the sequence
-        // restarts from whatever the sector still holds on the next boot.
-        let _ = flash_erase_sector(FLASH_ADR_RESET_CNT);
-    });
-}
-
 /// Execute one decoded legacy administration command.
 ///
 /// Effects are ordered the way the deployed firmware ran them; a successful
@@ -203,11 +169,12 @@ pub fn execute<P: Product>(command: AdminCommand) {
             }
         }
         AdminCommand::SetMac(mac) => {
+            let mac_sector = FLASH_MAP.region(RegionKind::Mac).start;
             // The reboot below happens either way, so a failed program is not
             // observable in this path; the MAC is regenerated on the next boot
             // when flash still reads erased.
-            let _ = flash_erase_sector(FLASH_ADR_MAC);
-            let _ = flash_write_page(FLASH_ADR_MAC, mac.len() as u32, mac.as_ptr());
+            let _ = flash_erase_sector(mac_sector);
+            let _ = flash_write_page(mac_sector, mac.len() as u32, mac.as_ptr());
             // Publish the new identity to the platform tables before the reset,
             // so the next boot-time load and host tests observe the same MAC.
             addressing::set_mac_id(mac);
@@ -226,7 +193,7 @@ pub fn execute<P: Product>(command: AdminCommand) {
             critical_section::with(|_| {
                 // The erase must come first: the out-of-mesh credentials are
                 // written into the sector it clears.
-                erase_config_sectors();
+                crate::flash::erase_config_sectors();
                 complete_kick_out::<P>(matches!(
                     action,
                     KickoutAction::WriteOutOfMeshCredentialsAndReboot
@@ -316,8 +283,14 @@ pub fn respond_to_request<P: Product>(
     rsp.val[2] = ((vendor_id >> 8) & 0xff) as u8;
 
     // The identity is installed by the composition root at boot; the vendor is
-    // the configured one, matching `FirmwareIdentity::new(VENDOR_ID, 0, BUILD_VERSION)`.
-    let identity = FirmwareIdentity::new(vendor_id, 0, firmware_identity().firmware_version);
+    // the configured one, matching the product's `FirmwareIdentity`.
+    let installed = firmware_identity();
+    let identity = FirmwareIdentity {
+        vendor_id,
+        product_id: 0,
+        firmware_version: installed.firmware_version,
+        ..installed
+    };
 
     match rsp.val[15] {
         IND_START_OTA => {

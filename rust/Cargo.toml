@@ -39,6 +39,9 @@ static_cell = "2"
 # atomic RMW on thumbv6m, so this dependency exists only to turn on the
 # `critical-section` fallback. Removing it fails `cargo check --target
 # thumbv6m-none-eabi` in `static_cell` (E0277 `HasCompareExchange`).
+# `tlsr8266-platform` names `static_cell` too and declares the same dependency
+# in its own manifest, so the platform also checks standalone; this row is the
+# root package's contribution, not the only one in the workspace.
 portable-atomic = { version = "1", features = ["critical-section"] }
 heapless = "0.9"
 critical-section = { version = "1.2", features = ["restore-state-u8"] }
@@ -49,5 +52,10 @@ const_format = "0.2"
 futures = "0.3.31"
 
 [features]
+default = ["rt"]
+# The generic TC32 runtime lives in `tlsr8266-hal::rt`. On by default so the
+# firmware image keeps its reset vector, pre-cache stub and IRQ frame; the HAL
+# gates the module on `target_os = "none"`, so host builds compile none of it.
+rt = ["tlsr8266-hal/rt"]
 # If enabled, mirror log output into the `_TLSR_RTT` ring for a SWire-attached host.
 rtt = ["tlsr8266-hal/rtt", "tlsr8266-platform/rtt"]

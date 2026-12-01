@@ -57,6 +57,22 @@ const STAGE_HEADER: u8 = 1;
 /// Stage tag: the in-loop page read.
 const STAGE_COPY: u8 = 2;
 
+/// The boot-time OTA entry point the reset stub's caller reaches.
+///
+/// Host-tool contract: `sdk/stack_analysis.py` roots its `.ram_code`
+/// reachability gate on this name, so it has to stay a `.ram_code` function
+/// called from `main_entrypoint`'s boot path. The configuration arrives by value
+/// from `.text` (it is materialised before anything is erased) and
+/// [`ota_boot_copy`] unpacks it into scalars before the sector-zero erase, so
+/// the RAM-resident code never dereferences a pointer to a by-value aggregate
+/// once the copy has started.
+#[inline(never)]
+#[link_section = ".ram_code"]
+#[coverage(off)]
+pub fn handle_ota_update(ota_boot: OtaBootConfig) {
+    ota_boot_copy(ota_boot);
+}
+
 /// Boot-copy entry point. Everything it needs arrives in `config`, by value.
 ///
 /// `#[inline(always)]` is load-bearing: the scalar fields are unpacked at the

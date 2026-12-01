@@ -2,8 +2,11 @@
 //! OTA means to write.
 
 use super::Parser;
-use crate::config::FLASH_ADR_LIGHT_NEW_FW;
-use crate::ota::flash_layout::{FLASH_ADR_OTA_READY_FLAG, FLASH_OTA_READY_FLAG};
+use tlsr8266_platform::config::{RegionKind, FLASH_MAP};
+use tlsr8266_platform::ota::flash_layout::{FLASH_ADR_OTA_READY_FLAG, FLASH_OTA_READY_FLAG};
+
+/// The map's OTA staging sector, where the staged image starts.
+const STAGING_ADDRESS: u32 = FLASH_MAP.region(RegionKind::OtaStaging).start;
 
 /// The `ota.header` vector plus the two flash-layout constants, read without
 /// asserting.
@@ -104,7 +107,7 @@ fn check_firmware_header(p: &mut Parser) {
         "`ota.flash_ota_ready_flag` mismatch"
     );
     assert_eq!(
-        FLASH_ADR_LIGHT_NEW_FW, vectors.staging_address,
+        STAGING_ADDRESS, vectors.staging_address,
         "`ota.flash_adr_light_new_fw` mismatch"
     );
 }

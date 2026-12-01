@@ -4,6 +4,7 @@ pub mod cmd_table;
 pub mod crypto;
 pub mod dma;
 pub mod gpio;
+pub mod ident;
 pub mod irq_i;
 pub mod random;
 pub mod timer;

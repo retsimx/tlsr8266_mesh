@@ -10,6 +10,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use tlsr8266_hal::drivers::flash::fake_flash::{FakeFlash, FakeFlashMode};
 use tlsr8266_hal::mcu::crypto::{encode_password, fake_crypto};
 use tlsr8266_pac::fake_mmio::FakeMmio;
+use tlsr8266_platform::config::{RegionKind, FLASH_MAP};
 use tlsr8266_platform::mesh::addressing::set_validation_pending;
 use tlsr8266_platform::mesh::persistence::{pair_save_key, write_out_of_mesh_credentials};
 use tlsr8266_platform::mesh::security::{pair_config_defaults, pair_config_encode_key};
@@ -104,13 +105,18 @@ fn expected_encoded_password(cfg: &RadioConfig) -> [u8; 16] {
     encode_password(&key, &password)
 }
 
+/// The map's pairing sector, the base of the wear-levelling slots.
+fn pairing_sector() -> u32 {
+    FLASH_MAP.region(RegionKind::Pairing).start
+}
+
 /// All four blocks land in the documented layout once every program
 /// succeeds — the control for the fail-closed test below.
 #[test]
 fn write_out_of_mesh_credentials_writes_all_four_blocks() {
     reset_host_fakes();
     let cfg = radio_config();
-    let slot = cfg.flash_adr_pairing;
+    let slot = pairing_sector();
 
     let mut expected_name = [0u8; 16];
     let len = min(cfg.out_of_mesh_name.len(), expected_name.len());
@@ -149,7 +155,7 @@ fn write_out_of_mesh_credentials_withholds_the_flag_when_a_payload_write_fails()
     let _restore = RestoreInMemoryFlash;
 
     let cfg = radio_config();
-    let slot = cfg.flash_adr_pairing;
+    let slot = pairing_sector();
 
     // The name block (+16) is the last payload block: let the LTK and the
     // password programs complete, then stall the bus on the name program.
@@ -208,7 +214,7 @@ fn test_pair_save_key_withholds_the_header_when_a_payload_write_fails() {
 
     // Slot 0 is the fresh record. The LTK is the last payload block: let the
     // name and the password programs complete, then stall the bus on the LTK.
-    let slot = radio_config().flash_adr_pairing;
+    let slot = pairing_sector();
     FAILED_WRITE_ADDR.store(slot + 0x30, Ordering::Relaxed);
     FakeMmio::on_read8(REG_MASTER_SPI_CTRL, fail_one_page_program);
 

@@ -8,7 +8,6 @@
 
 use core::cmp::min;
 use core::mem::size_of;
-use core::ptr::addr_of;
 
 use const_format::formatcp;
 use embassy_sync::channel::Channel;
@@ -16,14 +15,15 @@ use embassy_time::{Duration, Instant};
 use fixed::types::{I16F16, U16F16};
 
 use super::{device_status_update, LightCommand, LightCommandBatch, PMW_MAX_TICK};
-use crate::config::{FLASH_ADR_LUM, FLASH_SECTOR_SIZE, MAX_LUM_BRIGHTNESS_VALUE, PWMID_B, PWMID_G};
+use crate::config::{MAX_LUM_BRIGHTNESS_VALUE, PWMID_B, PWMID_G};
 use tlsr8266_hal::common::sync::CriticalSectionMutex;
-use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_read_page, flash_write_page};
 use tlsr8266_hal::drivers::pwm::pwm_set_cmp;
 use tlsr8266_hal::mcu::analog::{analog_read, analog_write};
 use tlsr8266_hal::mcu::clock::{clock_time, clock_time_exceed};
 use tlsr8266_hal::mcu::timer::{tmr1_start, tmr1_stop};
 use tlsr8266_hal::pm::{RecoverStatus, REGA_LIGHT_OFF};
+use tlsr8266_platform::config::SECTOR_SIZE;
+use tlsr8266_platform::flash::luminance::{self, LUMINANCE_SECTOR};
 
 const TRANSITION_TIME_MS: u64 = 1500;
 const LIGHT_SAVE_VALID_FLAG: u8 = 0xA5;
@@ -47,6 +47,37 @@ pub(crate) struct LuminanceRecord {
     cw: u16,
     ww: u16,
 }
+
+/// Bytes of one record on the flash medium: the flag, then three little-endian
+/// words.
+const LUMINANCE_RECORD_LEN: usize = size_of::<LuminanceRecord>();
+
+impl LuminanceRecord {
+    /// The record's bytes, field by field, in the on-flash layout.
+    fn encode(&self) -> [u8; LUMINANCE_RECORD_LEN] {
+        let mut bytes = [0u8; LUMINANCE_RECORD_LEN];
+        bytes[0] = self.save_flag;
+        bytes[1..3].copy_from_slice(&self.brightness.to_le_bytes());
+        bytes[3..5].copy_from_slice(&self.cw.to_le_bytes());
+        bytes[5..7].copy_from_slice(&self.ww.to_le_bytes());
+        bytes
+    }
+
+    /// The record `bytes` holds; `bytes` is exactly one [`LUMINANCE_RECORD_LEN`]
+    /// chunk, as the sector scan splits it.
+    fn decode(bytes: &[u8; LUMINANCE_RECORD_LEN]) -> Self {
+        Self {
+            save_flag: bytes[0],
+            brightness: u16::from_le_bytes([bytes[1], bytes[2]]),
+            cw: u16::from_le_bytes([bytes[3], bytes[4]]),
+            ww: u16::from_le_bytes([bytes[5], bytes[6]]),
+        }
+    }
+}
+
+// Pins the byte layout `encode`/`decode` write: the packed record is exactly the
+// seven bytes the sector scan and the host tools see, flag first.
+const _: () = assert!(LUMINANCE_RECORD_LEN == 7);
 
 impl Default for LightState {
     fn default() -> Self {
@@ -410,40 +441,33 @@ impl LightFlashStore {
     /// Scan the luminance sector for the last saved state, apply it and restore
     /// the lamp on/off state.
     ///
-    /// All `flash_read_page` calls happen before/without the [`LIGHT_HW`] lock;
-    /// the lock is taken exactly once, only to apply the loaded values.
+    /// Every sector read happens before/without the [`LIGHT_HW`] lock; the lock
+    /// is taken exactly once, only to apply the loaded values.
     pub fn retrieve_from_flash() -> Self {
-        // Read flash sector in chunks and scan for saved light state
+        // Read the sector in chunks and scan for saved light state
         const ENTRIES_PER_CHUNK: usize = 10;
+        const CHUNK_LEN: usize = ENTRIES_PER_CHUNK * LUMINANCE_RECORD_LEN;
         let mut store = Self {
-            light_lum_addr: FLASH_ADR_LUM,
+            light_lum_addr: LUMINANCE_SECTOR,
         };
-        let mut buffer = [LuminanceRecord {
-            save_flag: 0xFF,
-            brightness: 0,
-            cw: 0,
-            ww: 0,
-        }; ENTRIES_PER_CHUNK];
+        let mut buffer = [0u8; CHUNK_LEN];
         let mut loaded: Option<(u16, u16, u16)> = None;
 
         // Scan the entire sector in chunks
-        'scan: for offset in
-            (0..FLASH_SECTOR_SIZE).step_by(size_of::<LuminanceRecord>() * ENTRIES_PER_CHUNK)
-        {
-            let addr = FLASH_ADR_LUM + offset as u32;
+        'scan: for offset in (0..SECTOR_SIZE).step_by(CHUNK_LEN) {
             // A dead bus leaves this chunk partial, so the scan stops with the
             // state already recovered from the chunks that did read cleanly.
-            if flash_read_page(
-                addr,
-                size_of::<LuminanceRecord>() as u32 * ENTRIES_PER_CHUNK as u32,
-                buffer.as_mut_ptr() as *mut u8,
-            )
-            .is_err()
-            {
+            if luminance::read(offset, &mut buffer).is_err() {
                 break 'scan;
             }
 
-            for (idx, entry) in buffer.iter().enumerate() {
+            for (idx, chunk) in buffer
+                .as_chunks::<LUMINANCE_RECORD_LEN>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let entry = LuminanceRecord::decode(chunk);
                 match entry.save_flag {
                     LIGHT_SAVE_VALID_FLAG => {
                         // Found valid saved state - remember it and update the
@@ -453,11 +477,13 @@ impl LightFlashStore {
                             min(entry.cw, MAX_LUM_BRIGHTNESS_VALUE),
                             min(entry.ww, MAX_LUM_BRIGHTNESS_VALUE),
                         ));
-                        store.light_lum_addr = addr + (idx * size_of::<LuminanceRecord>()) as u32;
+                        store.light_lum_addr =
+                            LUMINANCE_SECTOR + offset + (idx * LUMINANCE_RECORD_LEN) as u32;
                     }
                     0xFF => {
                         // Reached end of written data - set address for next write
-                        store.light_lum_addr = addr + (idx * size_of::<LuminanceRecord>()) as u32;
+                        store.light_lum_addr =
+                            LUMINANCE_SECTOR + offset + (idx * LUMINANCE_RECORD_LEN) as u32;
                         break 'scan;
                     }
                     _ => {
@@ -499,17 +525,15 @@ impl LightFlashStore {
 
     //erase flash
     fn light_lum_erase(&mut self) {
-        self.light_lum_addr = FLASH_ADR_LUM;
+        self.light_lum_addr = LUMINANCE_SECTOR;
         // The cursor is reset regardless; a failed erase just means the next
         // save lands on non-erased bytes, the pre-existing wear-levelling risk.
-        let _ = flash_erase_sector(FLASH_ADR_LUM);
+        let _ = luminance::erase();
     }
 
     //save cur lum value, if disconnected for a while
     pub fn light_state_save(&mut self) {
-        if self.light_lum_addr
-            >= (FLASH_ADR_LUM + FLASH_SECTOR_SIZE as u32 - size_of::<LuminanceRecord>() as u32)
-        {
+        if self.light_lum_addr >= (LUMINANCE_SECTOR + SECTOR_SIZE - LUMINANCE_RECORD_LEN as u32) {
             self.light_lum_erase();
         }
 
@@ -534,13 +558,9 @@ impl LightFlashStore {
         // Best-effort persistence: the in-RAM value is authoritative. The cursor
         // advances below regardless, so a lost program loses this sample for
         // good; the next save writes the next slot.
-        let _ = flash_write_page(
-            self.light_lum_addr,
-            size_of::<LuminanceRecord>() as u32,
-            addr_of!(lum_save) as *const u8,
-        );
+        let _ = luminance::write(self.light_lum_addr - LUMINANCE_SECTOR, &lum_save.encode());
 
-        self.light_lum_addr += size_of::<LuminanceRecord>() as u32;
+        self.light_lum_addr += LUMINANCE_RECORD_LEN as u32;
     }
 
     pub fn check_light_state_save(&mut self) {
@@ -571,7 +591,11 @@ impl LightFlashStore {
 #[allow(clippy::derivable_impls)]
 impl Default for LightFlashStore {
     fn default() -> Self {
-        Self { light_lum_addr: 0 }
+        // A fresh store starts at the sector's first record slot; the write
+        // pointer never lives outside the luminance sector.
+        Self {
+            light_lum_addr: LUMINANCE_SECTOR,
+        }
     }
 }
 
@@ -664,7 +688,7 @@ mod tests {
     /// so the straddling final entry is a complete record too.
     fn seed_full_lum_sector(brightness: u16, cw: u16, ww: u16) {
         let entry = size_of::<LuminanceRecord>();
-        let bytes = (usize::from(FLASH_SECTOR_SIZE) + entry * 10).div_ceil(entry) * entry;
+        let bytes = (SECTOR_SIZE as usize + entry * 10).div_ceil(entry) * entry;
         let mut sector = vec![0u8; bytes];
         for record in sector.chunks_mut(entry) {
             record[0] = LIGHT_SAVE_VALID_FLAG;
@@ -672,7 +696,7 @@ mod tests {
             record[3..5].copy_from_slice(&cw.to_le_bytes());
             record[5..7].copy_from_slice(&ww.to_le_bytes());
         }
-        FakeFlash::write_slice(FLASH_ADR_LUM, &sector);
+        FakeFlash::write_slice(LUMINANCE_SECTOR, &sector);
     }
 
     /// The on/off parameter block the wire carries for `LGT_CMD_LIGHT_ONOFF`.
@@ -739,7 +763,7 @@ mod tests {
         });
 
         let store = LightFlashStore::default();
-        assert_eq!(store.light_lum_addr, 0);
+        assert_eq!(store.light_lum_addr, LUMINANCE_SECTOR);
     }
 
     #[test]
@@ -1286,9 +1310,9 @@ mod tests {
 
         store.light_lum_erase();
 
-        assert_eq!(store.light_lum_addr, FLASH_ADR_LUM);
+        assert_eq!(store.light_lum_addr, LUMINANCE_SECTOR);
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_LUM),
+            FakeFlash::erase_count(LUMINANCE_SECTOR),
             1,
             "erasing the luminance sector must reach the driver exactly once"
         );
@@ -1301,7 +1325,7 @@ mod tests {
         reset_fakes();
         reset_for_test();
         let mut store = LightFlashStore {
-            light_lum_addr: FLASH_ADR_LUM,
+            light_lum_addr: LUMINANCE_SECTOR,
         };
         with_core(|core| {
             core.brightness = 500;
@@ -1313,12 +1337,12 @@ mod tests {
 
         assert_eq!(
             store.light_lum_addr,
-            FLASH_ADR_LUM + size_of::<LuminanceRecord>() as u32
+            LUMINANCE_SECTOR + size_of::<LuminanceRecord>() as u32
         );
 
         // The packed entry that production programmed is now in the fake device.
         let mut entry = [0u8; size_of::<LuminanceRecord>()];
-        FakeFlash::read_slice(FLASH_ADR_LUM, &mut entry);
+        FakeFlash::read_slice(LUMINANCE_SECTOR, &mut entry);
         assert_eq!(entry[0], LIGHT_SAVE_VALID_FLAG);
         assert_eq!(u16::from_le_bytes([entry[1], entry[2]]), 500);
         assert_eq!(u16::from_le_bytes([entry[3], entry[4]]), 300);
@@ -1332,8 +1356,7 @@ mod tests {
         reset_fakes();
         reset_for_test();
         let mut store = LightFlashStore {
-            light_lum_addr: FLASH_ADR_LUM + FLASH_SECTOR_SIZE as u32
-                - size_of::<LuminanceRecord>() as u32,
+            light_lum_addr: LUMINANCE_SECTOR + SECTOR_SIZE - size_of::<LuminanceRecord>() as u32,
         };
         with_core(|core| core.brightness = 500);
 
@@ -1341,15 +1364,15 @@ mod tests {
 
         assert_eq!(
             store.light_lum_addr,
-            FLASH_ADR_LUM + size_of::<LuminanceRecord>() as u32
+            LUMINANCE_SECTOR + size_of::<LuminanceRecord>() as u32
         );
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_LUM),
+            FakeFlash::erase_count(LUMINANCE_SECTOR),
             1,
             "a full sector is erased before the entry is written at its start"
         );
         let mut entry = [0u8; size_of::<LuminanceRecord>()];
-        FakeFlash::read_slice(FLASH_ADR_LUM, &mut entry);
+        FakeFlash::read_slice(LUMINANCE_SECTOR, &mut entry);
         assert_eq!(entry[0], LIGHT_SAVE_VALID_FLAG);
         assert_eq!(u16::from_le_bytes([entry[1], entry[2]]), 500);
     }
@@ -1367,7 +1390,7 @@ mod tests {
         let saved_ww = 400u16;
 
         // Seed one valid entry; the blank device supplies the 0xFF terminator.
-        seed_lum_entry(FLASH_ADR_LUM, saved_brightness, saved_cw, saved_ww);
+        seed_lum_entry(LUMINANCE_SECTOR, saved_brightness, saved_cw, saved_ww);
 
         // Analog memory indicates light was NOT off
         FakeAnalog::set(REGA_LIGHT_OFF, 0x00);
@@ -1390,7 +1413,7 @@ mod tests {
         // The next save lands right after the 0xFF terminator.
         assert_eq!(
             store.light_lum_addr,
-            FLASH_ADR_LUM + size_of::<LuminanceRecord>() as u32
+            LUMINANCE_SECTOR + size_of::<LuminanceRecord>() as u32
         );
 
         // The light_onoff should have been called
@@ -1407,7 +1430,7 @@ mod tests {
 
         reset_for_test();
         let mut store = LightFlashStore {
-            light_lum_addr: FLASH_ADR_LUM,
+            light_lum_addr: LUMINANCE_SECTOR,
         };
         with_core(|core| core.last_transition_time = 1000);
 
@@ -1419,7 +1442,7 @@ mod tests {
         assert_eq!(with_core(|core| core.last_transition_time), 0);
         // The 7-byte packed entry landed at the store's write pointer.
         let mut entry = [0u8; size_of::<LuminanceRecord>()];
-        FakeFlash::read_slice(FLASH_ADR_LUM, &mut entry);
+        FakeFlash::read_slice(LUMINANCE_SECTOR, &mut entry);
         assert_eq!(entry[0], LIGHT_SAVE_VALID_FLAG);
         assert_eq!(
             u16::from_le_bytes([entry[1], entry[2]]),
@@ -1847,7 +1870,7 @@ mod tests {
         let saved_brightness = 800u16;
         let saved_cw = 600u16;
         let saved_ww = 400u16;
-        seed_lum_entry(FLASH_ADR_LUM, saved_brightness, saved_cw, saved_ww);
+        seed_lum_entry(LUMINANCE_SECTOR, saved_brightness, saved_cw, saved_ww);
 
         // Light WAS off at prior shutdown
         let light_off_bit = RecoverStatus::LightOff as u8;
@@ -1866,7 +1889,7 @@ mod tests {
         assert_eq!(with_core(|core| core.brightness_tr.to.to_num::<u16>()), 0);
         assert_eq!(
             store.light_lum_addr,
-            FLASH_ADR_LUM + size_of::<LuminanceRecord>() as u32
+            LUMINANCE_SECTOR + size_of::<LuminanceRecord>() as u32
         );
         assert_eq!(
             FakeAnalog::get(REGA_LIGHT_OFF),
@@ -1904,9 +1927,9 @@ mod tests {
         // 0xFF terminator at entry 2.
         let mut invalid = [0xFFu8; size_of::<LuminanceRecord>()];
         invalid[0] = 0x42;
-        FakeFlash::write_slice(FLASH_ADR_LUM, &invalid);
+        FakeFlash::write_slice(LUMINANCE_SECTOR, &invalid);
         seed_lum_entry(
-            FLASH_ADR_LUM + size_of::<LuminanceRecord>() as u32,
+            LUMINANCE_SECTOR + size_of::<LuminanceRecord>() as u32,
             saved_brightness,
             saved_cw,
             saved_ww,
@@ -1931,7 +1954,7 @@ mod tests {
         // 0xFF terminator at index 2.
         assert_eq!(
             store.light_lum_addr,
-            FLASH_ADR_LUM + 2 * size_of::<LuminanceRecord>() as u32
+            LUMINANCE_SECTOR + 2 * size_of::<LuminanceRecord>() as u32
         );
 
         assert_tmr1_started();

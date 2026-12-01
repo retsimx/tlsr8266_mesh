@@ -13,4 +13,9 @@ embassy-time-queue-utils = "0.3"
 
 [features]
 default = []
+# Generic TC32 runtime (image header, reset stub, IRQ frame). Target-only, so
+# enabling it on a host build adds nothing; the firmware package turns it on by
+# default and `cargo check -p tlsr8266-hal --target thumbv6m-none-eabi` proves
+# the rt-off configuration still compiles.
+rt = []
 rtt = []

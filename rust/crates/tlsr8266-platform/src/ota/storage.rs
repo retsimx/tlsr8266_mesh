@@ -9,20 +9,27 @@ use tlsr8266_hal::common::bit::ONES_32;
 use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_read_page, flash_write_page};
 
 use super::engine;
+use crate::config::{RegionKind, FLASH_MAP, SECTOR_SIZE};
 
 /// The deployed staging-area contract.
 ///
 /// These values are shared with the host tooling and asserted against the
-/// compatibility fixture; changing one is a wire/flash contract change.
+/// compatibility fixture; changing one is a wire/flash contract change. Every
+/// address and span is derived from the one [`FLASH_MAP`], so this module is not
+/// a second declaration site of the OTA layout.
 pub mod flash_layout {
+    use crate::config::{RegionKind, FLASH_MAP, SECTOR_SIZE};
+
     /// Flash address of the "firmware staged and ready to copy" sentinel byte.
-    pub const FLASH_ADR_OTA_READY_FLAG: u32 = 0x3F000;
+    pub const FLASH_ADR_OTA_READY_FLAG: u32 = FLASH_MAP.region(RegionKind::OtaReady).start;
     /// Sentinel written to [`FLASH_ADR_OTA_READY_FLAG`] once an image is staged.
     pub const FLASH_OTA_READY_FLAG: u8 = 0xa5;
-    /// Upper bound on the staged image size, in KiB.
-    pub const FW_SIZE_MAX_K: u32 = 128;
-    /// Sectors erased before a staged image is copied out.
-    pub const ERASE_SECTORS_FOR_OTA: u32 = FW_SIZE_MAX_K.div_ceil(4);
+    /// Sectors the staging region spans, from the map.
+    pub const ERASE_SECTORS_FOR_OTA: u32 = (FLASH_MAP.region(RegionKind::OtaStaging).end
+        - FLASH_MAP.region(RegionKind::OtaStaging).start)
+        / SECTOR_SIZE;
+    /// Upper bound on the staged image size, in KiB: four sectors per KiB.
+    pub const FW_SIZE_MAX_K: u32 = ERASE_SECTORS_FOR_OTA * 4;
     /// Offset of the image-size word inside the staged header.
     pub const HEADER_BIN_SIZE_OFFSET: u8 = 0x18;
 }
@@ -31,15 +38,18 @@ pub mod flash_layout {
 ///
 /// Kept private: the OTA area is reached through the config, never by a literal
 /// at a call site.
-const STAGING_ADDR: u32 = 0x40000;
-/// Size of one erasable sector.
-const SECTOR_SIZE: u32 = 0x1000;
+const STAGING_ADDR: u32 = FLASH_MAP.region(RegionKind::OtaStaging).start;
 /// Offset of the boot flag word inside the staged header.
 const HEADER_STARTUP_FLAG_OFFSET: u32 = 8;
 /// The one boot-flag byte the staged header must carry.
 const STARTUP_FLAG_BYTE: u8 = 0x4b;
 /// Largest payload one chunk can carry (GATT bridge chunks are 16 bytes).
 const MAX_CHUNK_BYTES: usize = 0x10;
+
+// The derived layout must stay the deployed one: 32 sectors of staging and a
+// 128 KiB image ceiling, exactly as the fixture pins.
+const _: () = assert!(flash_layout::ERASE_SECTORS_FOR_OTA == 32);
+const _: () = assert!(flash_layout::FW_SIZE_MAX_K == 128);
 
 /// Product-neutral description of the OTA staging area.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,6 +239,7 @@ pub fn arm_ready_flag() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::SECTOR_SIZE;
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
 
     fn reset_fakes() {

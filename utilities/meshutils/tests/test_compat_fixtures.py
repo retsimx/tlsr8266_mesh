@@ -241,25 +241,36 @@ class OtaFlashAdvertisingFixtureTests(unittest.TestCase):
         cursor = 0
         sectors = 0
         reset_last = OTA_FLASH_ADV.as_u32("flash.reset_erase_last_addr")
+        special_regions = []
         for index in range(count):
             prefix = f"flash.region.{index:02d}"
+            name = OTA_FLASH_ADV.as_str(f"{prefix}.name")
             start = OTA_FLASH_ADV.as_u32(f"{prefix}.start")
             end = OTA_FLASH_ADV.as_u32(f"{prefix}.end")
             region_sectors = OTA_FLASH_ADV.as_u8(f"{prefix}.sectors")
-            OTA_FLASH_ADV.as_str(f"{prefix}.name")
             OTA_FLASH_ADV.as_str(f"{prefix}.owner")
-            OTA_FLASH_ADV.as_str(f"{prefix}.reset_policy")
+            policy = OTA_FLASH_ADV.as_str(f"{prefix}.reset_policy")
             self.assertEqual(start, cursor)
             self.assertEqual(start % sector_size, 0)
             self.assertEqual(end % sector_size, 0)
             self.assertEqual(region_sectors, (end - start) // sector_size)
             cursor = end
             sectors += region_sectors
+            if policy == "special":
+                special_regions.append((name, start))
         self.assertEqual(cursor, total)
         self.assertEqual(sectors, total // sector_size)
 
-        reset_count = OTA_FLASH_ADV.as_u32("flash.region.08.start")
-        self.assertEqual(reset_count, reset_last)
+        # `special` means ordinary factory reset does not erase the sector.
+        # Exactly two regions are special — the OTA staging area and the
+        # reset-count sector — so a third region quietly marked `special` fails
+        # this contract instead of passing silently; the reset-count start is
+        # the pinned erase-last address and the behaviour key still records that
+        # it is erased last.
+        self.assertEqual(
+            special_regions,
+            [("ota_staging", 0x40000), ("reset_count", reset_last)],
+        )
         self.assertTrue(OTA_FLASH_ADV.as_bool("factory_reset.reset_count_erased_last"))
 
     def test_advertising_and_sram_identity(self):

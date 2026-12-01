@@ -7,7 +7,7 @@
 //! # The address/group log
 //!
 //! Device and group assignments share one append-only log at
-//! `radio_config().flash_adr_dev_grp_adr`, scanned from the sector start until
+//! [`FLASH_MAP`]'s device/group sector, scanned from the sector start until
 //! the first `0xFFFF` (erase) marker:
 //!
 //! ```text
@@ -51,10 +51,16 @@ use mesh_protocol::packet_types::Packet;
 use tlsr8266_hal::common::sync::{CriticalSectionMutex, SimplifyLS};
 use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_read_page, flash_write_page};
 use tlsr8266_hal::mcu::random::rand;
-use tlsr8266_radio::radio_config;
+
+use crate::config::{RegionKind, FLASH_MAP};
 
 /// Highest log offset that can be appended to before compaction.
 const MAX_FLASH_ADDR_OFFSET: usize = 0xFFF;
+/// First byte of the map's device/group sector: the address log the scan reads
+/// and a compaction rewrites.
+const DEV_GROUP_SECTOR: u32 = FLASH_MAP.region(RegionKind::DeviceGroup).start;
+/// First byte of the map's MAC sector.
+const MAC_SECTOR: u32 = FLASH_MAP.region(RegionKind::Mac).start;
 /// Size of the group block a compaction writes (8 group addresses).
 const GROUP_ADDR_STORAGE_SIZE: u32 = 0x10;
 /// Size of one log record: a little-endian 16-bit address.
@@ -215,8 +221,6 @@ pub fn dev_addr_with_mac_match(params: &[u8]) -> bool {
 /// scan early, so the sector is only whole again after the next successful
 /// compaction. The RAM tables stay authoritative throughout.
 pub fn compact_flash_storage() {
-    let flash_adr_dev_grp_adr = radio_config().flash_adr_dev_grp_adr;
-
     if MAX_FLASH_ADDR_OFFSET < GROUP_ADDRESS_NEXT_POSITION.load(Ordering::Relaxed) as usize
         || MAX_FLASH_ADDR_OFFSET < DEVICE_ADDRESS_NEXT_POSITION.load(Ordering::Relaxed) as usize
     {
@@ -234,14 +238,14 @@ pub fn compact_flash_storage() {
         }
         let device_bytes = current_device_address.to_le_bytes();
 
-        let _ = flash_erase_sector(flash_adr_dev_grp_adr);
+        let _ = flash_erase_sector(DEV_GROUP_SECTOR);
         let _ = flash_write_page(
-            flash_adr_dev_grp_adr,
+            DEV_GROUP_SECTOR,
             GROUP_ADDR_STORAGE_SIZE,
             group_bytes.as_ptr(),
         );
         let _ = flash_write_page(
-            flash_adr_dev_grp_adr + GROUP_ADDR_STORAGE_SIZE,
+            DEV_GROUP_SECTOR + GROUP_ADDR_STORAGE_SIZE,
             DEVICE_ADDR_SIZE,
             device_bytes.as_ptr(),
         );
@@ -262,8 +266,6 @@ pub fn compact_flash_storage() {
 // information.
 #[allow(clippy::result_unit_err)]
 pub fn add_device_address(dev_id: u16) -> Result<(), ()> {
-    let flash_adr_dev_grp_adr = radio_config().flash_adr_dev_grp_adr;
-
     // Device ID must be non-zero, conform to the address mask and differ from
     // the current address.
     if dev_id == 0 || dev_id & !DEVICE_ADDR_MASK_DEFAULT != 0 || device_address() == dev_id {
@@ -280,7 +282,7 @@ pub fn add_device_address(dev_id: u16) -> Result<(), ()> {
     if flash_pos != 0 && DEVICE_ADDRESS_NEXT_POSITION.load(Ordering::Relaxed) != 0 {
         let zero_data = 0u16.to_le_bytes();
         let _ = flash_write_page(
-            flash_adr_dev_grp_adr - DEVICE_ADDR_SIZE
+            DEV_GROUP_SECTOR - DEVICE_ADDR_SIZE
                 + DEVICE_ADDRESS_NEXT_POSITION.load(Ordering::Relaxed) as u32,
             DEVICE_ADDR_SIZE,
             zero_data.as_ptr(),
@@ -290,7 +292,7 @@ pub fn add_device_address(dev_id: u16) -> Result<(), ()> {
     set_device_address(dev_id);
     let dev_bytes = dev_id.to_le_bytes();
     let _ = flash_write_page(
-        flash_pos as u32 + flash_adr_dev_grp_adr,
+        flash_pos as u32 + DEV_GROUP_SECTOR,
         DEVICE_ADDR_SIZE,
         dev_bytes.as_ptr(),
     );
@@ -344,8 +346,6 @@ pub fn remove_group(group_id: u16) -> Result<(), ()> {
 // carry no information.
 #[allow(clippy::result_unit_err)]
 pub fn add_group(group_id: u16) -> Result<(), ()> {
-    let flash_adr_dev_grp_adr = radio_config().flash_adr_dev_grp_adr;
-
     if group_id < 0x8000 || group_id == GROUP_DELETE_ALL {
         return Err(());
     }
@@ -393,7 +393,7 @@ pub fn add_group(group_id: u16) -> Result<(), ()> {
     // authoritative; a lost program is repaired by the next compaction.
     let group_bytes = group_id.to_le_bytes();
     let _ = flash_write_page(
-        GROUP_ADDRESS_NEXT_POSITION.load(Ordering::Relaxed) as u32 + flash_adr_dev_grp_adr,
+        GROUP_ADDRESS_NEXT_POSITION.load(Ordering::Relaxed) as u32 + DEV_GROUP_SECTOR,
         DEVICE_ADDR_SIZE,
         group_bytes.as_ptr(),
     );
@@ -418,23 +418,22 @@ pub fn retrieve_dev_grp_address() {
     // Identity first: the MAC lives in its own flash word. A missing or erased
     // word is replaced by two random halves; a failed program leaves the slot
     // erased, so the next boot takes the same branch.
-    let mac_slot = radio_config().flash_adr_mac;
     let mut mac_check = [0u32; 1];
-    if flash_read_page(mac_slot, 4, mac_check.as_mut_ptr() as *mut u8).is_err()
+    if flash_read_page(MAC_SECTOR, 4, mac_check.as_mut_ptr() as *mut u8).is_err()
         || mac_check[0] == u32::MAX
     {
         let mac: [u16; 2] = [rand(), rand()];
-        let _ = flash_write_page(mac_slot, 4, mac.as_ptr() as *const u8);
+        let _ = flash_write_page(MAC_SECTOR, 4, mac.as_ptr() as *const u8);
     }
     let mut mac = [0u8; 6];
-    let _ = flash_read_page(mac_slot, 6, mac.as_mut_ptr());
+    let _ = flash_read_page(MAC_SECTOR, 6, mac.as_mut_ptr());
     set_mac_id(mac);
 
     let dev_mask = DEVICE_ADDR_MASK_DEFAULT;
     let mut device_addr_next_pos = DEVICE_ADDRESS_NEXT_POSITION.load(Ordering::Relaxed);
     let mut group_addr_next_pos = 0u16;
     let mut group_addr_index = 0u16;
-    let mut flash_offset = radio_config().flash_adr_dev_grp_adr;
+    let mut flash_offset = DEV_GROUP_SECTOR;
 
     while group_addr_next_pos < MAX_SCAN_OFFSET {
         // Track the position before processing this record.
@@ -519,13 +518,12 @@ fn clear_specific_group_from_memory(group_id: u16) -> Result<(), ()> {
 
 /// Retire group records in the log, newest first.
 fn delete_groups_from_flash(group_id: u16, delete_all: bool) -> Result<(), ()> {
-    let flash_adr_dev_grp_adr = radio_config().flash_adr_dev_grp_adr;
     let initial_pos = GROUP_ADDRESS_NEXT_POSITION.load(Ordering::Relaxed);
     let mut found_any = false;
     let mut groups_deleted = 0;
 
     for pos in (0..initial_pos).step_by(DEVICE_ADDR_SIZE as usize).rev() {
-        let flash_addr = flash_adr_dev_grp_adr + pos as u32;
+        let flash_addr = DEV_GROUP_SECTOR + pos as u32;
         // A dead bus cannot be scanned, so the delete is reported as failed and
         // the caller retries rather than claiming success.
         let Ok(group_address) = read_group_address(flash_addr) else {

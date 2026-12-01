@@ -1,19 +1,18 @@
 //! # UART Log Sink
 //!
-//! The application-layer `uprintln!` logging sink for the TLSR8266 mesh
-//! lighting firmware.
+//! The `uprintln!` logging sink for the TLSR8266 mesh lighting firmware.
 //!
 //! ## Where the bytes go
 //!
-//! Formatting a log line is application work and it is reached from the panic
-//! handler, but the transport lives in `tlsr8266-platform`. The async sink
-//! queues each chunk through `tlsr8266_platform::uart::send_message`; the panic
-//! path writes the DMA buffer directly through
-//! `tlsr8266_platform::uart::send_sync_panic`, which `lib.rs` passes to
-//! `send_blocking_with` as its explicit sink. Naming the platform — and never
-//! `tlsr8266_pac` or `tlsr8266_radio` — is what keeps this module below the
-//! transport in the layering graph. There is no registration seam: a queued
-//! frame that cannot fit the transmit channel is dropped and counted there.
+//! Formatting a log line is reached from the panic handler, so this module sits
+//! next to the transport it writes through: the async sink queues each chunk
+//! with [`crate::uart::send_message`], and the panic path writes the DMA buffer
+//! directly through [`crate::uart::send_sync_panic`], which the crate's panic
+//! handler (`crate::panic`) passes to `send_blocking_with` as its explicit sink.
+//! Naming only `crate::` siblings — never `tlsr8266_pac` or `tlsr8266_radio` —
+//! keeps this module below the transport in the layering graph. There is no
+//! registration seam: a queued frame that cannot fit the transmit channel is
+//! dropped and counted there.
 //!
 //! ## Key Responsibilities:
 //! - `UartStream<const N: usize>`: a fixed-capacity byte sink implementing
@@ -55,7 +54,7 @@ macro_rules! uprintln {
     ( $($arg:tt)* ) => {
         {
             use core::fmt::Write;
-            use $crate::logging::print_to_uart;
+            use $crate::log::print_to_uart;
 
             print_to_uart(|stream| {
                 core::writeln!(stream, $($arg)*)
@@ -122,6 +121,7 @@ impl<const N: usize> UartStream<N> {
     /// indexing and `copy_from_slice`: their bounds/length checks put
     /// `slice_end_index_len_fail` / `panic_fmt` on the panic handler's call graph,
     /// which the static stack gate rejects.
+    #[allow(clippy::result_unit_err)]
     pub fn write_all(&mut self, buffer: &[u8]) -> Result<(), ()> {
         let remaining = self.out_buffer.len().saturating_sub(self.length);
         if buffer.len() > remaining {
@@ -170,7 +170,7 @@ impl<const N: usize> UartStream<N> {
         while !buffer.is_empty() {
             let len = min(UART_PAYLOAD_MAX_SIZE, buffer.len());
 
-            let _ = tlsr8266_platform::uart::send_message(&build_uart_frame(buffer, is_panic));
+            let _ = crate::uart::send_message(&build_uart_frame(buffer, is_panic));
 
             // SAFETY: (5) panic/RTT call graph. `len == min(UART_PAYLOAD_MAX_SIZE,
             // buffer.len())`, so `add(len)` stays inside `buffer` and the remaining length
@@ -182,9 +182,9 @@ impl<const N: usize> UartStream<N> {
     /// Hands the stream to `sink` directly, one chunk at a time, after one RTT
     /// mirror.
     ///
-    /// This is the panic handler's path: `lib.rs` passes
-    /// `tlsr8266_platform::uart::send_sync_panic` by name, so the call is a
-    /// direct edge on the panic call graph (the static stack gate and
+    /// This is the panic handler's path: `crate::panic` passes
+    /// `crate::uart::send_sync_panic` by name, so the call is a direct edge on
+    /// the panic call graph (the static stack gate and
     /// `sdk/stack_analysis.py` both rely on it) rather than the async
     /// transmit channel. `sink` is called on a monomorphised generic, so
     /// nothing is lost to a dynamic dispatch.
@@ -232,10 +232,10 @@ impl<const N: usize> Write for UartStream<N> {
 #[coverage(off)]
 mod tests {
     use super::*;
+    use crate::uart::queues::TX_CHANNEL;
+    use crate::uart::reset_for_test;
     use core::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Mutex as StdMutex, MutexGuard};
-    use tlsr8266_platform::uart::queues::TX_CHANNEL;
-    use tlsr8266_platform::uart::reset_for_test;
 
     /// The 44-byte frame `build_uart_frame` must produce for `payload`.
     ///

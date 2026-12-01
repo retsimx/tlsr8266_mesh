@@ -1,20 +1,21 @@
-//! Generic async loop bodies and concrete task-wrapper macro.
-
-use crate::api::Product;
-
-/// Generic heartbeat loop body; composition selects the product monomorphically.
-pub async fn platform_heartbeat_loop<P: Product>() {
-    loop {
-        core::future::pending::<()>().await;
-    }
-}
+//! Concrete task-wrapper macro.
+//!
+//! The platform owns the loop bodies; the wrappers have to be stamped where a
+//! product's concrete type is known, because Embassy allocates one static task
+//! pool per wrapper. The macro therefore emits the four wrappers *and* the
+//! [`crate::runtime::PlatformTaskSet`] implementation the runtime spawns them
+//! through, so a product never writes the spawn plumbing itself.
 
 /// Stamp concrete Embassy wrappers in a scoped module for a product ZST.
 ///
 /// This macro is intentionally module-scoped so multiple products can expose
-/// independent wrappers in the same binary without a runtime registry. The mesh
+/// independent wrappers in the same binary without a runtime registry. The
 /// wrappers call the platform runtime directly: the firmware spawns them and
 /// never implements the loops itself.
+///
+/// There is no `heartbeat` wrapper: the heartbeat is the main-loop counter
+/// (`crate::runtime::HEARTBEAT`), not a task, and the pending task that used to
+/// stand in for one was never spawned.
 #[macro_export]
 macro_rules! define_platform_tasks {
     ($mod_name:ident, $product:ty) => {
@@ -32,11 +33,6 @@ macro_rules! define_platform_tasks {
             }
 
             #[embassy_executor::task]
-            pub async fn heartbeat() {
-                $crate::tasks::platform_heartbeat_loop::<$product>().await;
-            }
-
-            #[embassy_executor::task]
             pub async fn uart_rx() {
                 $crate::uart::runtime::uart_rx_loop::<$product>().await;
             }
@@ -44,6 +40,28 @@ macro_rules! define_platform_tasks {
             #[embassy_executor::task]
             pub async fn uart_tx() {
                 $crate::uart::runtime::uart_tx_loop::<$product>().await;
+            }
+
+            /// The boot task set the platform runtime starts.
+            ///
+            /// Each method owns the `SpawnToken` its wrapper returns, so the
+            /// runtime never has to name a product-specific task type.
+            impl $crate::runtime::PlatformTaskSet for $product {
+                fn spawn_mesh_tx(spawner: &$crate::runtime::Spawner) {
+                    $crate::runtime::spawn_boot_task(spawner, "mesh_tx", mesh_tx());
+                }
+
+                fn spawn_mesh_rx(spawner: &$crate::runtime::Spawner) {
+                    $crate::runtime::spawn_boot_task(spawner, "mesh_rx", mesh_rx());
+                }
+
+                fn spawn_uart_rx(spawner: &$crate::runtime::Spawner) {
+                    $crate::runtime::spawn_boot_task(spawner, "uart_rx", uart_rx());
+                }
+
+                fn spawn_uart_tx(spawner: &$crate::runtime::Spawner) {
+                    $crate::runtime::spawn_boot_task(spawner, "uart_tx", uart_tx());
+                }
             }
         }
     };

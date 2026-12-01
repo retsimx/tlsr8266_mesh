@@ -908,6 +908,7 @@ fn pair_write(data: &Packet) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{RegionKind, FLASH_MAP};
     use crate::mesh::addressing::{set_mac_id, validation_pending};
     use crate::mesh::persistence::PAIR_CONFIG_VALID_FLAG;
     use crate::mesh::security::{
@@ -917,7 +918,7 @@ mod tests {
     use mesh_protocol::packet_types::PacketL2capData;
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
     use tlsr8266_hal::mcu::clock::fake_clock;
-    use tlsr8266_radio::{access_code, flash_config_index, radio_config, set_flash_config_index};
+    use tlsr8266_radio::{access_code, flash_config_index, set_flash_config_index};
 
     /// The wear-levelling index with the radio's `-1` "no record" sentinel.
     fn slot_index() -> i32 {
@@ -941,7 +942,7 @@ mod tests {
     fn pairing_slot(index: i32) -> [u8; 0x40] {
         let mut slot = [0u8; 0x40];
         FakeFlash::read_slice(
-            (radio_config().flash_adr_pairing as i32 + index) as u32,
+            (FLASH_MAP.region(RegionKind::Pairing).start as i32 + index) as u32,
             &mut slot,
         );
         slot

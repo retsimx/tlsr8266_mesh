@@ -12,6 +12,13 @@ embassy-sync = "0.8"
 embassy-time = "0.5"
 critical-section = { version = "1.2", features = ["restore-state-u8"] }
 heapless = "0.9"
+static_cell = "2"
+# Mirror of the root package's spec: `static_cell` needs an atomic CAS backend
+# and `thumbv6m` has none, so the `critical-section` fallback must be declared by
+# every package that names `static_cell`. Enabling it here is what keeps
+# `cargo check -p tlsr8266-platform --target thumbv6m-none-eabi` working
+# standalone, without relying on feature unification from the root package.
+portable-atomic = { version = "1", features = ["critical-section"] }
 
 [features]
 rtt = ["tlsr8266-hal/rtt"]

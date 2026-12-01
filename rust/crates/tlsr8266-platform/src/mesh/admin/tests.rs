@@ -14,6 +14,11 @@ use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
 use tlsr8266_hal::mcu::clock::fake_clock;
 use tlsr8266_radio::host_mmio::{FakeMmio, REG_BASE_ADDR};
 
+/// The map's MAC sector, which a kick-out preserves and `SetMac` rewrites.
+const MAC_SECTOR: u32 = FLASH_MAP.region(RegionKind::Mac).start;
+/// The map's reset-count sector, erased last by the shared plan.
+const RESET_COUNT_SECTOR: u32 = FLASH_MAP.region(RegionKind::ResetCount).start;
+
 /// PWDN control register: the reboot latch the reset path writes.
 const REG_PWDN_CTRL: u32 = 0x6f;
 
@@ -222,12 +227,12 @@ fn set_mac_erases_programs_publishes_and_reboots() {
     execute::<TestProduct>(AdminCommand::SetMac(mac));
 
     assert_eq!(
-        FakeFlash::erase_count(FLASH_ADR_MAC),
+        FakeFlash::erase_count(MAC_SECTOR),
         1,
         "the MAC sector is erased before programming"
     );
     let mut written = [0xFFu8; 7];
-    FakeFlash::read_slice(FLASH_ADR_MAC, &mut written);
+    FakeFlash::read_slice(MAC_SECTOR, &mut written);
     assert_eq!(&written[..6], &mac, "the six MAC bytes are programmed");
     assert_eq!(written[6], 0xFF, "only the six MAC bytes are written");
     assert_eq!(addressing::mac_id(), mac, "the platform MAC follows");
@@ -240,15 +245,15 @@ fn set_mac_erases_programs_publishes_and_reboots() {
 fn erase_config_sectors_preserves_mac_and_erases_reset_last() {
     reset();
 
-    erase_config_sectors();
+    crate::flash::erase_config_sectors();
 
     assert_eq!(
         FakeFlash::erase_history(),
         vec![0x77000, 0x78000, 0x79000, 0x7B000, 0x7C000, 0x7D000, 0x7E000, 0x7F000, 0x7A000],
         "every config sector once, MAC preserved, reset sector last"
     );
-    assert_eq!(FakeFlash::erase_count(FLASH_ADR_MAC), 0);
-    assert_eq!(FakeFlash::erase_count(FLASH_ADR_RESET_CNT), 1);
+    assert_eq!(FakeFlash::erase_count(MAC_SECTOR), 0);
+    assert_eq!(FakeFlash::erase_count(RESET_COUNT_SECTOR), 1);
 }
 
 #[test]

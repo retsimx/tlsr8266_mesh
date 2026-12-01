@@ -31,6 +31,8 @@ use tlsr8266_radio::{
     set_flash_config_index, MAX_MESH_NAME_LEN,
 };
 
+use crate::config::{RegionKind, FLASH_MAP};
+
 use super::addressing::{set_validation_pending, validation_pending};
 use super::pairing::{
     is_mesh_pair_enabled, pair_name_and_password, pair_record_credentials, store_loaded_credentials,
@@ -52,6 +54,11 @@ const OFFSET_NAME: u32 = 0x10;
 const OFFSET_PASSWORD: u32 = 0x20;
 const OFFSET_LTK: u32 = 0x30;
 
+/// The map's pairing sector, the base of the wear-levelling slots.
+fn pairing_sector() -> u32 {
+    FLASH_MAP.region(RegionKind::Pairing).start
+}
+
 /// The wear-levelling index, with the radio's `-1` "no record" sentinel.
 fn slot_index() -> i32 {
     flash_config_index().map_or(-1, |index| index as i32)
@@ -59,14 +66,14 @@ fn slot_index() -> i32 {
 
 /// Write one block of the current pairing record.
 ///
-/// Final address = `flash_adr_pairing + slot index + adr`.
+/// Final address = the pairing sector base + slot index + `adr`.
 ///
 /// Returns `Err(())` when the SPI bus stalled, so the caller can withhold the
 /// header. No read-back verification exists: a lost program leaves the block
 /// erased (0xFF) until the next save rewrites the whole record.
 fn save_pair_info(adr: u32, data: &[u8]) -> Result<(), ()> {
     flash_write_page(
-        (radio_config().flash_adr_pairing as i32 + slot_index() + adr as i32) as u32,
+        (pairing_sector() as i32 + slot_index() + adr as i32) as u32,
         data.len() as u32,
         data.as_ptr(),
     )
@@ -76,7 +83,7 @@ fn save_pair_info(adr: u32, data: &[u8]) -> Result<(), ()> {
 /// slot, carrying the live record across the erase.
 fn pair_flash_clean() {
     const CONFIG_SIZE: usize = 64;
-    let flash_adr_pairing = radio_config().flash_adr_pairing;
+    let flash_adr_pairing = pairing_sector();
 
     // Wrap only when the index went past the last slot (index > 0xFC0).
     if slot_index() > WRAP_THRESHOLD {
@@ -111,7 +118,7 @@ fn pair_flash_clean() {
 /// sector when the index is already past the wrap point.
 #[inline(never)]
 fn pair_flash_config_init() {
-    let flash_adr_pairing = radio_config().flash_adr_pairing;
+    let flash_adr_pairing = pairing_sector();
     let mut first_buffer = [0u8; 0x40];
     // An unreadable first slot is treated as "no configuration" (the same state
     // as first boot) rather than as a partial record.
@@ -250,12 +257,12 @@ pub fn write_out_of_mesh_credentials() -> bool {
     let (_, _, mut ltk) = pair_config_defaults();
     // Commit the three payload blocks first and the flag block last, and only
     // when all three payloads were programmed.
-    let ltk_written = flash_write_page(cfg.flash_adr_pairing + 48, 16, ltk.as_mut_ptr()).is_ok();
+    let ltk_written = flash_write_page(pairing_sector() + 48, 16, ltk.as_mut_ptr()).is_ok();
     let pwd_written =
-        flash_write_page(cfg.flash_adr_pairing + 32, 16, encoded_password.as_ptr()).is_ok();
-    let name_written = flash_write_page(cfg.flash_adr_pairing + 16, 16, name.as_ptr()).is_ok();
+        flash_write_page(pairing_sector() + 32, 16, encoded_password.as_ptr()).is_ok();
+    let name_written = flash_write_page(pairing_sector() + 16, 16, name.as_ptr()).is_ok();
     if ltk_written && pwd_written && name_written {
-        let _ = flash_write_page(cfg.flash_adr_pairing, 16, flags.as_ptr());
+        let _ = flash_write_page(pairing_sector(), 16, flags.as_ptr());
         return true;
     }
     false
@@ -272,7 +279,7 @@ pub fn mark_device_address_validated() {
     if let Some(index) = flash_config_index() {
         let mut data: [u8; 1] = [0];
         let _ = flash_write_page(
-            (radio_config().flash_adr_pairing as i32 + index as i32 + 1) as u32,
+            (pairing_sector() as i32 + index as i32 + 1) as u32,
             1,
             data.as_mut_ptr(),
         );
@@ -372,7 +379,7 @@ pub fn pair_load_key() {
         return;
     }
 
-    let pairing_addr = (radio_config().flash_adr_pairing as i32 + config_index) as u32;
+    let pairing_addr = (pairing_sector() as i32 + config_index) as u32;
 
     // Read into locals (the flash I/O and the decode AES run with no lock held),
     // then commit once, whether or not every read succeeded.
@@ -404,11 +411,6 @@ mod tests {
     use tlsr8266_hal::mcu::crypto::fake_crypto;
     use tlsr8266_radio::adv_private_data;
     use tlsr8266_radio::rf::drv_8266::PKT_ADV;
-
-    /// The pairing sector base of the active (factory) radio configuration.
-    fn flash_adr_pairing() -> u32 {
-        radio_config().flash_adr_pairing
-    }
 
     /// Reset every process-wide host fake and the radio state so a test never
     /// inherits another test's register bank, analog bank, clock, AES transport,
@@ -531,7 +533,7 @@ mod tests {
     /// The 64-byte pairing configuration slot at wear-levelling `index`.
     fn pairing_slot(index: i32) -> [u8; 0x40] {
         let mut slot = [0u8; 0x40];
-        FakeFlash::read_slice((flash_adr_pairing() as i32 + index) as u32, &mut slot);
+        FakeFlash::read_slice((pairing_sector() as i32 + index) as u32, &mut slot);
         slot
     }
 
@@ -805,7 +807,7 @@ mod tests {
         assert!(save_pair_info(test_addr, &test_data).is_ok());
 
         // Calculate expected address
-        let expected_addr = (flash_adr_pairing() as i32 + 0x80 + test_addr as i32) as u32;
+        let expected_addr = (pairing_sector() as i32 + 0x80 + test_addr as i32) as u32;
 
         // Verify the bytes actually landed at the wear-levelled slot address
         let mut got = vec![0u8; test_data.len()];
@@ -822,7 +824,7 @@ mod tests {
         let test_data = [0xAA, 0xBB];
         assert!(save_pair_info(0x20, &test_data).is_ok());
 
-        let expected_addr = (flash_adr_pairing() as i32 + 0x20) as u32;
+        let expected_addr = (pairing_sector() as i32 + 0x20) as u32;
         let mut got = [0u8; 2];
         FakeFlash::read_slice(expected_addr, &mut got);
         assert_eq!(got, test_data);
@@ -857,7 +859,7 @@ mod tests {
         reset_host_fakes();
         // Valid configs at 0x00, 0x40, and 0x80, then blank at 0xC0.
         for offset in [0u32, 0x40, 0x80] {
-            FakeFlash::write_slice(flash_adr_pairing() + offset, &[PAIR_CONFIG_VALID_FLAG]);
+            FakeFlash::write_slice(pairing_sector() + offset, &[PAIR_CONFIG_VALID_FLAG]);
         }
 
         // Call function
@@ -978,7 +980,7 @@ mod tests {
         // Seed one valid slot at the start of the pairing sector: the real
         // `pair_flash_config_init` scan stops at the blank slot after it, so the
         // loader reads exactly this configuration.
-        let slot = flash_adr_pairing();
+        let slot = pairing_sector();
         FakeFlash::write_slice(slot, &[PAIR_CONFIG_VALID_FLAG]);
         let mut name = [0u8; 16];
         name[0..10].copy_from_slice(b"CustomMesh");
@@ -1051,7 +1053,7 @@ mod tests {
 
         // Note: Flash erase is NOT called on first write since flash starts erased (all 0xFF)
         // Erase only happens when wrapping around at offset 0xFC0
-        assert_eq!(FakeFlash::erase_count(flash_adr_pairing()), 0);
+        assert_eq!(FakeFlash::erase_count(pairing_sector()), 0);
 
         // Verify index was set to correct value
         // With original bug: -1 + 64 = 63
@@ -1061,11 +1063,11 @@ mod tests {
 
         // The header and name really landed in flash.
         let mut header = [0u8; 16];
-        FakeFlash::read_slice(flash_adr_pairing(), &mut header);
+        FakeFlash::read_slice(pairing_sector(), &mut header);
         assert_eq!(header[0], PAIR_CONFIG_VALID_FLAG);
         assert_eq!(header[15], PAIR_CONFIG_VALID_FLAG);
         let mut name = [0u8; 16];
-        FakeFlash::read_slice(flash_adr_pairing() + 0x10, &mut name);
+        FakeFlash::read_slice(pairing_sector() + 0x10, &mut name);
         assert_eq!(&name[0..8], b"testmesh");
 
         // Clear pair state to verify load works
@@ -1199,10 +1201,10 @@ mod tests {
             (index3, &b"mesh3"[..]),
         ] {
             let mut header = [0u8; 1];
-            FakeFlash::read_slice(flash_adr_pairing() + index as u32, &mut header);
+            FakeFlash::read_slice(pairing_sector() + index as u32, &mut header);
             assert_eq!(header[0], PAIR_CONFIG_VALID_FLAG);
             let mut name = [0u8; 5];
-            FakeFlash::read_slice(flash_adr_pairing() + index as u32 + 0x10, &mut name);
+            FakeFlash::read_slice(pairing_sector() + index as u32 + 0x10, &mut name);
             assert_eq!(&name, expected_name);
         }
 
@@ -1256,13 +1258,13 @@ mod tests {
 
         // Verify sector was erased during wraparound
         assert!(
-            FakeFlash::erase_count(flash_adr_pairing()) >= 1,
+            FakeFlash::erase_count(pairing_sector()) >= 1,
             "Sector should have been erased for wraparound"
         );
 
         // The wrapped slot at offset 0 holds the second save's header.
         let mut header = [0u8; 16];
-        FakeFlash::read_slice(flash_adr_pairing(), &mut header);
+        FakeFlash::read_slice(pairing_sector(), &mut header);
         assert_eq!(header[0], PAIR_CONFIG_VALID_FLAG);
     }
 }

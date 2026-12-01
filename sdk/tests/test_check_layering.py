@@ -122,7 +122,10 @@ def _shipping_metadata() -> dict:
                     _cargo_dependency("mesh-protocol"),
                     _cargo_dependency("critical-section"),
                     _cargo_dependency("embassy-executor"),
+                    _cargo_dependency("embassy-sync"),
+                    _cargo_dependency("embassy-time"),
                     _cargo_dependency("heapless"),
+                    _cargo_dependency("static_cell"),
                 ],
             ),
         ],
@@ -300,7 +303,8 @@ class TestRealTrees(unittest.TestCase):
                 skipped.add(name)
                 continue
             with self.subTest(subsystem=name):
-                # `logging` is a single module file, not a directory.
+                # A row may name a single module file rather than a directory
+                # (`SUBSYSTEM_ROOT_OVERRIDES`; no row does today).
                 paths = (
                     [subsystem_root]
                     if os.path.isfile(subsystem_root)
@@ -353,6 +357,20 @@ class TestRealTrees(unittest.TestCase):
                         check_layering.production_code(text)
                     ),
                     f"{path} logs from a leaf subsystem",
+                )
+        # The same rule follows the leaves that moved into the platform: the
+        # modules it selects must be clean on the real tree too, or the rule
+        # would only be proven by a fixture.
+        for module in check_layering.PLATFORM_LOGGING_MACRO_FORBIDDEN_MODULES:
+            for path in check_layering.rust_files(str(PLATFORM_ROOT / module)):
+                if os.path.normpath(path) in test_modules:
+                    continue
+                text = Path(path).read_text(encoding="utf-8")
+                self.assertIsNone(
+                    check_layering._LOGGING_RE.search(
+                        check_layering.production_code(text)
+                    ),
+                    f"{path} logs from a stack-gate-sensitive platform module",
                 )
 
 
@@ -971,6 +989,34 @@ class TestCargoDag(unittest.TestCase):
             [item.violation for item in firmware_violations],
         )
 
+    def test_platform_crate_external_allowlist_is_closed(self) -> None:
+        # F-13 (#124) closed the platform's external ceiling when the runtime
+        # started using `static_cell`: an unlisted external crate is a violation
+        # exactly as it is for the leaf crates.
+        allowed = check_layering.audit_cargo_dag(
+            _metadata_with("tlsr8266-platform", _cargo_dependency("static_cell"))
+        )
+        self.assertEqual(allowed, [])
+
+        # `portable-atomic` is named by the platform itself so a standalone
+        # `cargo check -p tlsr8266-platform --target thumbv6m-none-eabi` gets the
+        # `critical-section` CAS backend without feature unification from the
+        # root package (the crate fails with E0277 without it).
+        atomic = check_layering.audit_cargo_dag(
+            _metadata_with(
+                "tlsr8266-platform", _cargo_dependency("portable-atomic")
+            )
+        )
+        self.assertEqual(atomic, [])
+
+        violations = check_layering.audit_cargo_dag(
+            _metadata_with("tlsr8266-platform", _cargo_dependency("serde"))
+        )
+        self.assertTrue(
+            any("serde" in item.violation for item in violations),
+            [item.violation for item in violations],
+        )
+
     def test_library_crate_depending_on_the_firmware_crate_fails(self) -> None:
         violations = check_layering.audit_cargo_dag(
             _metadata_with("tlsr8266-pac", _cargo_dependency("tlsr8266_mesh"))
@@ -1201,6 +1247,64 @@ class TestPlatformPurityRule(unittest.TestCase):
         self.assertEqual([item.rule for item in violations], ["platform-purity"])
 
 
+class TestPlatformLoggingRule(unittest.TestCase):
+    """`logging-macro` follows the moved leaves into the platform crate.
+
+    F-13 (#124) moved `factory_reset` and `diagnostics` out of `rust/src`, so the
+    firmware subsystem rows can no longer see them. The rule selects them by
+    module path, and must not spread to the platform modules that legitimately
+    log.
+    """
+
+    def _audit(self, relative: str, text: str) -> list:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "tlsr8266-platform" / "src"
+        path = _write(root / relative, text)
+        violations, _ = check_layering.audit_universal(
+            [str(path)], str(root), crate_name="tlsr8266-platform"
+        )
+        return violations
+
+    def test_leaf_modules_may_not_log(self) -> None:
+        for relative in (
+            "factory_reset/mod.rs",
+            "factory_reset/fsm.rs",
+            "diagnostics/rtt.rs",
+            "diagnostics/mod.rs",
+        ):
+            with self.subTest(module=relative):
+                violations = self._audit(
+                    relative, _lines('pub fn f() { uprintln!("x"); }')
+                )
+                self.assertEqual(
+                    [item.rule for item in violations], ["logging-macro"], relative
+                )
+
+    def test_runtime_and_logging_modules_may_log(self) -> None:
+        # Controls: the boot-abort line and the drop reporter are output
+        # contracts, and `logging` owns the macros themselves.
+        for relative in ("runtime/drops.rs", "runtime/mod.rs", "logging/mod.rs"):
+            with self.subTest(module=relative):
+                violations = self._audit(
+                    relative, _lines('pub fn f() { uprintln!("x"); }')
+                )
+                self.assertEqual(violations, [], relative)
+
+    def test_test_code_in_a_leaf_module_is_exempt(self) -> None:
+        violations = self._audit(
+            "factory_reset/mod.rs",
+            _lines(
+                "pub fn f() {}",
+                "#[cfg(test)]",
+                "mod tests {",
+                '    fn t() { uprintln!("x"); }',
+                "}",
+            ),
+        )
+        self.assertEqual(violations, [])
+
+
 class TestOtaPurityRule(_TempSrcTree):
     """`rust/src/ota/**` production code may not name the layers above it."""
 
@@ -1313,76 +1417,6 @@ class TestOtaPurityRule(_TempSrcTree):
         # Control: the same import one directory up is production code but not
         # `ota` code, so the purity and logging rules leave it alone.
         self.write_src("config.rs", _lines("use tlsr8266_pac::write_reg8;"))
-        self.assert_clean()
-
-
-class TestFactoryResetPurityRule(_TempSrcTree):
-    """`rust/src/factory_reset/**` production code may not name the layers above."""
-
-    def test_sibling_import_is_rejected(self) -> None:
-        path = self.write_src(
-            "factory_reset/mod.rs",
-            _lines("use crate::app::reboot_into_pairing;"),
-        )
-        out = self.assert_violations("1: factory_reset-upward-dep: crate::app")
-        self.assertEqual(
-            out.splitlines()[0], f"{path}:1: factory_reset-upward-dep: crate::app"
-        )
-
-    def test_qualified_light_path_is_rejected(self) -> None:
-        # `light` is a sibling subsystem, not a dependency: a fully-qualified
-        # call must not dodge the rule.
-        self.write_src(
-            "factory_reset/mod.rs",
-            _lines("pub fn f() { crate::light::device_status_update(); }"),
-        )
-        self.assert_violations("1: factory_reset-upward-dep: crate::light")
-
-    def test_tlsr8266_pac_import_is_rejected(self) -> None:
-        self.write_src(
-            "factory_reset/mod.rs", _lines("use tlsr8266_pac::fake_mmio::FakeMmio;")
-        )
-        self.assert_violations("1: factory_reset-forbidden-crate: tlsr8266_pac")
-
-    def test_every_forbidden_module_is_rejected(self) -> None:
-        banned = sorted(check_layering.SUBSYSTEM_PURITY["factory_reset"][0])
-        for module in banned:
-            with self.subTest(module=module):
-                _write(
-                    self.src_root / "factory_reset" / f"{module}.rs",
-                    _lines(f"use crate::{module}::thing;"),
-                )
-        out = self.assert_violations(*[f"crate::{m}" for m in banned])
-        self.assertEqual(len(out.splitlines()), len(banned))
-
-    def test_downward_and_internal_imports_are_accepted(self) -> None:
-        self.write_src(
-            "factory_reset/mod.rs",
-            _lines(
-                "use core::sync::atomic::AtomicU32;",
-                "use critical_section;",
-                "use tlsr8266_hal::drivers::flash::flash_read_page;",
-                "use crate::config::FLASH_ADR_RESET_CNT;",
-                "mod fsm;",
-                "use fsm::ResetStep;",
-                "use super::fsm::boot_step_value;",
-            ),
-        )
-        self.assert_clean()
-
-    def test_forbidden_import_inside_cfg_test_is_accepted(self) -> None:
-        self.write_src(
-            "factory_reset/mod.rs",
-            _lines(
-                "pub fn production() {}",
-                "",
-                "#[cfg(test)]",
-                "mod tests {",
-                "    use crate::app::reboot_into_pairing;",
-                "    use tlsr8266_pac::fake_mmio::FakeMmio;",
-                "}",
-            ),
-        )
         self.assert_clean()
 
 
@@ -1534,12 +1568,12 @@ class TestLightPurityRule(_TempSrcTree):
         )
         self.assert_clean()
 
-    def test_logging_is_allowed_because_the_row_omits_it(self) -> None:
-        # The lamp publishes state through a hook, but `crate::logging` is not
-        # in the light row, so naming it is not an inversion.
+    def test_logging_macro_is_allowed_in_the_lamp(self) -> None:
+        # The lamp publishes state through a hook and the logging-macro rule
+        # bans only the leaf subsystems, so `uprintln!` from here is legal.
         self.write_src(
             "light/effects.rs",
-            _lines("use crate::logging::UartStream;", 'pub fn f() { uprintln!("l"); }'),
+            _lines('pub fn f() { uprintln!("l"); }'),
         )
         self.assert_clean()
 
@@ -1559,128 +1593,184 @@ class TestLightPurityRule(_TempSrcTree):
         self.assert_clean()
 
 
-class TestDiagnosticsPurityRule(_TempSrcTree):
-    """`rust/src/diagnostics/**` production code may not name the layers above."""
+class TestReservedPeripheralRule(_TempSrcTree):
+    """The product subsystems may not claim a reserved HAL peripheral."""
 
-    def test_logging_import_is_rejected(self) -> None:
+    def setUp(self) -> None:
+        super().setUp()
+        # `app.rs` marks the audited tree as the product tree: the rule is scoped
+        # to the one root that holds the composition root.
+        self.write_src("app.rs", _lines("pub fn boot() {}"))
+
+    def test_flash_write_from_the_lamp_is_rejected(self) -> None:
+        # The lamp used to name the flash driver directly. Flash SPI is
+        # radio/platform-reserved, so the sector store is the only way in.
         path = self.write_src(
-            "diagnostics/mod.rs", _lines("use crate::logging::UartStream;")
-        )
-        out = self.assert_violations("1: diagnostics-upward-dep: crate::logging")
-        self.assertEqual(
-            out.splitlines()[0], f"{path}:1: diagnostics-upward-dep: crate::logging"
-        )
-
-    def test_super_logging_import_is_rejected(self) -> None:
-        # `diagnostics/mod.rs` sits directly under the crate root, so
-        # `super::logging` is the sibling it may not name.
-        self.write_src(
-            "diagnostics/mod.rs", _lines("use super::logging::LOG_LEVEL_STATE;")
-        )
-        self.assert_violations("1: diagnostics-upward-dep: crate::logging")
-
-    def test_qualified_uart_path_is_rejected(self) -> None:
-        self.write_src(
-            "diagnostics/rtt.rs",
-            _lines("pub fn f() { crate::uart::init(); }"),
-        )
-        self.assert_violations("1: diagnostics-upward-dep: crate::uart")
-
-    def test_tlsr8266_pac_import_is_rejected(self) -> None:
-        self.write_src(
-            "diagnostics/rtt.rs", _lines("use tlsr8266_pac::fake_mmio::FakeMmio;")
-        )
-        self.assert_violations("1: diagnostics-forbidden-crate: tlsr8266_pac")
-
-    def test_every_forbidden_module_is_rejected(self) -> None:
-        banned = sorted(check_layering.SUBSYSTEM_PURITY["diagnostics"][0])
-        for module in banned:
-            with self.subTest(module=module):
-                _write(
-                    self.src_root / "diagnostics" / f"{module}.rs",
-                    _lines(f"use crate::{module}::thing;"),
-                )
-        out = self.assert_violations(*[f"crate::{m}" for m in banned])
-        self.assertEqual(len(out.splitlines()), len(banned))
-
-    def test_downward_and_internal_imports_are_accepted(self) -> None:
-        self.write_src(
-            "diagnostics/mod.rs",
+            "light/transitions.rs",
             _lines(
-                "use core::sync::atomic::Ordering;",
-                "use critical_section;",
-                "use tlsr8266_hal::drivers::flash::flash_read_page;",
-                "use crate::config::PANIC_LOG_BODY_MAX;",
-                "use super::rtt::rtt_write_bytes;",
-                "mod rtt;",
+                "use tlsr8266_hal::drivers::flash::flash_write_page;",
+                "pub fn save() { let _ = flash_write_page(0, 1, core::ptr::null()); }",
+            ),
+        )
+        out = self.assert_violations("1: reserved-peripheral")
+        self.assertEqual(
+            out.splitlines(),
+            [
+                f"{path}:1: reserved-peripheral: light may not name "
+                "`flash::flash_write_page`: it belongs to a "
+                "radio/platform-reserved peripheral"
+            ],
+        )
+
+    def test_watchdog_clear_is_a_keepalive_not_a_claim(self) -> None:
+        # Clearing the watchdog is what every main-loop pass must do; the
+        # product's 6-second factory-reset blink legitimately needs it. Arming
+        # the watchdog is the claim, and that is what the rule bans.
+        self.write_src(
+            "product/events.rs",
+            _lines(
+                "use tlsr8266_hal::mcu::watchdog::wd_clear;",
+                "pub fn keepalive() { wd_clear(); }",
             ),
         )
         self.assert_clean()
 
-    def test_logging_macro_is_rejected(self) -> None:
         self.write_src(
-            "diagnostics/rtt.rs",
-            _lines('pub fn f() { uprint!("d"); }'),
+            "product/events.rs",
+            _lines("pub fn claim() { tlsr8266_hal::mcu::watchdog::wd_start(); }"),
         )
-        self.assert_violations("1: logging-macro: uprint!")
+        self.assert_violations("1: reserved-peripheral: product may not name `watchdog::wd_start`")
 
-    def test_forbidden_import_inside_cfg_test_is_accepted(self) -> None:
+    def test_spi_and_aes_are_banned_wholesale(self) -> None:
+        # `spi::*` is every SPI entry point and `crypto::aes*` every AES routine,
+        # not just the ones the tree happens to call today.
         self.write_src(
-            "diagnostics/mod.rs",
+            "product/mesh.rs",
+            _lines(
+                "pub fn a() { tlsr8266_hal::drivers::spi::mspi_write(1); }",
+                "pub fn b() { tlsr8266_hal::mcu::crypto::aes_att_encryption(&k, &s); }",
+            ),
+        )
+        out = self.assert_violations(
+            "1: reserved-peripheral: product may not name `spi::mspi_write`",
+            "2: reserved-peripheral: product may not name `crypto::aes_att_encryption`",
+        )
+        self.assertEqual(len(out.splitlines()), 2)
+
+    def test_tmr0_and_uart_bringup_are_rejected_in_the_composition_root(self) -> None:
+        # `app.rs` is the product's own composition root; the platform runtime
+        # owns TMR0 and the transport, so neither call may reappear here.
+        self.write_src(
+            "app.rs",
+            _lines(
+                "pub fn init() {",
+                "    tlsr8266_hal::mcu::irq_i::irq_enable_tmr0();",
+                "    tlsr8266_hal::mcu::timer::tmr0_configure_and_enable(1);",
+                "    tlsr8266_platform::uart::init();",
+                "}",
+            ),
+        )
+        out = self.assert_violations(
+            "2: reserved-peripheral: app may not name `irq_i::irq_enable_tmr0`",
+            "3: reserved-peripheral: app may not name `timer::tmr0_configure_and_enable`",
+            "4: reserved-peripheral: app may not name `uart::init`",
+        )
+        self.assertEqual(len(out.splitlines()), 3)
+
+    def test_cfg_test_code_may_stand_the_hal_in(self) -> None:
+        # A subsystem's own tests exercise the real HAL fakes; production code is
+        # what the claim rule is about.
+        self.write_src(
+            "light/transitions.rs",
             _lines(
                 "pub fn production() {}",
                 "",
                 "#[cfg(test)]",
                 "mod tests {",
-                "    use crate::mesh::reset_for_test;",
-                "    use tlsr8266_pac::fake_mmio::FakeMmio;",
+                "    use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;",
+                "    fn seed() { let _ = tlsr8266_hal::drivers::flash::flash_read_page(0, 1, core::ptr::null_mut()); }",
                 "}",
             ),
         )
         self.assert_clean()
 
-
-class TestLoggingPurityRule(_TempSrcTree):
-    """`rust/src/logging.rs` production code may not name its siblings."""
-
-    def test_uart_import_is_rejected(self) -> None:
-        path = self.write_src("logging.rs", _lines("use crate::uart::send_message;"))
-        out = self.assert_violations("1: logging-upward-dep: crate::uart")
-        self.assertEqual(
-            out.splitlines()[0], f"{path}:1: logging-upward-dep: crate::uart"
-        )
-
-    def test_diagnostics_import_is_accepted(self) -> None:
+    def test_an_unrelated_module_is_not_scoped(self) -> None:
+        # `ota` is not a product subsystem: the platform's OTA code owns its own
+        # flash access, so the same call in another module is not a claim.
         self.write_src(
-            "logging.rs",
-            _lines(
-                "use crate::diagnostics::rtt::rtt_write_bytes;",
-                "use mesh_protocol::uart::UartData;",
-                "use critical_section;",
-            ),
+            "ota/storage.rs",
+            _lines("use tlsr8266_hal::drivers::flash::flash_write_page;"),
         )
         self.assert_clean()
 
-    def test_every_forbidden_module_is_rejected(self) -> None:
-        banned = sorted(check_layering.SUBSYSTEM_PURITY["logging"][0])
-        for module in banned:
-            with self.subTest(module=module):
-                _write(
-                    self.src_root / "logging.rs",
-                    _lines(f"use crate::{module}::thing;"),
-                )
-                out = self.assert_violations(f"logging-upward-dep: crate::{module}")
-                self.assertEqual(len(out.splitlines()), 1)
-        self.assertEqual(len(banned), 7)
-
-    def test_tlsr8266_pac_import_is_rejected(self) -> None:
-        self.write_src("logging.rs", _lines("use tlsr8266_pac::write_reg8;"))
-        self.assert_violations("1: logging-forbidden-crate: tlsr8266_pac")
-
-    def test_rule_does_not_apply_to_an_app_root_file(self) -> None:
-        # Control: the override is an exact path, not "every root-level file".
-        self.write_src("config.rs", _lines("use crate::uart::send_sync_panic;"))
+    def test_a_tree_without_the_composition_root_is_not_scoped(self) -> None:
+        # A workspace crate may have its own `config.rs` and legitimately name
+        # the flash driver; only the product tree is policed.
+        (self.src_root / "app.rs").unlink()
+        self.write_src(
+            "config/mod.rs",
+            _lines("use tlsr8266_hal::drivers::flash::flash_erase_sector;"),
+        )
         self.assert_clean()
+
+
+class TestReservedPeripheralTable(unittest.TestCase):
+    """The banned-entry list and the shipping product tree agree."""
+
+    def test_every_listed_entry_point_is_matched(self) -> None:
+        # A typo in a table entry would make that alternative dead, so each one
+        # is exercised by its own canonical spelling.
+        for point in check_layering.RESERVED_HAL_ENTRY_POINTS:
+            module, item = point.split("::", 1)
+            text = _lines(f"pub fn f() {{ {module}::{item}(); }}")
+            with self.subTest(point=point):
+                self.assertTrue(
+                    check_layering._RESERVED_HAL_ENTRY_RE.search(text), point
+                )
+        for module in check_layering.RESERVED_HAL_ENTRY_MODULES:
+            text = _lines(f"pub fn f() {{ {module}::anything(); }}")
+            with self.subTest(module=module):
+                self.assertTrue(
+                    check_layering._RESERVED_HAL_ENTRY_RE.search(text), module
+                )
+        for prefix in check_layering.RESERVED_HAL_ENTRY_PREFIXES:
+            module, item_prefix = prefix.split("::", 1)
+            text = _lines(f"pub fn f() {{ {module}::{item_prefix}_thing(); }}")
+            with self.subTest(prefix=prefix):
+                self.assertTrue(
+                    check_layering._RESERVED_HAL_ENTRY_RE.search(text), prefix
+                )
+
+    def test_watchdog_clear_is_not_banned(self) -> None:
+        self.assertNotIn("watchdog::wd_clear", check_layering.RESERVED_HAL_ENTRY_POINTS)
+        self.assertIsNone(
+            check_layering._RESERVED_HAL_ENTRY_RE.search(
+                _lines("pub fn f() { tlsr8266_hal::mcu::watchdog::wd_clear(); }")
+            )
+        )
+
+    def test_the_product_owners_are_the_composition_layers(self) -> None:
+        self.assertEqual(
+            check_layering.RESERVED_HAL_OWNERS,
+            frozenset({"light", "product", "app", "irq", "config"}),
+        )
+
+    def test_the_shipping_product_tree_names_no_reserved_entry_point(self) -> None:
+        root = str(SRC_ROOT)
+        paths = check_layering.rust_files(root)
+        offenders = []
+        for path in paths:
+            owner = check_layering._product_owner(
+                check_layering._module_segments(path, root)
+            )
+            if owner is None:
+                continue
+            text = Path(path).read_text(encoding="utf-8")
+            for violation in check_layering.audit_reserved_peripheral_source(
+                text, path, owner
+            ):
+                offenders.append(violation.render())
+        self.assertEqual(offenders, [])
 
 
 class TestUartPurityRule(_TempSrcTree):
@@ -1762,9 +1852,9 @@ class TestUartPurityRule(_TempSrcTree):
         out = self.assert_violations(*[f"crate::{m}" for m in banned])
         self.assertEqual(len(out.splitlines()), len(banned))
 
-    def test_logging_and_the_hal_are_accepted(self) -> None:
-        # `uart` sits *above* `logging`, so naming it (for `uprintln!`) and the
-        # HAL it drives is the legal downward direction.
+    def test_unlisted_sibling_and_the_hal_are_accepted(self) -> None:
+        # `config` is absent from the uart row, so naming it and the HAL it
+        # drives is the legal downward direction.
         self.write_src(
             "uart/mod.rs",
             _lines(
@@ -1772,7 +1862,7 @@ class TestUartPurityRule(_TempSrcTree):
                 "use critical_section;",
                 "use mesh_protocol::uart::UartData;",
                 "use tlsr8266_hal::drivers::uart::UartDriver;",
-                "use crate::logging::UartStream;",
+                "use crate::config::VENDOR_ID;",
                 "pub fn f() { uprintln!(\"uart\"); }",
                 "use protocol::decode_command;",
             ),
@@ -1812,17 +1902,17 @@ class TestProductPurityRule(_TempSrcTree):
             _lines(
                 "use tlsr8266_radio::types::PKT_VAL_MAC_APP_TTC;",
                 "use tlsr8266_hal::mcu::clock::clock_time;",
-                "use crate::logging::UartStream;",
+                "use crate::config::VENDOR_ID;",
                 "pub fn f() { uprintln!(\"product\"); }",
             ),
         )
         self.assert_clean()
 
-    def test_super_logging_call_is_allowed(self) -> None:
-        # Control for the expression-path scan: `logging` is absent from the
-        # product row, so `super::logging::x()` in `product/mod.rs` is
-        # `crate::logging` and stays legal in either spelling.
-        self.write_src("product/mod.rs", _lines("pub fn f() { super::logging::x(); }"))
+    def test_super_unlisted_sibling_call_is_allowed(self) -> None:
+        # Control for the expression-path scan: `config` is absent from the
+        # product row, so `super::config::x()` in `product/mod.rs` is
+        # `crate::config` and stays legal in either spelling.
+        self.write_src("product/mod.rs", _lines("pub fn f() { super::config::x(); }"))
         self.assert_clean()
 
     def test_every_forbidden_module_is_rejected(self) -> None:
@@ -1876,18 +1966,6 @@ class TestSubsystemPurityTable(unittest.TestCase):
         # The normative table, pinned literally: widening or narrowing a row is
         # a deliberate act that has to change this test too.
         expected = {
-            "diagnostics": (
-                {"logging", "factory_reset", "ota", "light", "uart", "mesh", "app", "irq"},
-                {"tlsr8266_pac", "tlsr8266_radio"},
-            ),
-            "logging": (
-                {"factory_reset", "ota", "light", "uart", "mesh", "app", "irq"},
-                {"tlsr8266_pac", "tlsr8266_radio"},
-            ),
-            "factory_reset": (
-                {"diagnostics", "logging", "ota", "light", "uart", "mesh", "app", "irq"},
-                {"tlsr8266_pac", "tlsr8266_radio"},
-            ),
             "ota": (
                 {
                     "diagnostics",
@@ -1929,6 +2007,22 @@ class TestSubsystemPurityTable(unittest.TestCase):
         }
         self.assertEqual(actual, expected)
 
+    def test_factory_reset_is_no_longer_a_firmware_subsystem(self) -> None:
+        # F-13 (#124) moved the whole factory-reset policy into
+        # `tlsr8266-platform::factory_reset`, so `rust/src/factory_reset` is
+        # gone and has no row.  It must stay a forbidden sibling for every row
+        # that used to police it, or a re-created module could become an upward
+        # edge unnoticed.
+        self.assertNotIn("factory_reset", check_layering.SUBSYSTEM_PURITY)
+        self.assertNotIn(
+            "factory_reset", check_layering.subsystem_roots(str(SRC_ROOT))
+        )
+        for name in ("ota", "light", "product", "uart"):
+            with self.subTest(row=name):
+                self.assertIn(
+                    "factory_reset", check_layering.SUBSYSTEM_PURITY[name][0]
+                )
+
     def test_no_row_forbids_its_own_name(self) -> None:
         # A row lists siblings and layers *above* the subsystem.  Adding the
         # subsystem's own name would ban its own intra-module paths.
@@ -1955,27 +2049,26 @@ class TestSubsystemPurityTable(unittest.TestCase):
             for name, (modules, _crates) in check_layering.SUBSYSTEM_PURITY.items()
             if "logging" not in modules
         }
-        # A row never names itself, so `logging` is expected too.
-        self.assertEqual(allowed, {"logging", "light", "product", "uart"})
+        # The lamp, the product adapter and the retired uart row may log; the
+        # rest sit below the transport and forbid it.
+        self.assertEqual(allowed, {"light", "product", "uart"})
 
     def test_logging_macro_bans_only_the_leaf_subsystems(self) -> None:
         self.assertEqual(
             check_layering.LOGGING_MACRO_FORBIDDEN_SUBSYSTEMS,
-            frozenset({"diagnostics", "factory_reset", "ota"}),
+            frozenset({"ota"}),
         )
         for subsystem in check_layering.LOGGING_MACRO_FORBIDDEN_SUBSYSTEMS:
             self.assertIn(subsystem, check_layering.SUBSYSTEM_PURITY)
 
-    def test_logging_row_resolves_to_the_module_file(self) -> None:
-        # `logging` is a single file, not a directory: the override keeps one
-        # table, and the match accepts an exact file path.
+    def test_no_row_resolves_to_a_module_file(self) -> None:
+        # `diagnostics` and `logging` were the only single-file subsystems; both
+        # moved into `tlsr8266-platform` in F-13 (#124), so every remaining row
+        # is a directory.
+        self.assertEqual(check_layering.SUBSYSTEM_ROOT_OVERRIDES, {})
         roots = check_layering.subsystem_roots("/src")
-        self.assertEqual(roots["logging"], os.path.join("/src", "logging.rs"))
         self.assertEqual(roots["uart"], os.path.join("/src", "uart"))
         self.assertEqual(roots["product"], os.path.join("/src", "product"))
-        self.assertEqual(
-            check_layering._subsystem_of("/src/logging.rs", roots), "logging"
-        )
         self.assertEqual(
             check_layering._subsystem_of("/src/uart/mod.rs", roots), "uart"
         )
@@ -2297,11 +2390,11 @@ class TestUnsafeRatchet(unittest.TestCase):
         self.assertEqual(
             check_layering.MAX_PRODUCTION_UNSAFE_BY_CRATE,
             {
-                "tlsr8266_mesh": 12,
+                "tlsr8266_mesh": 0,
                 "tlsr8266-pac": 6,
-                "tlsr8266-hal": 16,
+                "tlsr8266-hal": 20,
                 "tlsr8266-radio": 3,
-                "tlsr8266-platform": 18,
+                "tlsr8266-platform": 26,
                 "mesh-protocol": 45,
             },
         )

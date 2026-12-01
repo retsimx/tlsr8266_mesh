@@ -7,7 +7,7 @@ use tlsr8266_platform::api::{
 };
 use tlsr8266_platform::coex::PlatformRadio;
 use tlsr8266_platform::gatt::{AttrBinding, PlatformGatt};
-use tlsr8266_platform::tasks;
+use tlsr8266_platform::runtime::PlatformTaskSet;
 use tlsr8266_radio::{AttrPermissions, AttrRole, AttrUuid, CompiledAttr, FrameIngressTag};
 use tlsr8266_radio::{
     GattBackend, GattReadKind, GattReadOutcome, GattReadRequest, GattServer, GattWriteKind,
@@ -563,11 +563,20 @@ fn cccd_write_is_stored_and_read_back() {
 #[test]
 fn task_macro_expands_concrete_wrappers_for_both_products() {
     let _ = core::any::type_name_of_val(&dummy_switch_tasks::mesh_rx);
-    let _ = core::any::type_name_of_val(&dummy_switch_tasks::heartbeat);
+    let _ = core::any::type_name_of_val(&dummy_switch_tasks::mesh_tx);
     let _ = core::any::type_name_of_val(&dummy_sensor_tasks::mesh_rx);
-    let _ = core::any::type_name_of_val(&dummy_sensor_tasks::heartbeat);
+    let _ = core::any::type_name_of_val(&dummy_sensor_tasks::mesh_tx);
+    let _ = core::any::type_name_of_val(&dummy_switch_tasks::uart_rx);
+    let _ = core::any::type_name_of_val(&dummy_sensor_tasks::uart_tx);
+}
 
-    let _ = core::any::type_name_of_val(&tasks::platform_heartbeat_loop::<DummySensor>);
+/// The macro also emits the task-set impl the runtime spawns through, so a
+/// product never writes the spawn plumbing itself.
+#[test]
+fn task_macro_implements_the_platform_task_set() {
+    fn assert_task_set<P: PlatformTaskSet>() {}
+    assert_task_set::<DummySwitch>();
+    assert_task_set::<DummySensor>();
 }
 
 // --- non-light OTA lifecycle -------------------------------------------------------

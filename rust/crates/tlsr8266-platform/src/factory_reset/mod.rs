@@ -5,8 +5,8 @@
 //! reset-count sector; each boot advances it by clearing one bit. [`fsm`] owns
 //! that bit algebra (which bit, which timing window, what the next value is),
 //! and this module owns everything that touches the device: the
-//! [`FactoryResetState`] atomics, the sector scan, the flash writes and the
-//! returned actions.
+//! [`FactoryResetState`] atomics, the sector scan, the flash writes, the
+//! configuration erase, the product's completion event and the reboot.
 //!
 //! # Live progressions
 //!
@@ -20,8 +20,8 @@
 //!
 //! `0xF0 → 0xD0` and `0xC0 → 0x80` are written by [`check_timing_step`] during
 //! the boot that *entered* the step: they are the 3 s minimum-time validations
-//! for steps 4 and 5 (bits 5 and 6). The next boot after `0x80` reports
-//! [`ResetAction::FactoryResetAndReboot`].
+//! for steps 4 and 5 (bits 5 and 6). The next boot after `0x80` runs the whole
+//! factory reset inside [`handle_boot_sequence`].
 //!
 //! Aborted sequence (timing violation or an invalid step):
 //!
@@ -30,21 +30,25 @@
 //! erased slot and the sequence starts over at 0xFE on the following boot.
 //! ```
 //!
-//! # Side effects belong to the caller
+//! # Side effects belong to the platform
 //!
-//! This module never disables interrupts, blinks an LED, reboots the part or
-//! writes pairing credentials: it returns [`ResetAction`] / [`KickoutAction`]
-//! and the application layer executes them. That keeps the module free of
-//! `tlsr8266_radio`, `crate::light`, `crate::ota` and the PAC crate, and lets the
-//! whole policy run against the host flash/clock fakes.
+//! When the sequence completes, [`handle_boot_sequence`] disables interrupts,
+//! erases the configuration sectors through [`crate::flash`], tells the product
+//! (which shows its own indication) and reboots. The product never sees the
+//! state machine: it only receives [`crate::api::PlatformEvent`]. The module
+//! stays free of `tlsr8266_radio` and of any concrete product, and the whole
+//! policy runs against the host flash/clock fakes.
 
 use core::sync::atomic::{AtomicU32, AtomicU8};
 
 use tlsr8266_hal::common::sync::SimplifyLS;
 use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_read_page, flash_write_page};
 use tlsr8266_hal::mcu::clock::clock_time_exceed;
+use tlsr8266_hal::mcu::irq_i::irq_disable;
+use tlsr8266_hal::pm::mcu_sw_reboot;
 
-use crate::config::FLASH_ADR_RESET_CNT;
+use crate::api::Product;
+use crate::config::{RegionKind, FLASH_MAP, SECTOR_SIZE};
 
 mod fsm;
 
@@ -52,17 +56,19 @@ use fsm::{
     boot_step_value, timing_validated_value, ResetStep, POWER_CYCLE_COUNT, POWER_CYCLE_TIMING,
 };
 
-/// Maximum address in flash memory.
-const FLASH_ADR_PAR_MAX: u32 = 0x80000;
+/// The 4 KiB sector that contains `addr`.
+///
+/// The sequence's slots are absolute byte addresses inside the sector
+/// (`0x7A2C3`), while every [`FLASH_MAP`] region starts on a sector boundary
+/// (`0x7A000`). Comparing a slot address against a region start without this
+/// normaliser is how the reset-count sector used to be erased twice.
+pub const fn reset_sector(addr: u32) -> u32 {
+    addr & !(SECTOR_SIZE - 1)
+}
 
-/// Base address of the MAC/configuration sector in 512 KiB flash. The first
-/// sector of the configuration area is preserved across a factory reset; every
-/// sector above it is erased. Aliased to the config constant so the address has
-/// one definition.
-const CFG_SECTOR_ADR_MAC_CODE: u32 = crate::config::FLASH_ADR_MAC;
-
-/// Size of one erasable flash sector.
-const SECTOR_SIZE: u32 = 0x1000;
+/// Base address of the reset-count sector in 512 KiB flash, from the one map.
+/// The sequence's slot cursor walks inside it.
+const RESET_COUNT_SECTOR: u32 = reset_sector(FLASH_MAP.region(RegionKind::ResetCount).start);
 
 /// Bytes of the reset-count sector read per [`flash_read_page`] call by
 /// [`init_reset_sequence`]. One call per chunk instead of one per byte keeps the
@@ -104,15 +110,6 @@ impl FactoryResetState {
 /// Global factory reset detection state.
 static FACTORY_RESET_STATE: FactoryResetState = FactoryResetState::new();
 
-/// What the boot path must do after [`handle_boot_sequence`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResetAction {
-    /// No reset pending: the caller continues booting normally.
-    None,
-    /// The sequence completed: erase the configuration and reboot.
-    FactoryResetAndReboot,
-}
-
 /// Read one byte of flash through the HAL.
 ///
 /// The HAL routes this to `FakeFlash` in host tests, so the module needs no
@@ -134,7 +131,7 @@ fn write_flash_byte(addr: u32, value: u8) {
 
 /// Address of the slot currently in use.
 fn active_slot() -> u32 {
-    FLASH_ADR_RESET_CNT + FACTORY_RESET_STATE.flash_address_index.get()
+    RESET_COUNT_SECTOR + FACTORY_RESET_STATE.flash_address_index.get()
 }
 
 /// Advance the slot cursor, erasing the sector once every slot is used.
@@ -143,7 +140,7 @@ fn advance_slot() {
     if FACTORY_RESET_STATE.flash_address_index.get() >= RESET_SECTOR_SLOTS {
         // A failed erase leaves the sector as it was; the boot scan then reads
         // the stale slots rather than the intended blank sequence.
-        let _ = flash_erase_sector(FLASH_ADR_RESET_CNT);
+        let _ = flash_erase_sector(RESET_COUNT_SECTOR);
         FACTORY_RESET_STATE.flash_address_index.set(0);
     }
 }
@@ -244,7 +241,7 @@ fn init_reset_sequence() {
     let mut scanned = 0u32;
     while scanned < SECTOR_SIZE {
         if flash_read_page(
-            FLASH_ADR_RESET_CNT + scanned,
+            RESET_COUNT_SECTOR + scanned,
             RESET_SECTOR_SCAN_CHUNK as u32,
             chunk.as_mut_ptr(),
         )
@@ -278,7 +275,7 @@ fn init_reset_sequence() {
     if latest_idx >= RESET_SECTOR_SLOTS - 1 {
         // A failed erase is not fatal here: the scan already picked a slot from
         // whatever the sector holds, and the next boot re-runs the same decision.
-        let _ = flash_erase_sector(FLASH_ADR_RESET_CNT);
+        let _ = flash_erase_sector(RESET_COUNT_SECTOR);
         latest_idx = 0;
         latest_value = 0xFF;
     }
@@ -289,22 +286,37 @@ fn init_reset_sequence() {
         .set(ResetStep::from_flash_value(latest_value).step_number());
 }
 
-/// Run the boot half of the sequence: scan the sector, advance one step.
+/// Run the whole boot half of the sequence: scan the sector, decide, and act.
 ///
-/// Returns [`ResetAction::FactoryResetAndReboot`] *without writing anything*
-/// when the active slot already holds the factory-reset flag — the caller owns
-/// the erase/LED/reboot sequence. Otherwise it writes at most one byte (the
-/// next step's value) and returns [`ResetAction::None`].
-pub fn handle_boot_sequence() -> ResetAction {
+/// A slot that already holds the factory-reset flag runs the entire factory
+/// reset: interrupts are masked, [`crate::flash::erase_config_sectors`] clears
+/// the configuration — the reset-count sector exactly once and last, so a power
+/// loss partway through still leaves the state that points at the partly erased
+/// configuration — the product is told through
+/// [`crate::mesh::admin::complete_factory_reset`] (which drives its own
+/// indication), and the part reboots.
+///
+/// Every other boot writes at most one byte (the next step's value) and returns
+/// so the product can finish booting.
+pub fn handle_boot_sequence<P: Product>() {
     init_reset_sequence();
 
     // Check for the factory reset condition before any step processing. A slot
     // that cannot be read is not acted on: the next boot re-runs the scan.
     let Ok(flash_value) = read_flash_byte(active_slot()) else {
-        return ResetAction::None;
+        return;
     };
     if ResetStep::should_factory_reset(flash_value) {
-        return ResetAction::FactoryResetAndReboot;
+        // The flag byte must be destroyed last, and nothing may run the radio or
+        // a timer against a half-erased configuration: the erase plan already
+        // puts the reset-count sector last, and the mask stays on through the
+        // reboot.
+        irq_disable();
+        crate::flash::erase_config_sectors();
+        // The product indicates the result from its event handler.
+        crate::mesh::admin::complete_factory_reset::<P>();
+        mcu_sw_reboot();
+        return;
     }
 
     // Start (or continue) the timing check for the step this boot observed.
@@ -341,20 +353,18 @@ pub fn handle_boot_sequence() -> ResetAction {
     if let Some(new_value) = boot_step_value(flash_value) {
         write_flash_byte(active_slot(), new_value);
     }
-
-    ResetAction::None
 }
 
 /// Run the main-loop half of the sequence: validate the current step's timing.
 ///
 /// State 1 waits for the minimum power-on time and then writes the step's
 /// timing bit. State 2 waits for the maximum time and aborts the sequence if it
-/// is exceeded. Every reachable path leaves the device running, so this always
-/// returns [`ResetAction::None`]; the signature keeps both call sites uniform.
-pub fn check_timing_step() -> ResetAction {
+/// is exceeded. Every reachable path leaves the device running: the sequence
+/// only ever completes through a power cycle, never from the main loop.
+pub fn check_timing_step() {
     // No timing check active.
     if FACTORY_RESET_STATE.clear_state.get() == 0 {
-        return ResetAction::None;
+        return;
     }
 
     let current_step_number = FACTORY_RESET_STATE.consecutive_reset_count.get();
@@ -362,7 +372,7 @@ pub fn check_timing_step() -> ResetAction {
         // Invalid state, clear the sequence.
         clear_reset_sequence();
         FACTORY_RESET_STATE.clear_state.set(0);
-        return ResetAction::None;
+        return;
     }
 
     let (min_time, max_time) = POWER_CYCLE_TIMING[current_step_number as usize - 1];
@@ -398,43 +408,15 @@ pub fn check_timing_step() -> ResetAction {
             FACTORY_RESET_STATE.clear_state.set(0);
         }
     }
-
-    ResetAction::None
-}
-
-/// Erase every configuration sector, preserving the MAC sector.
-///
-/// The reset-count sector is erased **last**: if power is lost partway through
-/// the reset, a partially erased configuration is still recoverable because the
-/// sequence state that points at it survives.
-pub fn erase_config_sectors() {
-    // Erasing is a multi-step hardware sequence that must not be interrupted.
-    critical_section::with(|_| {
-        // Every 4 KiB sector between the MAC sector and the end of flash; the
-        // first one is skipped to preserve the MAC address.
-        for i in 1..((FLASH_ADR_PAR_MAX - CFG_SECTOR_ADR_MAC_CODE) / SECTOR_SIZE) {
-            let adr = CFG_SECTOR_ADR_MAC_CODE + i * SECTOR_SIZE;
-
-            // Skip the active reset-count slot's sector during the main pass.
-            if active_slot() != adr {
-                // A sector that fails to erase simply stays intact; the config
-                // record it holds is then still found by the boot scan.
-                let _ = flash_erase_sector(adr);
-            }
-        }
-
-        // A failed erase of the reset-count sector is not fatal: the sequence
-        // restarts from whatever the sector still holds on the next boot.
-        let _ = flash_erase_sector(active_slot());
-    });
 }
 
 /// Reset the module's globals for host tests: no sequence in progress.
 ///
 /// The flash and clock fakes are the tests' own business; this only clears the
 /// process-wide state so one test cannot inherit a timing check from the boot
-/// path another test exercised.
-#[cfg(test)]
+/// path another test exercised. Host-only: the firmware always starts from
+/// [`FactoryResetState::new`].
+#[cfg(not(target_os = "none"))]
 pub fn reset_for_test() {
     FACTORY_RESET_STATE.flash_address_index.set(0);
     FACTORY_RESET_STATE.consecutive_reset_count.set(0);
@@ -446,16 +428,32 @@ pub fn reset_for_test() {
 #[coverage(off)]
 mod tests {
     use super::*;
-    use crate::config::FLASH_ADR_PAIRING;
     use core::sync::atomic::Ordering;
     use tlsr8266_hal::drivers::flash::fake_flash::{FakeFlash, SECTOR_SIZE_BYTES};
     use tlsr8266_hal::mcu::clock::fake_clock;
+    use tlsr8266_radio::host_mmio::{FakeMmio, REG_BASE_ADDR};
+
+    use crate::api::{FactoryResult, PairingEvent, PlatformEvent};
+    use crate::ota::test_product::{take_events, TestProduct};
+
+    /// The map's pairing sector, erased by an ordinary factory reset.
+    const PAIRING_SECTOR: u32 = FLASH_MAP.region(RegionKind::Pairing).start;
+    /// The map's MAC sector, preserved by an ordinary factory reset.
+    const MAC_SECTOR: u32 = FLASH_MAP.region(RegionKind::Mac).start;
+
+    /// `reg_pwdn_ctrl`: the reboot latch `mcu_sw_reboot` writes.
+    const REG_PWDN_CTRL: u32 = 0x6f;
+    /// `reg_irq_en`: the global interrupt enable register.
+    const REG_IRQ_EN: u32 = 0x643;
 
     /// The HAL host seams are process-wide singletons, so every test that
     /// observes them starts from a blank flash and a zeroed tick counter.
     fn reset_fakes() {
         fake_clock::reset();
         FakeFlash::reset();
+        FakeMmio::reset();
+        crate::mesh::events::clear_for_test();
+        let _ = take_events();
     }
 
     /// Reset the module's own globals to "booted on a blank sector".
@@ -465,20 +463,20 @@ mod tests {
 
     /// Program `value` into `offset` the way an earlier boot would have.
     fn seed_slot(offset: u32, value: u8) {
-        FakeFlash::write_slice(FLASH_ADR_RESET_CNT + offset, &[value]);
+        FakeFlash::write_slice(RESET_COUNT_SECTOR + offset, &[value]);
     }
 
     /// Overwrite a slot with an exact value (programming alone can only clear
     /// bits, so the sector is erased first).
     fn set_slot(offset: u32, value: u8) {
-        FakeFlash::erase_sector(FLASH_ADR_RESET_CNT + offset);
+        FakeFlash::erase_sector(RESET_COUNT_SECTOR + offset);
         seed_slot(offset, value);
     }
 
     /// Read back one byte of the reset-count sector.
     fn read_slot(offset: u32) -> u8 {
         let mut got = [0u8; 1];
-        FakeFlash::read_slice(FLASH_ADR_RESET_CNT + offset, &mut got);
+        FakeFlash::read_slice(RESET_COUNT_SECTOR + offset, &mut got);
         got[0]
     }
 
@@ -732,7 +730,7 @@ mod tests {
     fn test_init_reset_sequence_find_location() {
         reset_fakes();
         // Three used slots, then erased ones.
-        FakeFlash::write_slice(FLASH_ADR_RESET_CNT, &[0xFE; 3]);
+        FakeFlash::write_slice(RESET_COUNT_SECTOR, &[0xFE; 3]);
 
         init_reset_sequence();
 
@@ -744,13 +742,13 @@ mod tests {
     #[test]
     fn test_init_reset_sequence_sector_full() {
         reset_fakes();
-        FakeFlash::write_slice(FLASH_ADR_RESET_CNT, &[0xFE; SECTOR_SIZE_BYTES]);
+        FakeFlash::write_slice(RESET_COUNT_SECTOR, &[0xFE; SECTOR_SIZE_BYTES]);
 
         init_reset_sequence();
 
         assert_eq!(FACTORY_RESET_STATE.flash_address_index.get(), 0);
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_RESET_CNT),
+            FakeFlash::erase_count(RESET_COUNT_SECTOR),
             1,
             "a full sector must be erased to make room"
         );
@@ -833,7 +831,7 @@ mod tests {
         write_reset_sequence(0x80);
 
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_RESET_CNT),
+            FakeFlash::erase_count(RESET_COUNT_SECTOR),
             1,
             "the completed sequence must wrap the sector"
         );
@@ -902,7 +900,7 @@ mod tests {
 
         clear_reset_sequence();
 
-        assert_eq!(FakeFlash::erase_count(FLASH_ADR_RESET_CNT), 1);
+        assert_eq!(FakeFlash::erase_count(RESET_COUNT_SECTOR), 1);
         assert_eq!(
             read_slot(4095),
             0xFF,
@@ -922,9 +920,9 @@ mod tests {
         reset_state();
 
         // Slots 0, 1, 2 hold step 1; everything after is erased.
-        FakeFlash::write_slice(FLASH_ADR_RESET_CNT, &[0xFE; 3]);
+        FakeFlash::write_slice(RESET_COUNT_SECTOR, &[0xFE; 3]);
 
-        assert_eq!(handle_boot_sequence(), ResetAction::None);
+        handle_boot_sequence::<TestProduct>();
 
         // The Step 2 bit really landed in flash.
         assert_eq!(
@@ -940,6 +938,10 @@ mod tests {
             POWER_CYCLE_TIMING[1].0 as u32
         );
         assert_eq!(FACTORY_RESET_STATE.flash_address_index.get(), 2);
+        assert!(
+            FakeFlash::erase_history().is_empty(),
+            "a mid-sequence boot erases nothing"
+        );
     }
 
     /// A boot that observes step 2 advances to step 3.
@@ -954,7 +956,7 @@ mod tests {
 
         seed_slot(5, ResetStep::Step2.flash_value()); // Step 2 in progress at slot 5
 
-        assert_eq!(handle_boot_sequence(), ResetAction::None);
+        handle_boot_sequence::<TestProduct>();
 
         assert_eq!(
             read_slot(5),
@@ -974,12 +976,9 @@ mod tests {
         );
     }
 
-    /// A sequence that reached the flag reports the reset and changes nothing.
-    ///
-    /// The interrupt disable, sector erase, LED blink and reboot that the old
-    /// `factory_reset_handle` performed are now the caller's job (`user_init`
-    /// in `app.rs`), and are asserted there. Here the contract is exactly
-    /// "return the action, write nothing".
+    /// A boot that finds the flag runs the whole reset: interrupts off, the
+    /// configuration erased with the reset-count sector once and last, the
+    /// product told and the part rebooted.
     #[test]
     fn test_handle_boot_sequence_completed_sequence() {
         reset_fakes();
@@ -987,28 +986,50 @@ mod tests {
 
         seed_slot(10, 0x80); // FACTORY_RESET_FLAG at slot 10
 
-        assert_eq!(
-            handle_boot_sequence(),
-            ResetAction::FactoryResetAndReboot,
-            "the flag must request the factory reset"
-        );
+        handle_boot_sequence::<TestProduct>();
 
-        assert_eq!(read_slot(10), 0x80, "the flag itself must not be rewritten");
-        assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_RESET_CNT),
-            0,
-            "erasing belongs to the caller"
-        );
-        assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_PAIRING),
-            0,
-            "erasing belongs to the caller"
+        // The interrupt mask went on before the flash was touched.
+        assert!(
+            FakeMmio::writes()
+                .iter()
+                .any(|write| write.addr == REG_IRQ_EN | REG_BASE_ADDR && write.value == 0),
+            "the reset path must disable global interrupts"
         );
         assert!(
-            fake_clock::sleeps().is_empty(),
-            "the LED blink belongs to the caller"
+            FakeMmio::writes()
+                .iter()
+                .any(|write| write.addr == REG_PWDN_CTRL | REG_BASE_ADDR),
+            "the completed sequence must latch the reboot"
         );
-        assert_eq!(FACTORY_RESET_STATE.clear_state.get(), 0);
+        assert_eq!(
+            FakeFlash::erase_history(),
+            PINNED_ERASE_ORDER,
+            "the whole configuration is erased in the pinned order"
+        );
+        assert_eq!(
+            FakeFlash::erase_count(RESET_COUNT_SECTOR),
+            1,
+            "the reset-count sector, holding the flag, is erased exactly once"
+        );
+        assert_eq!(
+            FakeFlash::erase_count(MAC_SECTOR),
+            0,
+            "the MAC sector is preserved"
+        );
+        assert_eq!(
+            read_slot(10),
+            0xFF,
+            "the erased sector no longer holds the flag"
+        );
+
+        // The product was told through its event seam, exactly once.
+        assert_eq!(
+            take_events().as_slice(),
+            &[PlatformEvent::Pairing(PairingEvent::FactoryResult(
+                FactoryResult::FactoryReset
+            ))],
+            "the product learns the reset from one FactoryReset event"
+        );
     }
 
     /// Booting on an erased sector starts the sequence at step 1.
@@ -1017,7 +1038,7 @@ mod tests {
         reset_fakes();
         reset_state();
 
-        assert_eq!(handle_boot_sequence(), ResetAction::None);
+        handle_boot_sequence::<TestProduct>();
 
         assert_eq!(FACTORY_RESET_STATE.flash_address_index.get(), 0);
         assert_eq!(FACTORY_RESET_STATE.consecutive_reset_count.get(), 1);
@@ -1039,7 +1060,7 @@ mod tests {
 
         seed_slot(15, ResetStep::Step3.flash_value());
 
-        assert_eq!(check_timing_step(), ResetAction::None);
+        check_timing_step();
 
         assert_eq!(
             read_slot(15),
@@ -1072,17 +1093,17 @@ mod tests {
             "precondition: the minimum window must not have elapsed at tick 0"
         );
 
-        assert_eq!(check_timing_step(), ResetAction::None);
+        check_timing_step();
 
         // Nothing may be programmed anywhere in the reset-count sector while the
         // window is pending: no timing bit and no erase.
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_RESET_CNT),
+            FakeFlash::erase_count(RESET_COUNT_SECTOR),
             0,
             "the pending window must not erase the reset-count sector"
         );
         let mut sector = [0u8; SECTOR_SIZE_BYTES];
-        FakeFlash::read_slice(FLASH_ADR_RESET_CNT, &mut sector);
+        FakeFlash::read_slice(RESET_COUNT_SECTOR, &mut sector);
         assert_eq!(
             sector.iter().position(|&b| b != 0xFF),
             None,
@@ -1111,7 +1132,7 @@ mod tests {
         fake_clock::set_ticks(u32::MAX as u64);
         seed_slot(25, ResetStep::Step4.flash_value());
 
-        assert_eq!(check_timing_step(), ResetAction::None);
+        check_timing_step();
 
         assert_eq!(FACTORY_RESET_STATE.clear_state.get(), 2);
         assert_eq!(
@@ -1139,7 +1160,7 @@ mod tests {
         fake_clock::set_ticks(u32::MAX as u64);
         seed_slot(20, ResetStep::Step4.flash_value());
 
-        assert_eq!(check_timing_step(), ResetAction::None);
+        check_timing_step();
 
         assert_eq!(
             read_slot(20),
@@ -1156,7 +1177,7 @@ mod tests {
         FACTORY_RESET_STATE.consecutive_reset_count.set(1);
         FACTORY_RESET_STATE.flash_address_index.set(5);
 
-        assert_eq!(check_timing_step(), ResetAction::None);
+        check_timing_step();
 
         assert_eq!(FACTORY_RESET_STATE.clear_state.get(), 0);
         assert_eq!(FACTORY_RESET_STATE.consecutive_reset_count.get(), 1);
@@ -1173,7 +1194,7 @@ mod tests {
 
         seed_slot(10, ResetStep::Step2.flash_value());
 
-        assert_eq!(check_timing_step(), ResetAction::None);
+        check_timing_step();
 
         assert_eq!(
             read_slot(10),
@@ -1226,32 +1247,81 @@ mod tests {
     }
 
     // ========================================================================
-    // Kick-out policy and configuration erase
+    // Configuration erase
     // ========================================================================
+
+    /// The pinned factory-reset erase order, from the one flash map.
+    const PINNED_ERASE_ORDER: [u32; 9] = [
+        0x77000, 0x78000, 0x79000, 0x7B000, 0x7C000, 0x7D000, 0x7E000, 0x7F000, 0x7A000,
+    ];
 
     /// The configuration erase covers the pairing sector and the reset counter.
     #[test]
     fn test_erase_config_sectors_erases_configuration() {
         reset_fakes();
-        FACTORY_RESET_STATE.flash_address_index.set(0);
 
-        erase_config_sectors();
+        crate::flash::erase_config_sectors();
 
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_RESET_CNT),
+            FakeFlash::erase_count(RESET_COUNT_SECTOR),
             1,
             "the reset counter sector must be erased last"
         );
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_PAIRING),
+            FakeFlash::erase_count(PAIRING_SECTOR),
             1,
             "the pairing sector must be erased too"
         );
         assert_eq!(
-            FakeFlash::erase_count(CFG_SECTOR_ADR_MAC_CODE),
+            FakeFlash::erase_count(MAC_SECTOR),
             0,
             "the MAC sector is preserved"
         );
+    }
+
+    /// Slot index `0`, `1`, `0xC3` and `4095` erase the same sectors in the same
+    /// order, with exactly one erase of the reset-count sector, last.
+    ///
+    /// The deployed defect was a double erase of `0x7A000` for any nonzero
+    /// index: `active_slot()` is an absolute byte address (`0x7A2C3`) while the
+    /// old pass compared it against sector starts (`0x7A000`), so the skip never
+    /// fired and the sector was erased mid-pass and again last. Power loss
+    /// between the two erases then destroyed the flag that makes the reset
+    /// resumable, permanently aborting a factory reset that had already reached
+    /// its last step.
+    #[test]
+    fn test_erase_config_sectors_is_identical_for_every_slot_index() {
+        for slot in [0u32, 1, 0xC3, 4095] {
+            reset_fakes();
+            FACTORY_RESET_STATE.flash_address_index.set(slot);
+
+            // The slot is an absolute byte address (`0x7A2C3`); normalising it
+            // to its containing 4 KiB sector is what makes it comparable with
+            // the map's region starts at all.
+            assert_eq!(
+                reset_sector(RESET_COUNT_SECTOR + slot),
+                RESET_COUNT_SECTOR,
+                "slot {slot} lives inside the reset-count sector"
+            );
+
+            crate::flash::erase_config_sectors();
+
+            assert_eq!(
+                FakeFlash::erase_history(),
+                PINNED_ERASE_ORDER,
+                "slot {slot} must erase the pinned sectors in the pinned order"
+            );
+            assert_eq!(
+                FakeFlash::erase_count(RESET_COUNT_SECTOR),
+                1,
+                "slot {slot}: the reset counter is erased exactly once"
+            );
+            assert_eq!(
+                FakeFlash::erase_history().last(),
+                Some(&RESET_COUNT_SECTOR),
+                "slot {slot}: the reset counter is erased last"
+            );
+        }
     }
 
     /// Boot defaults of the state struct.

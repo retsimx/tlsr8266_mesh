@@ -1,43 +1,40 @@
 //! # Interrupt Composition Root
 //!
-//! This module is the hardware interrupt entry point for the TLSR8266-based
-//! mesh lighting system and the place where the individual interrupt sources
-//! are fanned out to their owners.
+//! The hardware interrupt entry point for the TLSR8266-based mesh lighting
+//! system. It is a **fan-out**, not an implementation: it reads the pending
+//! source register, calls the owner of each source, and keeps only TMR1 — the
+//! one timer this product owns — on the lamp's transition engine.
 //!
-//! ## Why this lives outside the SDK
+//! ## Where the bodies live
 //!
-//! Fanning hardware interrupts out to BLE/RF, the Embassy time driver, the
-//! light transition engine and the UART transport is composition-root work. It
-//! belongs in this module rather than inside the BLE link-layer SDK, so the
-//! SDK keeps only pure BLE/RF helpers (`tlsr8266_radio::irq`).
+//! - RF (TX/RX complete): `tlsr8266_radio::irq::handle_rf_irq`.
+//! - `SYSTEM_TIMER` (BLE state machine): `tlsr8266_radio::irq::handle_ble_system_timer_irq`,
+//!   called through the out-of-line shim below (see its doc for why it stays).
+//! - `TMR0` (embassy time base, clock overflow, OTA supervision):
+//!   `tlsr8266_platform::runtime::service_tmr0`.
+//! - UART: `tlsr8266_platform::uart::take_rx_and_ack_tx_irq`.
+//! - `TMR1` (light transition stepping): local, below.
 //!
-//! ## Key Responsibilities:
-//! - Main interrupt entry point and dispatch logic
-//! - RF interrupt handling (TX/RX complete) via the BLE/RF helpers
-//! - System timer, Embassy timer, light transition and UART interrupt dispatch
-//! - Mesh OTA timeout countdown driven by `TMR0` elapsed time
+//! ## Why this lives in the product
+//!
+//! `irq_handler` is an ABI obligation of the final artifact: the TC32 reset
+//! vector's `bl irq_handler` and the stack gate's IRQ-root analysis both resolve
+//! it by name from this crate, so it cannot move into a library. The
+//! `tlsr8266_handle_system_interrupts` symbol is preserved by name for the same
+//! reason.
 
 use crate::product::{LightPlatformRadio, LightProduct};
 use tlsr8266_hal::mcu::irq_i::read_irq_sources;
-use tlsr8266_hal::mcu::timer::{tmr0_ack_irq, tmr1_ack_irq};
+use tlsr8266_hal::mcu::timer::tmr1_ack_irq;
 
 /// Main interrupt handler for the BLE mesh lighting system.
 ///
-/// This is the primary interrupt entry point that handles all system interrupts
-/// including RF events, system timers, and application timers. It's executed
-/// directly by the hardware interrupt controller.
+/// Executed directly by the hardware interrupt controller.
 ///
 /// ## Critical Performance Requirements:
 /// - `#[no_mangle]`: Prevents name mangling for assembly linkage
 /// - `#[link_section = ".ram_code"]`: Places code in RAM for fastest execution
 /// - `extern "C"`: Uses C calling convention for hardware compatibility
-///
-/// ## Interrupt Types Handled:
-/// 1. **RF Interrupts**: TX complete, RX complete for BLE/mesh communication
-/// 2. **System Timer**: BLE state machine transitions (Adv, Bridge, Rx, Listen)
-/// 3. **Timer 0**: Embassy timer alarms, clock overflow detection, OTA timeouts
-/// 4. **Timer 1**: Light transition stepping for smooth dimming effects
-/// 5. **UART**: Serial communication with external systems
 ///
 /// ## Execution Flow:
 /// 1. Handle high-priority RF interrupts (TX/RX)
@@ -59,8 +56,12 @@ pub extern "C" fn irq_handler() {
     tlsr8266_hal::runtime::executor::note_isr_ticks(isr_start);
 }
 
-/// Handles lower-priority system and application interrupts.
-/// Marked `#[inline(never)]` to keep the main interrupt handler small and fast.
+/// Fan out the lower-priority system and application interrupts.
+///
+/// Every branch is a call: the service bodies live in the platform/HAL that
+/// owns the source, except TMR1, whose engine the product owns. Marked
+/// `#[inline(never)]` so the preempting IRQ's frame is one frame for every
+/// branch rather than one per source.
 #[export_name = "tlsr8266_handle_system_interrupts"]
 #[inline(never)]
 fn handle_system_interrupts() {
@@ -72,25 +73,15 @@ fn handle_system_interrupts() {
         handle_system_timer_irq();
     }
 
-    // Handle Timer 0: embassy timer alarms, clock overflow detection and OTA
-    // timeout management. `TMR0` fires whenever the earliest embassy deadline or
-    // the one-second clock-overflow cap is reached, so the OTA countdown is gated
-    // on elapsed time instead of on the interrupt rate.
+    // Handle Timer 0: embassy timer alarms, clock overflow detection and the
+    // OTA supervision countdown.
     if irq_source.is_tmr0() {
-        tmr0_ack_irq();
-
-        // Deliver expired embassy timers and re-arm TMR0 for the next deadline.
-        tlsr8266_hal::runtime::time_driver::on_timer0_interrupt();
-
-        // Mesh OTA supervision countdown (also extends the 64-bit clock). The
-        // platform owns the countdown and the completion funnel.
-        if let Some(state) = tlsr8266_platform::ota::on_1s_tick::<LightProduct>() {
-            tlsr8266_platform::ota::finish_and_reboot::<LightProduct>(state);
-        }
+        tlsr8266_platform::runtime::service_tmr0::<LightProduct>();
     }
 
-    // Handle Timer 1: Light transition stepping for smooth dimming
-    // This timer provides smooth light transitions by stepping through intermediate values
+    // Handle Timer 1: Light transition stepping for smooth dimming.
+    // This timer provides smooth light transitions by stepping through
+    // intermediate values.
     if irq_source.is_tmr1() {
         tmr1_ack_irq();
 
@@ -101,20 +92,26 @@ fn handle_system_interrupts() {
     tlsr8266_platform::uart::take_rx_and_ack_tx_irq();
 }
 
-/// Handles one `SYSTEM_TIMER` interrupt: the BLE state machine.
+/// Delegates one `SYSTEM_TIMER` interrupt to the BLE state machine, which lives
+/// in the radio link layer and dispatches into the platform's mesh runtime.
 ///
-/// # Why this is out of line
+/// # Why this stays here, out of line
 ///
-/// `handle_system_interrupts` keeps **one** frame shared by every interrupt
-/// branch, but only the timer branch runs the BLE state machine. Once
-/// `handle_ble_system_timer_irq` (and, through it, the whole connection state
-/// machine) is inlined into that frame, its locals are charged to the IRQ stack
-/// gate on a branch the gate's maximum never walks: measured, they were 248 B of
-/// the handler's 320 B frame. Keeping the dispatch out of line moves them onto
-/// the only branch that uses them, which drops the deepest IRQ chain from
-/// 1396 B to 1340 B (margin 396 B -> 452 B).
+/// Two reasons, both about the IRQ stack gate:
 ///
-/// Only the stack layout changes: the same handlers run, in the same order, for
+/// * `handle_system_interrupts` keeps **one** frame shared by every interrupt
+///   branch, but only the timer branch runs the BLE state machine. Inlining
+///   `handle_ble_system_timer_irq` (and, through it, the whole connection state
+///   machine) into that frame charges its locals to a branch the gate's maximum
+///   does not otherwise walk; out of line they land on the only branch that uses
+///   them.
+/// * `sdk/stack_analysis.py` resolves IRQ call edges by the symbol names in the
+///   disassembly. The platform's generic service symbol is long enough that the
+///   disassembler truncates the edge, which would silently drop the whole
+///   subtree from the measured chain; this shim's short product-local symbol is
+///   what keeps the chain measurable.
+///
+/// Only the stack layout changes: the same handler runs, in the same order, for
 /// the same interrupt source.
 #[inline(never)]
 fn handle_system_timer_irq() {
@@ -125,7 +122,6 @@ fn handle_system_timer_irq() {
 #[coverage(off)]
 mod tests {
     use super::*;
-    use crate::config::FLASH_ADR_LIGHT_NEW_FW;
     use mesh_protocol::mesh_types::{OtaState, START_UP_FLAG};
     use tlsr8266_hal::common::sync::SimplifyLS;
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
@@ -135,6 +131,7 @@ mod tests {
     use tlsr8266_pac::{
         write_reg_irq_src, write_reg_rf_irq_status, FLD_IRQ, FLD_RF_IRQ_MASK, FLD_TMR_STA,
     };
+    use tlsr8266_platform::config::{RegionKind, FLASH_MAP};
     use tlsr8266_platform::ota::engine;
     use tlsr8266_radio::ble::connection::{
         BLE_PERIPHERAL_CONNECTION_TIMEOUT_US, SLAVE_CONNECTED_TICK, SLAVE_NEXT_CONNECT_TICK,
@@ -158,8 +155,10 @@ mod tests {
     /// `reg_dma2_addr`: the receive DMA pointer the packet handler re-points.
     const REG_DMA2_ADDR: u32 = 0x508;
 
-    /// The platform's ready-flag sentinel address and value.
-    const FLASH_ADR_OTA_READY_FLAG: u32 = 0x3f000;
+    /// The map's OTA staging sector: where a staged image is written.
+    const STAGING_SECTOR: u32 = FLASH_MAP.region(RegionKind::OtaStaging).start;
+    /// The map's ready-flag sentinel address, and the value that arms it.
+    const READY_FLAG_SECTOR: u32 = FLASH_MAP.region(RegionKind::OtaReady).start;
     const FLASH_OTA_READY_FLAG: u8 = 0xa5;
 
     /// Timeout used by the OTA countdown tests; any non-zero value that cannot be
@@ -459,7 +458,7 @@ mod tests {
         engine::set_last_ota_timeout_tick_for_test(1_000);
         engine::set_finished_flag_for_test(OtaState::Ok);
         // A staged image whose firmware flag `arm_ready_flag` accepts.
-        FakeFlash::write_slice(FLASH_ADR_LIGHT_NEW_FW + 8, &START_UP_FLAG.to_le_bytes());
+        FakeFlash::write_slice(STAGING_SECTOR + 8, &START_UP_FLAG.to_le_bytes());
         FakeMmio::set_reg32(REG_IRQ_SRC, FLD_IRQ::TMR0_EN.bits());
         FakeMmio::set_reg8(REG_TMR_STA, 0);
 
@@ -468,13 +467,13 @@ mod tests {
         handle_system_interrupts();
 
         let mut ready = [0u8; 1];
-        FakeFlash::read_slice(FLASH_ADR_OTA_READY_FLAG, &mut ready);
+        FakeFlash::read_slice(READY_FLAG_SECTOR, &mut ready);
         assert_eq!(
             ready[0], FLASH_OTA_READY_FLAG,
             "the Ok finish must arm the boot-time OTA ready sentinel"
         );
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_LIGHT_NEW_FW),
+            FakeFlash::erase_count(STAGING_SECTOR),
             0,
             "the Ok finish must not erase the staging area"
         );
@@ -501,26 +500,26 @@ mod tests {
         engine::set_mesh_ota_blocked_for_test(true);
         engine::set_timeout_for_test(1);
         engine::set_last_ota_timeout_tick_for_test(1_000);
-        FakeFlash::write_slice(FLASH_ADR_LIGHT_NEW_FW, &[0x11, 0x22]);
+        FakeFlash::write_slice(STAGING_SECTOR, &[0x11, 0x22]);
         FakeMmio::set_reg32(REG_IRQ_SRC, FLD_IRQ::TMR0_EN.bits());
         FakeMmio::set_reg8(REG_TMR_STA, 0);
 
         // The boot sentinel starts unarmed (erased to 0xff).
         let mut ready_before = [0u8; 1];
-        FakeFlash::read_slice(FLASH_ADR_OTA_READY_FLAG, &mut ready_before);
+        FakeFlash::read_slice(READY_FLAG_SECTOR, &mut ready_before);
 
         fake_clock::set_ticks(1_000 + CLOCK_SYS_CLOCK_1S as u64);
 
         handle_system_interrupts();
 
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_LIGHT_NEW_FW),
+            FakeFlash::erase_count(STAGING_SECTOR),
             0,
             "a no-decision timeout must not erase the staging area"
         );
         // The staged bytes survive: the area is left dirty on purpose.
         let mut staged = [0u8; 2];
-        FakeFlash::read_slice(FLASH_ADR_LIGHT_NEW_FW, &mut staged);
+        FakeFlash::read_slice(STAGING_SECTOR, &mut staged);
         assert_eq!(
             staged,
             [0x11, 0x22],
@@ -532,7 +531,7 @@ mod tests {
             "a no-decision timeout must not run the product's failure indication"
         );
         let mut ready_after = [0u8; 1];
-        FakeFlash::read_slice(FLASH_ADR_OTA_READY_FLAG, &mut ready_after);
+        FakeFlash::read_slice(READY_FLAG_SECTOR, &mut ready_after);
         assert_eq!(
             ready_after, ready_before,
             "a no-decision timeout must not touch the boot sentinel"

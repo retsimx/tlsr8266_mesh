@@ -214,10 +214,13 @@ fn identity_is_clamped_and_firmware_is_little_endian() {
 
     static LONG_NAME: [u8; 25] = [b'A'; 25];
     let mut cfg = tlsr8266_radio::radio_config();
-    cfg.device_name = &LONG_NAME;
     cfg.default_mesh_name = "abcdefghijklmnopqrst";
-    cfg.build_version = 0x1234_5678;
-    super::seed_identity(&cfg);
+    let identity = crate::config::FirmwareIdentity {
+        name: &LONG_NAME,
+        firmware_version: 0x1234_5678,
+        ..crate::config::FirmwareIdentity::default()
+    };
+    super::seed_identity(&identity, &cfg);
 
     assert_eq!(read_handle(3).as_deref(), Some(&[b'A'; 19][..]));
     assert_eq!(read_handle(11).as_deref(), Some(&b"abcdefghijklmnop"[..]));
@@ -229,6 +232,33 @@ fn identity_is_clamped_and_firmware_is_little_endian() {
     super::base::reset_identity_for_test();
     assert_eq!(read_handle(3).as_deref(), Some(&b"Telink tLight"[..]));
     assert_eq!(read_handle(11).as_deref(), Some(&b"out_of_mesh"[..]));
+}
+
+#[test]
+fn seeded_identity_serves_the_fixture_bytes() {
+    let _serial = serial();
+    reset_gatt();
+
+    // The deployed product composition: the same device name and mesh network
+    // name the profile serves today, seeded through the identity path.
+    let identity = crate::config::FirmwareIdentity {
+        name: b"Telink tLight",
+        firmware_version: 0,
+        ..crate::config::FirmwareIdentity::default()
+    };
+    let cfg = tlsr8266_radio::radio_config();
+    super::seed_identity(&identity, &cfg);
+
+    assert_eq!(read_handle(3).as_deref(), Some(&b"Telink tLight"[..]));
+    assert_eq!(read_handle(11).as_deref(), Some(&b"out_of_mesh"[..]));
+    assert_eq!(read_handle(9).as_deref(), Some(&[0u8; 4][..]));
+    assert_eq!(
+        read_handle(13).as_deref(),
+        Some(&b"model id 123"[..]),
+        "the model-number characteristic stays the static profile value"
+    );
+
+    super::base::reset_identity_for_test();
 }
 
 #[test]

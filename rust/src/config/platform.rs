@@ -1,7 +1,8 @@
-//! Platform-layer configuration: mesh identity, credentials and the flash map.
+//! Platform-layer configuration: mesh identity and credentials.
 //!
 //! Owned by the platform layer. Every product built on this firmware shares
-//! these values; no lamp-specific constant belongs here.
+//! these values; no lamp-specific constant belongs here. Flash addresses are not
+//! configuration: `tlsr8266_platform::config::FLASH_MAP` is their one source.
 
 // General stuff
 
@@ -21,14 +22,3 @@ pub const OUT_OF_MESH: &str = "out_of_mesh";
 pub const VENDOR_ID: u16 = 0x0211;
 
 pub const PAIR_VALID_FLAG: u8 = 0xFA;
-pub const PANIC_VALID_FLAG: u8 = 0xDE;
-
-pub const FLASH_SECTOR_SIZE: u16 = 4096;
-
-// 512K flash
-pub const FLASH_ADR_MAC: u32 = 0x76000;
-pub const FLASH_ADR_PAIRING: u32 = 0x77000;
-pub const FLASH_ADR_DEV_GRP_ADR: u32 = 0x79000;
-pub const FLASH_ADR_RESET_CNT: u32 = 0x7A000;
-pub const FLASH_ADR_PANIC_INFO: u32 = 0x7B000;
-pub const FLASH_ADR_LIGHT_NEW_FW: u32 = 0x40000;

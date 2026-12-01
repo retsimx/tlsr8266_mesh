@@ -7,7 +7,7 @@
 use mesh_protocol::packet_types::PacketL2capHead;
 use tlsr8266_platform::api::{PlatformEvent, Product, RebootIndication};
 use tlsr8266_platform::coex::PlatformRadio;
-use tlsr8266_platform::config::{FirmwareIdentity, PlatformConfig, ProductConfig};
+use tlsr8266_platform::config::FirmwareIdentity;
 use tlsr8266_radio::{
     AttTxPacket, ConnectionPlan, ConnectionSlot, FrameIngressTag, LinkAction, LinkEvent,
     ListenSlot, RadioAction, RadioCoexistence, RadioFrame, RxContext,
@@ -69,20 +69,6 @@ fn packet() -> mesh_protocol::packet_types::Packet {
 
 #[test]
 fn configuration_types_round_trip_their_fields() {
-    let platform = PlatformConfig::new(250, false, true);
-    assert_eq!(platform.heartbeat_ticks, 250);
-    assert!(!platform.mesh_rx_enabled);
-    assert!(platform.uart_enabled);
-
-    let default = PlatformConfig::default();
-    assert!(default.mesh_rx_enabled && default.uart_enabled);
-    assert!(default.heartbeat_ticks > 0);
-
-    let product = ProductConfig::new(0x001f, 0x0211, 0x0002);
-    assert_eq!(product.device_address, 0x001f);
-    assert_eq!(product.vendor_id, 0x0211);
-    assert_eq!(ProductConfig::default().vendor_id, 0);
-
     let identity = FirmwareIdentity::new(0x0211, 0, 3543);
     assert_eq!(
         identity.firmware_version.to_le_bytes(),
@@ -90,6 +76,21 @@ fn configuration_types_round_trip_their_fields() {
         "the mesh OTA start response stamps this little-endian"
     );
     assert_eq!(FirmwareIdentity::default().firmware_version, 0);
+
+    // The product strings ride in the same `Copy` record.
+    let composed = FirmwareIdentity {
+        manufacturer: "Telink",
+        model: "tLight",
+        name: b"Telink tLight",
+        capabilities: 0,
+        ..identity
+    };
+    assert_eq!(composed.manufacturer, "Telink");
+    assert_eq!(composed.model, "tLight");
+    assert_eq!(composed.name, b"Telink tLight");
+    assert_eq!(composed.vendor_id, 0x0211);
+    assert_eq!(composed.firmware_version, 3543);
+    assert_eq!(composed.capabilities, 0);
 }
 
 #[test]

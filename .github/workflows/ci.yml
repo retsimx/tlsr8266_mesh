@@ -71,7 +71,11 @@ jobs:
           set -euo pipefail
           cargo check -p mesh-protocol  --target thumbv6m-none-eabi
           cargo check -p tlsr8266-pac   --target thumbv6m-none-eabi
+          # tc32-runtime Task 1: the hal line is the `rt`-off proof (the HAL's
+          # `rt` feature is default-off), and the mesh line is the `rt`-on proof
+          # because the firmware package enables `tlsr8266-hal/rt` by default.
           cargo check -p tlsr8266-hal   --target thumbv6m-none-eabi
+          cargo check -p tlsr8266_mesh  --target thumbv6m-none-eabi
           cargo check -p tlsr8266-radio --target thumbv6m-none-eabi
 
       - name: Run tests with coverage

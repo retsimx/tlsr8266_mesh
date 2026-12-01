@@ -680,6 +680,8 @@ dependencies = [
  "embassy-time",
  "heapless",
  "mesh-protocol",
+ "portable-atomic",
+ "static_cell",
  "tlsr8266-hal",
  "tlsr8266-radio",
 ]

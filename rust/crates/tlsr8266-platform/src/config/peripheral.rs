@@ -1,0 +1,332 @@
+//! Peripheral ownership: who a hardware unit belongs to, and the claim table a
+//! product proves at compile time.
+//!
+//! A peripheral belongs either to the radio/platform or to the product, and the
+//! classification here is the one declaration of that fact. A product states
+//! what it drives as a claim table, and [`claims_are_valid`] proves the table at
+//! compile time: every claim must be product-available and no unit may be
+//! claimed twice. Nothing here is a capability token — a product names the unit
+//! it uses, and the text gate keeps its subsystems from calling the HAL drivers
+//! of a reserved one.
+
+/// Who a hardware unit belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeripheralClass {
+    /// The radio or the platform owns the unit; a product may not claim it.
+    RadioReserved,
+    /// The unit is free for a product to claim.
+    ProductAvailable,
+}
+
+/// One claimable hardware unit.
+///
+/// GPIO is a single variant carrying the pin, so a product can claim exactly one
+/// pin; [`gpio_pin`] builds that payload. Every other variant names one block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeripheralId {
+    SystemTimer,
+    RfDma2,
+    RfDma3,
+    Tmr0,
+    Tmr1,
+    Uart,
+    UartDma,
+    Watchdog,
+    Aes,
+    FlashSpi,
+    Adc,
+    Pwm0,
+    Pwm1,
+    Pwm2,
+    Pwm3,
+    Pwm4,
+    Pwm5,
+    Pwm6,
+    Pwm7,
+    /// A GPIO pin, encoded by [`gpio_pin`].
+    Gpio(u8),
+}
+
+/// Encode a GPIO pin for [`PeripheralId::Gpio`].
+///
+/// `port` is the port letter (`b'A'`..=`b'F'`) and `pin` the bit within it, so
+/// `gpio_pin(b'C', 0)` is PC0. This keeps the whole GPIO block one variant while
+/// still letting a product claim an individual pin.
+pub const fn gpio_pin(port: u8, pin: u8) -> u8 {
+    (port - b'A') * 8 + pin
+}
+
+/// The pins the radio or the platform drives: PA0 (SWire), PA7 (SWM), PA2 and
+/// PA3 (MSPI data and clock), PB2 and PB3 (MSPI data and chip select), PB5 and
+/// PB6 (USB).
+const RESERVED_GPIO: [u8; 8] = [
+    gpio_pin(b'A', 0),
+    gpio_pin(b'A', 7),
+    gpio_pin(b'A', 2),
+    gpio_pin(b'A', 3),
+    gpio_pin(b'B', 2),
+    gpio_pin(b'B', 3),
+    gpio_pin(b'B', 5),
+    gpio_pin(b'B', 6),
+];
+
+/// Which side owns `id`.
+///
+/// The `match` is exhaustive and has no default arm: adding a [`PeripheralId`]
+/// variant does not compile until someone classifies it.
+pub const fn class_of(id: PeripheralId) -> PeripheralClass {
+    match id {
+        PeripheralId::SystemTimer
+        | PeripheralId::RfDma2
+        | PeripheralId::RfDma3
+        | PeripheralId::Tmr0
+        | PeripheralId::Uart
+        | PeripheralId::UartDma
+        | PeripheralId::Watchdog
+        | PeripheralId::Aes
+        | PeripheralId::FlashSpi => PeripheralClass::RadioReserved,
+        PeripheralId::Tmr1
+        | PeripheralId::Adc
+        | PeripheralId::Pwm0
+        | PeripheralId::Pwm1
+        | PeripheralId::Pwm2
+        | PeripheralId::Pwm3
+        | PeripheralId::Pwm4
+        | PeripheralId::Pwm5
+        | PeripheralId::Pwm6
+        | PeripheralId::Pwm7 => PeripheralClass::ProductAvailable,
+        PeripheralId::Gpio(pin) => gpio_class(pin),
+    }
+}
+
+/// Which side owns one GPIO pin: the radio-critical pins are reserved, every
+/// other pin is available to a product.
+const fn gpio_class(pin: u8) -> PeripheralClass {
+    let mut i = 0;
+    while i < RESERVED_GPIO.len() {
+        if RESERVED_GPIO[i] == pin {
+            return PeripheralClass::RadioReserved;
+        }
+        i += 1;
+    }
+    PeripheralClass::ProductAvailable
+}
+
+/// One hardware unit a product declares that it drives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeripheralClaim {
+    pub id: PeripheralId,
+    /// Why the product needs the unit, and any known overlap, in one line.
+    pub note: &'static str,
+}
+
+/// A dense identity per unit, so a const proof can compare two ids.
+///
+/// `PartialEq` is not a const trait, so const equality is one integer per
+/// peripheral; GPIO payloads sit above the fixed units and stay below 256.
+const fn id_key(id: PeripheralId) -> u16 {
+    match id {
+        PeripheralId::SystemTimer => 0,
+        PeripheralId::RfDma2 => 1,
+        PeripheralId::RfDma3 => 2,
+        PeripheralId::Tmr0 => 3,
+        PeripheralId::Tmr1 => 4,
+        PeripheralId::Uart => 5,
+        PeripheralId::UartDma => 6,
+        PeripheralId::Watchdog => 7,
+        PeripheralId::Aes => 8,
+        PeripheralId::FlashSpi => 9,
+        PeripheralId::Adc => 10,
+        PeripheralId::Pwm0 => 11,
+        PeripheralId::Pwm1 => 12,
+        PeripheralId::Pwm2 => 13,
+        PeripheralId::Pwm3 => 14,
+        PeripheralId::Pwm4 => 15,
+        PeripheralId::Pwm5 => 16,
+        PeripheralId::Pwm6 => 17,
+        PeripheralId::Pwm7 => 18,
+        PeripheralId::Gpio(pin) => 32 + pin as u16,
+    }
+}
+
+/// Whether every claim is [`PeripheralClass::ProductAvailable`] and no unit is
+/// claimed twice.
+///
+/// This is the whole compile-time proof a product needs: the claim table is
+/// ordinary const data and one `const _: () = assert!(claims_are_valid(..))` in
+/// the product rejects a reserved or duplicated claim at build time.
+pub const fn claims_are_valid(claims: &[PeripheralClaim]) -> bool {
+    let mut i = 0;
+    while i < claims.len() {
+        if !matches!(class_of(claims[i].id), PeripheralClass::ProductAvailable) {
+            return false;
+        }
+        let mut j = i + 1;
+        while j < claims.len() {
+            if id_key(claims[i].id) == id_key(claims[j].id) {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(test)]
+#[coverage(off)]
+mod tests {
+    use super::*;
+
+    /// The blocks the radio and the platform own are reserved, and the blocks a
+    /// product may drive are available.
+    #[test]
+    fn class_of_classifies_every_reserved_and_available_block() {
+        for id in [
+            PeripheralId::SystemTimer,
+            PeripheralId::RfDma2,
+            PeripheralId::RfDma3,
+            PeripheralId::Tmr0,
+            PeripheralId::Uart,
+            PeripheralId::UartDma,
+            PeripheralId::Watchdog,
+            PeripheralId::Aes,
+            PeripheralId::FlashSpi,
+        ] {
+            assert_eq!(class_of(id), PeripheralClass::RadioReserved, "{id:?}");
+        }
+        for id in [
+            PeripheralId::Tmr1,
+            PeripheralId::Adc,
+            PeripheralId::Pwm0,
+            PeripheralId::Pwm1,
+            PeripheralId::Pwm2,
+            PeripheralId::Pwm3,
+            PeripheralId::Pwm4,
+            PeripheralId::Pwm5,
+            PeripheralId::Pwm6,
+            PeripheralId::Pwm7,
+        ] {
+            assert_eq!(class_of(id), PeripheralClass::ProductAvailable, "{id:?}");
+        }
+    }
+
+    /// Only the radio-critical pins are reserved; every other pin is claimable.
+    #[test]
+    fn class_of_reserves_only_the_radio_critical_gpio_pins() {
+        for pin in [
+            gpio_pin(b'A', 0),
+            gpio_pin(b'A', 7),
+            gpio_pin(b'A', 2),
+            gpio_pin(b'A', 3),
+            gpio_pin(b'B', 2),
+            gpio_pin(b'B', 3),
+            gpio_pin(b'B', 5),
+            gpio_pin(b'B', 6),
+        ] {
+            assert_eq!(
+                class_of(PeripheralId::Gpio(pin)),
+                PeripheralClass::RadioReserved,
+                "pin {pin}"
+            );
+        }
+        for pin in [
+            gpio_pin(b'A', 1),
+            gpio_pin(b'A', 4),
+            gpio_pin(b'B', 0),
+            gpio_pin(b'B', 1),
+            gpio_pin(b'B', 4),
+            gpio_pin(b'B', 7),
+            gpio_pin(b'C', 0),
+            gpio_pin(b'C', 2),
+        ] {
+            assert_eq!(
+                class_of(PeripheralId::Gpio(pin)),
+                PeripheralClass::ProductAvailable,
+                "pin {pin}"
+            );
+        }
+    }
+
+    /// The pin payload is `port * 8 + pin`, so a port letter and a bit identify
+    /// one pin and two spellings cannot collide.
+    #[test]
+    fn gpio_pin_encodes_the_port_and_the_bit() {
+        assert_eq!(gpio_pin(b'A', 0), 0);
+        assert_eq!(gpio_pin(b'A', 7), 7);
+        assert_eq!(gpio_pin(b'B', 2), 10);
+        assert_eq!(gpio_pin(b'C', 0), 16);
+        assert_eq!(gpio_pin(b'C', 2), 18);
+        assert_eq!(gpio_pin(b'F', 1), 41);
+    }
+
+    /// A table of available, distinct units is valid.
+    #[test]
+    fn claims_are_valid_accepts_available_distinct_units() {
+        const CLAIMS: &[PeripheralClaim] = &[
+            PeripheralClaim {
+                id: PeripheralId::Tmr1,
+                note: "transition tick",
+            },
+            PeripheralClaim {
+                id: PeripheralId::Pwm0,
+                note: "channel 0",
+            },
+            PeripheralClaim {
+                id: PeripheralId::Gpio(gpio_pin(b'C', 0)),
+                note: "channel 0 pin",
+            },
+        ];
+        assert!(claims_are_valid(CLAIMS));
+        assert!(claims_are_valid(&[]));
+    }
+
+    /// A claim on a radio/platform-reserved unit is rejected.
+    #[test]
+    fn claims_are_valid_rejects_a_reserved_claim() {
+        const CLAIMS: &[PeripheralClaim] = &[
+            PeripheralClaim {
+                id: PeripheralId::Pwm0,
+                note: "channel 0",
+            },
+            PeripheralClaim {
+                id: PeripheralId::Tmr0,
+                note: "reserved: the platform's time base",
+            },
+        ];
+        assert!(!claims_are_valid(CLAIMS));
+    }
+
+    /// Two claims on the same unit are rejected, whether or not a third claim
+    /// separates them.
+    #[test]
+    fn claims_are_valid_rejects_a_duplicate_claim() {
+        const ADJACENT: &[PeripheralClaim] = &[
+            PeripheralClaim {
+                id: PeripheralId::Pwm1,
+                note: "first",
+            },
+            PeripheralClaim {
+                id: PeripheralId::Pwm1,
+                note: "second",
+            },
+        ];
+        assert!(!claims_are_valid(ADJACENT));
+
+        const SEPARATED: &[PeripheralClaim] = &[
+            PeripheralClaim {
+                id: PeripheralId::Pwm1,
+                note: "first",
+            },
+            PeripheralClaim {
+                id: PeripheralId::Pwm2,
+                note: "between",
+            },
+            PeripheralClaim {
+                id: PeripheralId::Pwm1,
+                note: "second",
+            },
+        ];
+        assert!(!claims_are_valid(SEPARATED));
+    }
+}

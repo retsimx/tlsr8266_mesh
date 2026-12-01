@@ -1,35 +1,25 @@
 #![coverage(off)]
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU32, Ordering};
 
-use embassy_executor::{SpawnError, SpawnToken, Spawner};
+use embassy_executor::Spawner;
 
 #[cfg(not(test))]
 use embassy_time::{Duration, Timer};
 
 use crate::config::*;
-use crate::diagnostics::{
-    boot_init, clear_panic_report, read_panic_preview, read_panic_report, record_breadcrumb,
-    BootResetReason, CRUMB_INIT_DONE, CRUMB_MAIN_LOOP,
-};
-use crate::factory_reset::{self, ResetAction};
 use crate::light::effects::{adv_private_to_bytes, build_vendor_adv_data, led_indicate_step};
 use crate::light::{device_status_update, LightFlashStore, PMW_MAX_TICK};
 use crate::product::{LightPlatform, LightPlatformGatt, LightPlatformRadio, LightProduct};
-use crate::uprintln;
 use crate::version::BUILD_VERSION;
 use mesh_protocol::packet_types::Packet;
 use tlsr8266_hal::drivers::pwm::{pwm_set_duty, pwm_start};
-use tlsr8266_hal::mcu::clock::{
-    clock_init, is_16mhz_xtal, CLOCK_SYS_CLOCK_1S, CLOCK_SYS_CLOCK_1US,
+use tlsr8266_hal::mcu::clock::{is_16mhz_xtal, CLOCK_SYS_CLOCK_1S, CLOCK_SYS_CLOCK_1US};
+use tlsr8266_hal::mcu::gpio::{gpio_set_func, AS_GPIO};
+use tlsr8266_platform::diagnostics::{
+    read_panic_preview, record_breadcrumb, BootResetReason, CRUMB_INIT_DONE,
 };
-use tlsr8266_hal::mcu::dma::dma_init;
-use tlsr8266_hal::mcu::gpio::{gpio_init, gpio_set_func, AS_GPIO};
-use tlsr8266_hal::mcu::irq_i::{irq_disable, irq_enable, irq_init};
-use tlsr8266_hal::mcu::watchdog::wd_clear;
-use tlsr8266_hal::pm::{light_sw_reboot, usb_dp_pullup_en};
-use tlsr8266_platform::mesh::admin::complete_factory_reset;
 use tlsr8266_platform::mesh::repair::{mesh_pair_init, mesh_pair_proc_effect};
+use tlsr8266_platform::uprintln;
 use tlsr8266_radio::ble::connection::{
     light_check_tick_per_us, rf_link_slave_pairing_enable, rf_link_slave_proc,
 };
@@ -43,34 +33,46 @@ use tlsr8266_radio::{check_auth_timeout, radio_config, set_adv_private_data};
 mesh_protocol::const_assert!(tlsr8266_platform::window::PACKET_WINDOW_SLOTS == 16);
 mesh_protocol::const_assert!(size_of::<[Packet; 16]>() == 768);
 
+/// The firmware identity the platform stamps on this image.
+///
+/// The composition root is the one place the build version and the product's own
+/// strings meet. `name` is the GATT device name the platform serves, and the
+/// record is published in SRAM after the MAC is retrieved.
+pub(crate) const FIRMWARE_IDENTITY: tlsr8266_platform::config::FirmwareIdentity =
+    tlsr8266_platform::config::FirmwareIdentity {
+        vendor_id: VENDOR_ID,
+        product_id: 0,
+        firmware_version: BUILD_VERSION,
+        manufacturer: MANUFACTURER,
+        model: MODEL,
+        name: DEVICE_NAME,
+        capabilities: CAPABILITIES,
+    };
+
 /// The board configuration the radio layer runs with.
 ///
 /// `sdk/` may not name `crate::config` or `crate::version` (design 031 / C-9), so
 /// this composition root is the single place the two meet: `main_task` installs
-/// the struct before the radio starts, and the default is only the host-test
-/// fallback.
+/// the identity and configuration before the radio starts, and the default is
+/// only the host-test fallback.
 pub(crate) const RADIO_CONFIG: tlsr8266_radio::RadioConfig = tlsr8266_radio::RadioConfig {
     vendor_id: crate::config::VENDOR_ID,
-    build_version: crate::version::BUILD_VERSION,
-    device_name: crate::config::DEVICE_NAME,
     default_mesh_name: crate::config::MESH_NAME,
     default_mesh_pwd: crate::config::MESH_PWD,
     default_mesh_pwd_encode_sk: crate::config::MESH_PWD_ENCODE_SK,
     default_mesh_ltk: crate::config::MESH_LTK,
     out_of_mesh_name: crate::config::OUT_OF_MESH,
     pair_valid_flag: crate::config::PAIR_VALID_FLAG,
-    flash_adr_mac: crate::config::FLASH_ADR_MAC,
-    flash_adr_pairing: crate::config::FLASH_ADR_PAIRING,
-    flash_adr_dev_grp_adr: crate::config::FLASH_ADR_DEV_GRP_ADR,
 };
 
 /// The application's single root task.
 ///
-/// Boot order is normative (design 018 §5): OTA recovery runs in
-/// `main_entrypoint` before any clock or IRQ exists, then this task brings the
-/// peripherals and the platform UART transport up, installs the remaining
-/// cross-layer hook **before** `rf_drv_init(true)` populates the radio, and only
-/// then spawns the per-owner tasks and enters the main loop.
+/// Boot order is normative (design 018 §5) and is a composition of platform
+/// steps: `runtime::boot` in `main_entrypoint` has already run the OTA recovery
+/// before any clock or IRQ exists, then this task brings the peripherals up
+/// through `runtime::platform_init`, words and prints the reset reason, installs
+/// the remaining cross-layer hook **before** `rf_drv_init` populates the
+/// radio, and only then starts the platform task set and enters the main loop.
 #[embassy_executor::task]
 pub async fn main_task(spawner: Spawner) {
     // Minimal compile-time product composition reference. Live callback
@@ -80,18 +82,10 @@ pub async fn main_task(spawner: Spawner) {
     let _light_gatt = LightPlatformGatt::legacy_profile();
     let _light_rf_plan = <LightPlatformRadio as tlsr8266_radio::RadioCoexistence>::auxiliary_rf();
 
-    // Initialise various subsystems needed by the UART transport
-    clock_init();
-    dma_init();
-    gpio_init();
-    irq_init();
-
-    // Get the platform-owned UART transport ready to go early, before the first
-    // log line, so the boot banner reaches a host that is already attached.
-    tlsr8266_platform::uart::init();
-
-    // Report why the previous boot ended and mark this one as running
-    let reason = boot_init();
+    // Clock, DMA, GPIO, IRQ and the platform-owned UART transport, then the
+    // retained-state read. The banner wording stays here: the platform reports
+    // values, the product decides what a host reads.
+    let reason = tlsr8266_platform::runtime::platform_init();
     log_boot_reset_reason(reason);
 
     uprintln!(
@@ -105,99 +99,45 @@ pub async fn main_task(spawner: Spawner) {
     // depend on the mesh runtime. Registered here, before any mesh traffic exists.
     crate::light::set_status_update_hook(tlsr8266_platform::mesh::node::update_local_status);
 
-    // Install the board configuration before the radio starts: the first
-    // advertisement must already carry the vendor id, and the platform seeds the
-    // pairing and GATT identity buffers from the same config.
-    tlsr8266_platform::set_radio_config(RADIO_CONFIG);
+    // Install the board configuration and the firmware identity before the
+    // radio starts: the first advertisement must already carry the vendor id,
+    // and the platform seeds the pairing and GATT identity buffers from them.
+    tlsr8266_platform::install_config(FIRMWARE_IDENTITY, RADIO_CONFIG);
 
-    rf_drv_init(true);
+    rf_drv_init(
+        true,
+        tlsr8266_platform::config::FLASH_MAP
+            .region(tlsr8266_platform::config::RegionKind::Mac)
+            .start,
+    );
 
     // Run our initialisation; the lamp's write pointer lives here from now on
     let mut flash_store = user_init();
     record_breadcrumb(CRUMB_INIT_DONE);
 
-    // Start the mesh packet sender / receive handler. Every boot spawn goes
-    // through `spawn_boot_task`, which reports a spawn-graph wiring bug and
+    // Start the mesh packet sender / receive handler, both UART tasks and the
+    // panic report. Every boot spawn reports a spawn-graph wiring bug and
     // reboots instead of unwrapping into the panic handler.
-    spawn_boot_task(
-        spawner,
-        "mesh_tx",
-        crate::product::light_platform_tasks::mesh_tx(),
-    );
-    spawn_boot_task(
-        spawner,
-        "mesh_rx",
-        crate::product::light_platform_tasks::mesh_rx(),
-    );
-
-    // Start the UART tasks. `uart_tx` parks on `UART_STARTED_SIGNAL` until the
-    // first valid host frame arrives, so a headless light never retries DMA TX
-    // for the boot banners.
-    spawn_boot_task(
-        spawner,
-        "uart_rx",
-        crate::product::light_platform_tasks::uart_rx(),
-    );
-    spawn_boot_task(
-        spawner,
-        "uart_tx",
-        crate::product::light_platform_tasks::uart_tx(),
-    );
+    tlsr8266_platform::runtime::spawn_platform_tasks::<LightProduct>(&spawner);
 
     // Start the light command consumer
-    spawn_boot_task(spawner, "light_manager", light_manager());
+    tlsr8266_platform::runtime::spawn_boot_task(&spawner, "light_manager", light_manager());
 
-    // Start the panic checker to see if there is information we need to send
-    spawn_boot_task(spawner, "panic_check", panic_check());
-
-    // Ready to go, enable interrupts and run the main loop
-    irq_enable();
-    record_breadcrumb(CRUMB_MAIN_LOOP);
-
-    // Send a message to the network saying that we just booted up.
-    tlsr8266_platform::mesh::admin::send_power_on();
+    // Ready to go, enable interrupts and announce the boot.
+    tlsr8266_platform::runtime::enable_and_report();
 
     loop {
-        // Prove to a host that the loop is still turning (`fetch_add` does
-        // not exist on thumbv6m)
-        let next = crate::HEARTBEAT.load(Ordering::Relaxed).wrapping_add(1);
-        crate::HEARTBEAT.store(next, Ordering::Relaxed);
-
-        // Clear the watchdog timer
-        wd_clear();
-
-        // Run the main loop - this only runs once per LOOP_INTERVAL_US
         main_loop(&mut flash_store).await;
-
-        // Clear any uart errors if they've occurred
-        tlsr8266_platform::uart::clear_error();
     }
 }
 
-/// Spawns one task in the boot spawn graph.
+/// The executor's initial closure: spawn the one root task.
 ///
-/// A `#[embassy_executor::task]` constructor returns `Err` only when its static
-/// slot is already taken — a wiring bug in `main_task`, not a runtime
-/// condition. Name the failed spawn on the log channel and reboot, rather than
-/// unwrapping into the panic handler.
-fn spawn_boot_task<S>(spawner: Spawner, name: &str, task: Result<SpawnToken<S>, SpawnError>) {
-    match task {
-        Ok(token) => spawner.spawn(token),
-        Err(_) => boot_spawn_abort(name),
-    }
-}
-
-/// Reports a failed boot spawn and reboots. Never returns.
-#[cold]
-#[inline(never)]
-fn boot_spawn_abort(name: &str) -> ! {
-    uprintln!("[BOOT] spawn failed: {}; rebooting", name);
-    light_sw_reboot();
-    // On target `light_sw_reboot` never returns. Off target it does, so park
-    // here rather than resuming boot with a task missing.
-    loop {
-        core::hint::spin_loop();
-    }
+/// `runtime::boot` takes a plain `fn(&Spawner)` so it never has to know a
+/// product's task type, and this is where the task macro's constructor is
+/// consumed.
+pub fn spawn_main(spawner: &Spawner) {
+    tlsr8266_platform::runtime::spawn_boot_task(spawner, "main_task", main_task(*spawner));
 }
 
 /// Marker appended to a panic body that was clipped to fit the UART stream.
@@ -249,13 +189,11 @@ fn log_boot_reset_reason(reason: BootResetReason) {
 }
 
 pub fn light_hw_timer_config() {
-    // Enable timer1 interrupts for controlling light transitions
+    // Enable timer1 interrupts for controlling light transitions. TMR1 is the
+    // one timer this product owns; TMR0 is the platform's time base and is
+    // configured by `runtime::platform_init`.
     tlsr8266_hal::mcu::irq_i::irq_enable_tmr1();
     tlsr8266_hal::mcu::timer::tmr1_configure(CLOCK_SYS_CLOCK_1S / 120); // ~ 120hz
-
-    // enable timer0 interrupt for tracking clock_time overflow
-    tlsr8266_hal::mcu::irq_i::irq_enable_tmr0();
-    tlsr8266_hal::mcu::timer::tmr0_configure_and_enable(CLOCK_SYS_CLOCK_1S);
 }
 
 fn light_init_default() {
@@ -263,8 +201,6 @@ fn light_init_default() {
 
     rf_link_slave_pairing_enable(true);
     rf_set_power_level_index(RfPower::Power8dBm as u32);
-
-    usb_dp_pullup_en(true);
 
     light_hw_timer_config();
 
@@ -292,13 +228,12 @@ pub fn user_init() -> LightFlashStore {
     //retrieve lumen value
     let flash_store = LightFlashStore::retrieve_from_flash();
 
-    // The platform owns identity: load the MAC/address/group log and seed the
-    // node table before the radio reads its identity snapshot.
+    // The platform owns identity: load the MAC/address/group log, seed the
+    // node table and publish the retained MAC/version/CRC record before the
+    // radio reads its identity snapshot.
     tlsr8266_platform::mesh::addressing::retrieve_dev_grp_address();
     tlsr8266_platform::mesh::node::init_table();
-    tlsr8266_platform::mesh::admin::set_firmware_identity(
-        tlsr8266_platform::config::FirmwareIdentity::new(VENDOR_ID, 0, BUILD_VERSION),
-    );
+    tlsr8266_platform::publish_device_ident();
 
     rf_link_slave_init::<LightPlatformRadio>(40000);
 
@@ -314,16 +249,10 @@ pub fn user_init() -> LightFlashStore {
         mac[0]
     );
 
-    match factory_reset::handle_boot_sequence() {
-        ResetAction::FactoryResetAndReboot => {
-            irq_disable();
-            factory_reset::erase_config_sectors();
-            // The product indicates the result from its event handler.
-            complete_factory_reset::<LightProduct>();
-            light_sw_reboot();
-        }
-        ResetAction::None => {}
-    }
+    // The platform owns the whole five-step power-cycle policy: on a completed
+    // sequence this erases the configuration, tells the product (which blinks)
+    // and reboots, so it does not return on target.
+    tlsr8266_platform::factory_reset::handle_boot_sequence::<LightProduct>();
 
     // Brand the device: the light subsystem builds the two private advertisement
     // payloads from the loaded MAC, the configured vendor id and the device
@@ -359,163 +288,20 @@ fn light_user_func(flash_store: &mut LightFlashStore) {
     flash_store.check_light_state_save();
 
     light_auth_check();
-    let _ = factory_reset::check_timing_step();
     mesh_pair_proc_effect::<LightProduct>();
 }
 
-/// Last mesh RX drop count turned into a log line.
+/// One main-loop tick: the platform slice, then this product's own work.
 ///
-/// The platform counts drops but must not log (design D8), so the marks live
-/// here. Both mesh tasks used to report the RX delta, so the compare-and-store
-/// runs inside one critical section: whichever observer claims a delta
-/// advances the mark in the same section, and the other cannot log it again.
-static LAST_REPORTED_RX_DROPS: AtomicU32 = AtomicU32::new(0);
-
-/// Last mesh TX drop count turned into a log line.
-static LAST_REPORTED_TX_DROPS: AtomicU32 = AtomicU32::new(0);
-
-/// Last UART RX drop count turned into a log line.
-static LAST_REPORTED_UART_RX_DROPS: AtomicU32 = AtomicU32::new(0);
-
-/// Last UART TX drop count turned into a log line.
-static LAST_REPORTED_UART_TX_DROPS: AtomicU32 = AtomicU32::new(0);
-
-/// Last UART TX **queue-overflow** count turned into a log line.
-static LAST_REPORTED_UART_TX_QUEUE_DROPS: AtomicU32 = AtomicU32::new(0);
-
-/// Surface mesh TX queue overflow, one log line per change.
-///
-/// The platform only counts drops; turning a counter delta into a line here
-/// keeps a sustained overload visible from RTT and the UART host without a
-/// write per queue push.
-fn report_tx_queue_drops() {
-    let tx = tlsr8266_platform::mesh::queues::dropped_mesh_tx();
-    let delta = critical_section::with(|_| {
-        let last = LAST_REPORTED_TX_DROPS.load(Ordering::Relaxed);
-        if tx == last {
-            None
-        } else {
-            LAST_REPORTED_TX_DROPS.store(tx, Ordering::Relaxed);
-            Some(tx.wrapping_sub(last))
-        }
-    });
-
-    if let Some(delta) = delta {
-        uprintln!("mesh queue full: tx +{} (total {})", delta, tx);
-    }
-}
-
-/// Surface mesh RX queue overflow, one log line per change.
-///
-/// TC32 has no 32-bit atomic read-modify-write, so the compare and the store
-/// share one `critical_section::with`; the line is written after the section so
-/// the mask is never held across formatting or a UART queue push.
-fn report_rx_queue_drops() {
-    let rx = tlsr8266_platform::mesh::queues::dropped_mesh_rx();
-    let delta = critical_section::with(|_| {
-        let last = LAST_REPORTED_RX_DROPS.load(Ordering::Relaxed);
-        if rx == last {
-            None
-        } else {
-            LAST_REPORTED_RX_DROPS.store(rx, Ordering::Relaxed);
-            Some(rx.wrapping_sub(last))
-        }
-    });
-
-    if let Some(delta) = delta {
-        uprintln!("mesh queue full: rx +{} (total {})", delta, rx);
-    }
-}
-
-/// Log any mesh queue-full drops the tasks counted since the last tick.
-fn report_mesh_queue_drops() {
-    report_tx_queue_drops();
-    report_rx_queue_drops();
-}
-
-/// Surface UART transmit drops, one log line per change.
-///
-/// Reads `tx_dropped()`, the retry loop's episode counter — **not**
-/// `queues::dropped_tx()`, the transmit-channel overflow count that
-/// [`report_uart_tx_queue_drops`] below reports. The platform's retry loop bumps
-/// `tx_dropped()` at most once per unresponsive episode (its
-/// `UART_DROP_LOG_PENDING` latch), so the delta here is an episode count and
-/// this cannot report-storm itself.
-fn report_uart_tx_drops() {
-    let tx = tlsr8266_platform::uart::tx_dropped();
-    let delta = critical_section::with(|_| {
-        let last = LAST_REPORTED_UART_TX_DROPS.load(Ordering::Relaxed);
-        if tx == last {
-            None
-        } else {
-            LAST_REPORTED_UART_TX_DROPS.store(tx, Ordering::Relaxed);
-            Some(tx.wrapping_sub(last))
-        }
-    });
-
-    if let Some(delta) = delta {
-        uprintln!("uart tx drop: +{} (total {})", delta, tx);
-    }
-}
-
-/// Surface UART receive-queue overflow, one log line per change.
-fn report_uart_rx_drops() {
-    let rx = tlsr8266_platform::uart::dropped_rx();
-    let delta = critical_section::with(|_| {
-        let last = LAST_REPORTED_UART_RX_DROPS.load(Ordering::Relaxed);
-        if rx == last {
-            None
-        } else {
-            LAST_REPORTED_UART_RX_DROPS.store(rx, Ordering::Relaxed);
-            Some(rx.wrapping_sub(last))
-        }
-    });
-
-    if let Some(delta) = delta {
-        uprintln!("uart rx queue full: +{} (total {})", delta, rx);
-    }
-}
-
-/// Surface UART transmit-queue overflow, one log line per change.
-///
-/// Reads `queues::dropped_tx()`, the counter bumped when the host bridge's
-/// transmit channel is full — a different failure from the retry episode above.
-/// Only reported once the backlog has drained past the halfway mark: a log line
-/// is itself a frame on the queue that overflowed, so reporting into a saturated
-/// queue would drop the report, bump the counter and report again — a storm that
-/// keeps the queue full. Waiting for headroom means the line fits, and the mark
-/// only advances when the report is emitted, so a suppressed delta is delivered
-/// on a later tick instead of being lost.
-fn report_uart_tx_queue_drops() {
-    let total = tlsr8266_platform::uart::queues::dropped_tx();
-    if total == LAST_REPORTED_UART_TX_QUEUE_DROPS.load(Ordering::Relaxed) {
-        return;
-    }
-
-    // Headroom guard: do not advance the mark, so the delta survives.
-    if tlsr8266_platform::uart::queues::TX_CHANNEL.len()
-        > tlsr8266_platform::uart::queues::TX_CAPACITY / 2
-    {
-        return;
-    }
-
-    let delta = critical_section::with(|_| {
-        let last = LAST_REPORTED_UART_TX_QUEUE_DROPS.load(Ordering::Relaxed);
-        LAST_REPORTED_UART_TX_QUEUE_DROPS.store(total, Ordering::Relaxed);
-        total.wrapping_sub(last)
-    });
-
-    uprintln!("uart queue full: tx +{} (total {})", delta, total);
-}
-
+/// `main_loop_iteration` bumps the heartbeat, feeds the watchdog, reports the
+/// platform drop deltas and clears a latched UART error; everything after it is
+/// the lamp. It only runs once per `LOOP_INTERVAL_US`.
 pub async fn main_loop(flash_store: &mut LightFlashStore) {
     #[cfg(not(test))]
     Timer::after(Duration::from_micros(LOOP_INTERVAL_US)).await;
 
-    report_mesh_queue_drops();
-    report_uart_tx_drops();
-    report_uart_tx_queue_drops();
-    report_uart_rx_drops();
+    tlsr8266_platform::runtime::main_loop_iteration();
+
     light_user_func(flash_store);
     rf_link_slave_proc::<LightPlatformRadio>();
 
@@ -531,55 +317,12 @@ async fn light_manager() {
     crate::light::light_manager_task().await;
 }
 
-/// Task wrapper for the one-shot panic-info report.
-#[embassy_executor::task]
-async fn panic_check() {
-    report_panic_info().await;
-}
-
-/// Sends any stored panic message to the mesh, then clears the sector.
-///
-/// Chunked into 10-byte `LGT_PANIC_MSG` payloads with a 100 ms gap so the radio
-/// keeps up, an empty `LGT_PANIC_MSG` terminates the report, and only then is
-/// the sector erased. A plain `async fn` so the chunking stays testable without
-/// an executor, exactly as `light_manager` above does.
-async fn report_panic_info() {
-    let mut buf = [0u8; 256];
-
-    // Nothing to report when the flag is blank; an unreadable bus (`Err`) is
-    // left alone so the record is retried after the next reset rather than
-    // reported from a partial buffer.
-    let Ok(Some(len)) = read_panic_report(&mut buf) else {
-        return;
-    };
-
-    // There is panic info, send it in to the mesh.
-    for chunk in buf[..len].chunks(10) {
-        // Wait a moment to send the next message
-        #[cfg(not(test))]
-        embassy_time::Timer::after(embassy_time::Duration::from_millis(100)).await;
-
-        // The platform builds and queues the frame; the panic path only reads
-        // the sector and paces the chunks.
-        tlsr8266_platform::mesh::admin::send_panic_chunk(chunk);
-    }
-
-    // Wait a moment to send the next message
-    #[cfg(not(test))]
-    embassy_time::Timer::after(embassy_time::Duration::from_millis(100)).await;
-
-    // Send an empty panic message to indicate the end of the message.
-    tlsr8266_platform::mesh::admin::send_panic_end();
-
-    // Finally clear the panic info
-    clear_panic_report();
-}
-
 #[cfg(test)]
 #[coverage(off)]
 mod tests {
+    use core::sync::atomic::Ordering;
+
     use super::*;
-    use crate::diagnostics::{CRUMB_PANIC, PANIC_LOG_BODY_MAX, PANIC_READ_MAX};
     use crate::light::effects::{
         pending_event, reset_for_test as reset_led_controller, LED_EVENT_FLASH_1HZ_4S,
         LED_EVENT_FLASH_2HZ_2S,
@@ -587,7 +330,6 @@ mod tests {
     use crate::light::status_probe;
     use crate::light::transitions::begin_transition;
     use futures::executor::block_on;
-    use mesh_protocol::mesh_types::LGT_PANIC_MSG;
     use mesh_protocol::packet_types::PacketL2capHead;
     use mesh_protocol::uart::{UartData, UartMsg, UART_DATA_LEN};
     use tlsr8266_hal::drivers::flash::fake_flash::{FakeFlash, FakeFlashMode};
@@ -596,6 +338,11 @@ mod tests {
     use tlsr8266_hal::mcu::crypto::fake_crypto;
     use tlsr8266_pac::fake_mmio::FakeMmio;
     use tlsr8266_pac::{FLD_IRQ, FLD_MASTER_SPI, FLD_TMR};
+    use tlsr8266_platform::config::{RegionKind, FLASH_MAP};
+    use tlsr8266_platform::diagnostics::{
+        CRUMB_MAIN_LOOP, CRUMB_PANIC, PANIC_LOG_BODY_MAX, PANIC_READ_MAX,
+    };
+    use tlsr8266_platform::flash::luminance::LUMINANCE_SECTOR;
     // The pairing types are only named by the event-path tests below: the
     // composition root no longer owns that handler.
     use tlsr8266_hal::common::sync::SimplifyLS;
@@ -618,6 +365,15 @@ mod tests {
         adv_private_data, first_connection_timestamp, flash_config_index,
         set_first_connection_timestamp,
     };
+
+    // The map's sectors, so no test pins a flash address of its own.
+    const MAC_SECTOR: u32 = FLASH_MAP.region(RegionKind::Mac).start;
+    const PAIRING_SECTOR: u32 = FLASH_MAP.region(RegionKind::Pairing).start;
+    const RESET_COUNT_SECTOR: u32 = FLASH_MAP.region(RegionKind::ResetCount).start;
+    const STAGING_SECTOR: u32 = FLASH_MAP.region(RegionKind::OtaStaging).start;
+    // The panic record's sector and flag.
+    const PANIC_SECTOR: u32 = FLASH_MAP.region(RegionKind::Panic).start;
+    const PANIC_VALID_FLAG: u8 = tlsr8266_platform::config::PANIC_VALID_FLAG;
 
     /// Deliver one platform pairing event through the product seam.
     fn deliver_pairing_event(event: PairingEvent) {
@@ -681,18 +437,14 @@ mod tests {
 
     /// Resets global state for testing, including the drop-report marks.
     ///
-    /// `LAST_REPORTED*_DROPS` are process-wide, so a test that drives
+    /// The platform's drop marks are process-wide, so a test that drives
     /// `main_loop` must start from a zero mark or it inherits the previous
     /// test's delta and logs a line it did not create.
     fn reset_test_globals() {
         set_security_enabled(false);
         set_paired_login(false);
         set_first_connection_timestamp(0);
-        LAST_REPORTED_RX_DROPS.store(0, Ordering::Relaxed);
-        LAST_REPORTED_TX_DROPS.store(0, Ordering::Relaxed);
-        LAST_REPORTED_UART_RX_DROPS.store(0, Ordering::Relaxed);
-        LAST_REPORTED_UART_TX_DROPS.store(0, Ordering::Relaxed);
-        LAST_REPORTED_UART_TX_QUEUE_DROPS.store(0, Ordering::Relaxed);
+        tlsr8266_platform::runtime::reset_drop_deltas_for_test();
     }
 
     /// Creates a test Packet with default values
@@ -743,7 +495,7 @@ mod tests {
             expected_print(b"mesh queue full: rx +1 (total 1)\n")
         );
 
-        report_mesh_queue_drops();
+        tlsr8266_platform::runtime::main_loop_iteration();
         assert!(
             log_frames().is_empty(),
             "unchanged counters must not log again"
@@ -753,7 +505,7 @@ mod tests {
             !mesh_queues::submit_frame(frame),
             "still full, so one more drop"
         );
-        report_mesh_queue_drops();
+        tlsr8266_platform::runtime::main_loop_iteration();
 
         let frames = log_frames();
         assert_eq!(frames.len(), 1, "the new delta is logged");
@@ -776,6 +528,9 @@ mod tests {
     #[test]
     fn test_report_uart_tx_queue_drops_waits_for_headroom() {
         reset_log_capture();
+        // The platform slice reports every counter, so start from empty queues
+        // and zero marks: a leftover mesh drop would be a second frame here.
+        mesh_queues::reset_for_test();
         reset_test_globals();
 
         let msg = UartData {
@@ -788,7 +543,7 @@ mod tests {
         assert!(!uart_queues::enqueue_tx(&msg), "the TX channel is full");
         assert_eq!(uart_queues::dropped_tx(), 1);
 
-        report_uart_tx_queue_drops();
+        tlsr8266_platform::runtime::main_loop_iteration();
         assert_eq!(
             TX_CHANNEL.len(),
             uart_queues::TX_CAPACITY,
@@ -800,7 +555,7 @@ mod tests {
         for _ in 0..uart_queues::TX_CAPACITY / 2 {
             assert!(TX_CHANNEL.try_receive().is_ok());
         }
-        report_uart_tx_queue_drops();
+        tlsr8266_platform::runtime::main_loop_iteration();
 
         let frames = log_frames();
         assert_eq!(
@@ -809,7 +564,7 @@ mod tests {
             "the pending delta is reported once there is headroom"
         );
 
-        report_uart_tx_queue_drops();
+        tlsr8266_platform::runtime::main_loop_iteration();
         assert!(
             TX_CHANNEL.try_receive().is_err(),
             "an unchanged counter must not log again"
@@ -856,47 +611,51 @@ mod tests {
     // --- Tests for light_hw_timer_config ---
 
     #[test]
-    fn test_light_hw_timer_config_enables_timers() {
-        // This test verifies that light_hw_timer_config enables the TMR0/TMR1
-        // interrupts, programs both capture values and leaves TMR0 running.
+    fn test_light_hw_timer_config_enables_tmr1_only() {
+        // TMR1 is the product's timer, so this call enables it, programs its
+        // capture and leaves it running. TMR0 is the platform's time base and
+        // belongs to `runtime::platform_init`, so nothing here may touch it.
 
-        // Seed an unrelated irq-mask bit and TMR1 as already enabled, so the
-        // assertions below prove the read-modify-writes preserve other bits.
+        // Seed an unrelated irq-mask bit and TMR0 as already enabled, so the
+        // read-modify-writes are proved to preserve other bits.
         FakeMmio::reset();
         FakeMmio::set_reg32(0x640, FLD_IRQ::SYSTEM_TIMER.bits());
-        FakeMmio::set_reg8(0x620, FLD_TMR::TMR1_EN.bits() as u8);
+        FakeMmio::set_reg8(0x620, FLD_TMR::TMR0_EN.bits() as u8);
 
         // Execute
         light_hw_timer_config();
 
-        // Verify both timer interrupts are enabled and the seeded bit survives
+        // Verify the product's timer interrupt is enabled and the seeded bits
+        // survive, and that the reserved timer's mask bit was not claimed.
         let irq_mask = FakeMmio::reg32(0x640);
         assert!(
             irq_mask & FLD_IRQ::TMR1_EN.bits() != 0,
             "TMR1 interrupt must be enabled"
         );
-        assert!(
-            irq_mask & FLD_IRQ::TMR0_EN.bits() != 0,
-            "TMR0 interrupt must be enabled"
+        assert_eq!(
+            irq_mask & FLD_IRQ::TMR0_EN.bits(),
+            0,
+            "TMR0 is the platform's; the product must not enable its interrupt"
         );
         assert!(
             irq_mask & FLD_IRQ::SYSTEM_TIMER.bits() != 0,
             "pre-existing irq mask bits must be preserved"
         );
 
-        // Verify TMR1 capture (~120 Hz) and TMR0 tick/capture
+        // Verify the TMR1 capture (~120 Hz) and its tick reset
         assert_eq!(FakeMmio::reg32(0x628), CLOCK_SYS_CLOCK_1S / 120);
         assert_eq!(FakeMmio::reg32(0x630), 0);
-        assert_eq!(FakeMmio::reg32(0x624), CLOCK_SYS_CLOCK_1S);
+        assert_eq!(
+            FakeMmio::reg32(0x624),
+            0,
+            "TMR0's capture belongs to the platform runtime"
+        );
 
-        // Verify TMR0 is enabled and TMR1's enable bit was left alone
+        // Verify the reserved timer's enable bit was left alone: `tmr1_start`
+        // owns TMR1's enable, so configuration must not touch TMR0's.
         assert!(
             FakeMmio::reg8(0x620) & FLD_TMR::TMR0_EN.bits() as u8 != 0,
-            "TMR0 must be left running"
-        );
-        assert!(
-            FakeMmio::reg8(0x620) & FLD_TMR::TMR1_EN.bits() as u8 != 0,
-            "TMR1 enable must not be cleared"
+            "TMR0 enable must not be cleared"
         );
     }
 
@@ -1031,9 +790,12 @@ mod tests {
     fn test_light_init_default() {
         // Setup: the HAL host seams are process-wide singletons.
         reset_fakes();
-        // Seed the USB analog register with bit 4 set, so enabling the DP
-        // pull-up is observable as a clear.
+        // Seed the USB analog register with bit 4 set, so the platform's
+        // pull-up step is observable as a clear.
         FakeAnalog::set(0x00, 0xff);
+        // The real boot calls `runtime::platform_init` before `user_init`; it
+        // owns the USB DP pull-up and TMR0, so run it for the assertions below.
+        tlsr8266_platform::runtime::platform_init();
         // A sentinel interval proves the real calibration ran.
         BLE_SCAN_RESPONSE_INTERVAL_US.store(0x1234, Ordering::Relaxed);
 
@@ -1057,13 +819,13 @@ mod tests {
         assert_eq!(FakeAnalog::get(tlsr8266_pac::REGA_RF_PA_BIAS), 0x7c);
         assert_eq!(FakeAnalog::get(tlsr8266_pac::REGA_RF_OUTPUT_MATCH), 0x67);
         assert_eq!(FakeAnalog::get(tlsr8266_pac::REGA_RF_OUTPUT_POWER), 0x67);
-        // USB DP pull-up enabled.
+        // The platform's USB DP pull-up step cleared bit 4 on the analog plane.
         assert_eq!(
             FakeAnalog::get(0x00),
             0xef,
-            "enabling the USB DP pull-up must clear bit 4 of the USB analog register"
+            "the platform's USB DP pull-up must clear bit 4 of the USB analog register"
         );
-        // Both timers configured: TMR1 capture ~120 Hz, TMR0 tick.
+        // Both timers configured: TMR1 by the product, TMR0 by the platform.
         assert_eq!(FakeMmio::reg32(0x628), CLOCK_SYS_CLOCK_1S / 120);
         assert_eq!(FakeMmio::reg32(0x624), CLOCK_SYS_CLOCK_1S);
         assert!(
@@ -1095,18 +857,26 @@ mod tests {
     fn test_user_init() {
         // Reset the process-wide host seams and the reset subsystem.
         reset_fakes();
-        crate::factory_reset::reset_for_test();
+        tlsr8266_platform::factory_reset::reset_for_test();
         status_probe::reset();
-        // Seed the USB analog register (bit 4 = pull-up disabled) and the port C
-        // GPIO-function register, so the real `usb_dp_pullup_en` and
-        // `gpio_set_func` calls below are observable.
+        // Seed the USB analog register (bit 4 = pull-up disabled), so the
+        // platform's `usb_dp_pullup_en` step is observable as a clear.
         FakeAnalog::set(0x00, 0xff);
+        // The real boot runs `runtime::platform_init` before `user_init`; it owns
+        // the USB DP pull-up, TMR0 and the GPIO init that rewrites the port
+        // register, so it runs before the register is seeded below.
+        tlsr8266_platform::runtime::platform_init();
+        // The boot installs the identity and radio configuration before the
+        // radio starts; `user_init` then publishes the identity record.
+        tlsr8266_platform::install_config(FIRMWARE_IDENTITY, RADIO_CONFIG);
+        // Seed the port C GPIO-function register after the boot's GPIO init, so
+        // the product's `gpio_set_func` calls are observable.
         FakeMmio::set_reg8(REG_GPIO_PC_FUNC, 0xff);
         // The advertisement payload is built from these two, so seed both. The
         // MAC lives in flash: `rf_link_slave_init` loads it from there (and would
         // overwrite an in-RAM seed), so the NOR image is what matters.
         let mac = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
-        FakeFlash::write_slice(FLASH_ADR_MAC, &mac);
+        FakeFlash::write_slice(MAC_SECTOR, &mac);
         set_mac_id(mac);
         set_device_address(0x1234);
 
@@ -1118,7 +888,7 @@ mod tests {
 
         // 1. `check_ota_area_startup`: the blank staging area is already valid.
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_LIGHT_NEW_FW),
+            FakeFlash::erase_count(STAGING_SECTOR),
             0,
             "a blank OTA staging area is valid and must not be erased"
         );
@@ -1134,7 +904,7 @@ mod tests {
         assert_eq!(
             FakeAnalog::get(0x00),
             0xef,
-            "user_init must enable the USB DP pull-up"
+            "the boot leaves the platform's USB DP pull-up enabled"
         );
         assert_eq!(
             FakeMmio::reg32(0x628),
@@ -1180,9 +950,29 @@ mod tests {
                 .any(|write| write.addr == 0x408 | tlsr8266_pac::REG_BASE_ADDR),
             "rf_link_slave_init must install the mesh access code"
         );
+        // The platform published the retained MAC/version/CRC record from the
+        // loaded MAC and the installed identity.
+        assert_eq!(
+            FakeMmio::reg32(0x808004),
+            u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]),
+            "the identification record carries the first four MAC bytes"
+        );
+        assert_eq!(
+            FakeMmio::reg32(0x808008),
+            BUILD_VERSION,
+            "the identification record carries the build version"
+        );
+        let mut ident = [0u8; 8];
+        ident[..4].copy_from_slice(&mac[..4]);
+        ident[4..].copy_from_slice(&BUILD_VERSION.to_le_bytes());
+        assert_eq!(
+            FakeMmio::reg16(0x80800c),
+            mesh_protocol::crc::crc16(&ident),
+            "the identification record's CRC covers the eight identity bytes"
+        );
         // The boot path consulted the reset policy: step 1 is now programmed.
         assert_eq!(
-            flash_byte(FLASH_ADR_RESET_CNT),
+            flash_byte(RESET_COUNT_SECTOR),
             0xFE,
             "a blank sector must start the sequence at step 1"
         );
@@ -1242,13 +1032,17 @@ mod tests {
     }
 
     /// A boot that finds the factory-reset flag erases the configuration,
-    /// blinks the OTA LED and reboots — the `FactoryResetAndReboot` arm.
+    /// blinks the OTA LED and reboots.
+    ///
+    /// The platform owns the sequence now, so this product test asserts the
+    /// observable boot behaviour end to end: the mask, the erase, the product's
+    /// own 6x1 Hz indication and the reboot latch.
     #[test]
     fn test_user_init_factory_reset_erases_blinks_and_reboots() {
         reset_fakes();
-        crate::factory_reset::reset_for_test();
+        tlsr8266_platform::factory_reset::reset_for_test();
         // The previous five power cycles left the flag in the first slot.
-        FakeFlash::write_slice(FLASH_ADR_RESET_CNT, &[0x80]);
+        FakeFlash::write_slice(RESET_COUNT_SECTOR, &[0x80]);
         crate::light::reset_for_test();
 
         run_user_init();
@@ -1262,17 +1056,17 @@ mod tests {
         );
         // Every configuration sector is erased, the reset counter last.
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_PAIRING),
+            FakeFlash::erase_count(PAIRING_SECTOR),
             1,
             "the factory reset must erase the pairing sector"
         );
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_RESET_CNT),
+            FakeFlash::erase_count(RESET_COUNT_SECTOR),
             1,
             "the reset counter sector is erased too"
         );
         assert_eq!(
-            flash_byte(FLASH_ADR_RESET_CNT),
+            flash_byte(RESET_COUNT_SECTOR),
             0xFF,
             "the reset sector is left blank"
         );
@@ -1300,25 +1094,12 @@ mod tests {
         // cleared so a second tick does not save again.
         reset_test_globals();
         crate::light::reset_for_test();
-        crate::factory_reset::reset_for_test();
         reset_fakes();
 
-        // Put the factory-reset sequence in the middle of its five-step run: the
-        // only state in which `check_timing_step` has an observable effect. Step
-        // 3 is on the card (0xF8), so the public boot path advances it to step 4
-        // (0xF0) and arms step 4's 3 s minimum window
-        // (`POWER_CYCLE_TIMING[3].0`). Step 1 is not used instead because steps
-        // 1-3 have no timing bit and so no write to observe.
-        FakeFlash::write_slice(FLASH_ADR_RESET_CNT + 2, &[0xF8]);
-        assert_eq!(
-            crate::factory_reset::handle_boot_sequence(),
-            crate::factory_reset::ResetAction::None
-        );
-        assert_eq!(
-            flash_byte(FLASH_ADR_RESET_CNT + 2),
-            0xF0,
-            "the boot must advance the sequence to step 4"
-        );
+        // The factory-reset timing check is the platform's now:
+        // `tlsr8266_platform::runtime::main_loop_iteration` services it and
+        // `main_loop_iteration_services_the_factory_reset_timing_window` pins
+        // that. This tick is the lamp's own work only.
 
         // Seed a pending luminance save: a colour transition stamps
         // `last_transition_time`.
@@ -1345,24 +1126,13 @@ mod tests {
         // Execute - light_user_func calls:
         // 1. flash_store.check_light_state_save();
         // 2. light_auth_check(); (which checks global state)
-        // 3. factory_reset::check_timing_step(); — the seeded sequence above
-        //    makes it write the step-4 timing bit, asserted below;
-        // 4. mesh_pair_proc_effect();
+        // 3. mesh_pair_proc_effect();
         let mut flash_store = LightFlashStore::default();
         light_user_func(&mut flash_store);
 
-        // The tick polled `factory_reset::check_timing_step`, whose 3 s minimum
-        // window has elapsed: the step-4 timing bit lands in flash (0xF0 ->
-        // 0xD0). Deleting step 3 of `light_user_func` leaves the byte at 0xF0.
-        assert_eq!(
-            flash_byte(FLASH_ADR_RESET_CNT + 2),
-            0xD0,
-            "the tick must run factory_reset::check_timing_step"
-        );
-
-        // Verify the save path ran, and the other three steps of the tick ran.
+        // Verify the save path ran, and the other two steps of the tick ran.
         let mut saved = [0u8; 7];
-        FakeFlash::read_slice(0, &mut saved);
+        FakeFlash::read_slice(LUMINANCE_SECTOR, &mut saved);
         assert_eq!(saved[0], 0xA5, "the saved luminance entry is valid");
         assert_eq!(
             u16::from_le_bytes([saved[1], saved[2]]),
@@ -1396,7 +1166,7 @@ mod tests {
         // that was not cleared.
         light_user_func(&mut flash_store);
         let mut after = [0u8; 14];
-        FakeFlash::read_slice(0, &mut after);
+        FakeFlash::read_slice(LUMINANCE_SECTOR, &mut after);
         assert_eq!(&after[..7], &saved, "the first entry is unchanged");
         assert_eq!(&after[7..], &[0xFF; 7], "no second entry was programmed");
         assert_eq!(
@@ -1416,7 +1186,7 @@ mod tests {
     fn test_main_loop_structure() {
         reset_test_globals();
         crate::light::reset_for_test();
-        crate::factory_reset::reset_for_test();
+        tlsr8266_platform::factory_reset::reset_for_test();
         reset_fakes();
 
         // Seed a pending luminance save: a colour transition stamps
@@ -1439,7 +1209,7 @@ mod tests {
 
         // The light tick saved the luminance entry.
         let mut saved = [0u8; 7];
-        FakeFlash::read_slice(0, &mut saved);
+        FakeFlash::read_slice(LUMINANCE_SECTOR, &mut saved);
         assert_eq!(saved[0], 0xA5, "the tick's save path ran");
         // The radio service reached the platform's pairing service: the expired
         // window was settled.
@@ -1498,9 +1268,7 @@ mod tests {
     /// too, or the first `main_loop` tick would report an earlier test's drops.
     fn reset_log_capture() {
         reset_for_test();
-        LAST_REPORTED_UART_RX_DROPS.store(0, Ordering::Relaxed);
-        LAST_REPORTED_UART_TX_DROPS.store(0, Ordering::Relaxed);
-        LAST_REPORTED_UART_TX_QUEUE_DROPS.store(0, Ordering::Relaxed);
+        tlsr8266_platform::runtime::reset_drop_deltas_for_test();
         FakeMmio::reset();
         FakeAnalog::reset();
         FakeFlash::reset();
@@ -1509,9 +1277,9 @@ mod tests {
     /// Seed the panic-info sector with the layout `write_panic_bytes` produces:
     /// valid flag at `+0`, `len` at `+1`, `body` at `+3`.
     fn seed_panic_info(body: &[u8], len: u16) {
-        FakeFlash::write_slice(FLASH_ADR_PANIC_INFO, &[PANIC_VALID_FLAG]);
-        FakeFlash::write_slice(FLASH_ADR_PANIC_INFO + 1, &len.to_le_bytes());
-        FakeFlash::write_slice(FLASH_ADR_PANIC_INFO + 3, body);
+        FakeFlash::write_slice(PANIC_SECTOR, &[PANIC_VALID_FLAG]);
+        FakeFlash::write_slice(PANIC_SECTOR + 1, &len.to_le_bytes());
+        FakeFlash::write_slice(PANIC_SECTOR + 3, body);
     }
 
     /// Restores the host default (the in-memory NOR device) even if the owning
@@ -1575,7 +1343,7 @@ mod tests {
         assert_uart_print(b"[PANIC] sentinel=0xe1 breadcrumb=255 msg=panic body\n");
         // `report_panic_info()` owns erasing the sector, not the boot report.
         assert_eq!(
-            FakeFlash::erase_count(FLASH_ADR_PANIC_INFO),
+            FakeFlash::erase_count(PANIC_SECTOR),
             0,
             "the boot report must leave the panic sector intact"
         );
@@ -1667,7 +1435,7 @@ mod tests {
     fn test_log_boot_reset_reason_panic_invalid_flag() {
         reset_log_capture();
 
-        FakeFlash::write_slice(FLASH_ADR_PANIC_INFO, &[PANIC_VALID_FLAG ^ 0xFF]);
+        FakeFlash::write_slice(PANIC_SECTOR, &[PANIC_VALID_FLAG ^ 0xFF]);
 
         log_boot_reset_reason(BootResetReason::Panic {
             breadcrumb: CRUMB_MAIN_LOOP,
@@ -1729,52 +1497,5 @@ mod tests {
         assert!(!expected.windows(3).any(|w| w == [0xEF, 0xBF, 0xBD]));
         assert!(!expected.contains(&0xC3));
         assert_eq!(&expected[expected.len() - 5..], b"a...\n");
-    }
-
-    #[test]
-    fn test_report_panic_info_no_valid_flag() {
-        reset_for_test();
-        // A blank sector reads 0xFF, which is not a valid panic flag.
-        FakeFlash::reset();
-
-        // Run the report (should return early)
-        block_on(report_panic_info());
-
-        // Nothing was reported, so the sector must not be cleared.
-        assert_eq!(FakeFlash::erase_count(FLASH_ADR_PANIC_INFO), 0);
-    }
-
-    #[test]
-    fn test_report_panic_info_with_valid_data() {
-        reset_for_test();
-
-        let test_message = b"Test panic message";
-        let message_len = test_message.len() as u16;
-        seed_panic_info(test_message, message_len);
-
-        block_on(report_panic_info());
-
-        // Three messages are queued for the mesh (two data chunks and one empty
-        // terminator), each carrying one 10-byte panic fragment.
-        let queued = mesh_queues::MESH_TX_QUEUE.lock();
-        assert_eq!(queued.len(), 3, "two data chunks plus the terminator");
-        let first = &queued[0].pkt.att_write().value.val;
-        assert_eq!(first[0] & 0x3f, LGT_PANIC_MSG);
-        assert_eq!(&first[3..13], &test_message[..10]);
-        let second = &queued[1].pkt.att_write().value.val;
-        assert_eq!(
-            &second[3..3 + (test_message.len() - 10)],
-            &test_message[10..]
-        );
-        let terminator = &queued[2].pkt.att_write().value.val;
-        assert_eq!(terminator[0] & 0x3f, LGT_PANIC_MSG);
-        assert_eq!(&terminator[3..13], &[0u8; 10]);
-        drop(queued);
-
-        // The report ends by erasing the sector, so the flag is back to blank.
-        assert_eq!(FakeFlash::erase_count(FLASH_ADR_PANIC_INFO), 1);
-        let mut flag = [0u8; 1];
-        FakeFlash::read_slice(FLASH_ADR_PANIC_INFO, &mut flag);
-        assert_eq!(flag[0], 0xFF, "the panic sector is cleared after reporting");
     }
 }

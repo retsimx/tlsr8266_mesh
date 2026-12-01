@@ -24,12 +24,10 @@ use embassy_time::{Duration, Timer};
 use crate::ble::connection::{BLE_PERIPHERAL_LINK_STATE, SLAVE_CONNECTED_TICK};
 use crate::ble::flash_config::SYS_CHN_LISTEN;
 use crate::coex::{FrameIngressTag, RadioCoexistence, RadioFrame};
-use crate::config::radio_config;
 use crate::irq::mesh::MESH_LISTEN_INTERVAL_US;
 use crate::rf::tables::{TBL_AGC, TBL_RF_INI, TBL_RF_POWER};
 use crate::types::{LightRxBuff, RfOperationState, LIGHT_RX_BUFF_COUNT};
 use mesh_protocol::const_assert;
-use mesh_protocol::crc::crc16;
 use mesh_protocol::packet_types::{
     AdvPrivate, AdvRspPrivate, Packet, PacketAttErrRsp, PacketAttRawValue, PacketCtrlUnknown,
     PacketL2capHead, PacketLlInit, RfPacketAdvIndModuleT,
@@ -43,28 +41,19 @@ use tlsr8266_hal::mcu::random::rand;
 use tlsr8266_pac::BIT;
 use tlsr8266_pac::{
     read_reg_irq_mask, read_reg_rf_mode, read_reg_system_tick, read_reg_system_tick_mode,
-    write_reg16, write_reg32, write_reg_dma2_addr, write_reg_dma2_ctrl, write_reg_dma3_addr,
-    write_reg_dma_chn_irq_msk, write_reg_irq_mask, write_reg_irq_src,
-    write_reg_pll_rx_fine_div_tune, write_reg_rf_access_code, write_reg_rf_channel,
-    write_reg_rf_crc, write_reg_rf_event_clear, write_reg_rf_irq_mask, write_reg_rf_irq_status,
-    write_reg_rf_mode, write_reg_rf_mode_control, write_reg_rf_sched_tick, write_reg_rf_sn,
-    write_reg_rf_sys_timer_config, write_reg_rf_timing_config, write_reg_rf_tx_wail_settle_time_lo,
-    write_reg_rf_txrx_state, write_reg_system_tick_irq, write_reg_system_tick_mode,
-    FLD_RF_IRQ_MASK, FLD_RF_RX_MODE, REGA_RF_OUTPUT_MATCH, REGA_RF_OUTPUT_POWER, REGA_RF_PA_BIAS,
-    REGA_RF_PA_GAIN, REGA_RF_TX_POWER, REGA_SAR_ADC_PWR,
+    write_reg_dma2_addr, write_reg_dma2_ctrl, write_reg_dma3_addr, write_reg_dma_chn_irq_msk,
+    write_reg_irq_mask, write_reg_irq_src, write_reg_pll_rx_fine_div_tune,
+    write_reg_rf_access_code, write_reg_rf_channel, write_reg_rf_crc, write_reg_rf_event_clear,
+    write_reg_rf_irq_mask, write_reg_rf_irq_status, write_reg_rf_mode, write_reg_rf_mode_control,
+    write_reg_rf_sched_tick, write_reg_rf_sn, write_reg_rf_sys_timer_config,
+    write_reg_rf_timing_config, write_reg_rf_tx_wail_settle_time_lo, write_reg_rf_txrx_state,
+    write_reg_system_tick_irq, write_reg_system_tick_mode, FLD_RF_IRQ_MASK, FLD_RF_RX_MODE,
+    REGA_RF_OUTPUT_MATCH, REGA_RF_OUTPUT_POWER, REGA_RF_PA_BIAS, REGA_RF_PA_GAIN, REGA_RF_TX_POWER,
+    REGA_SAR_ADC_PWR,
 };
 use tlsr8266_pac::{rega_deepsleep_flag, write_reg_rf_rx_gain_agc, write_reg_rf_rx_mode};
 
 const RF_TRX_OFF: u8 = 0x45;
-
-// Firmware SRAM scratch offsets inside `__RAM_START_ADDR = 0x808000`, written by
-// `rf_link_slave_init` and read back by the host tooling. These are RAM
-// addresses, not PAC MMIO registers: they already carry the `REG_BASE_ADDR`
-// bit, so the `write_reg*` accessors' base OR is a no-op for them. They stay
-// local to this module.
-const SRAM_IDENT_MAC: u32 = 0x808004;
-const SRAM_IDENT_VERSION: u32 = 0x808008;
-const SRAM_IDENT_CRC: u32 = 0x80800c;
 
 /// Private advertising data structure used in BLE advertisements.
 /// Contains manufacturer ID, mesh product UUID, and MAC address for device identification.
@@ -308,13 +297,14 @@ fn rf_init_table(is_16mhz: bool) -> &'static [TBLCMDSET] {
  * RF_TP_BASE and RF_TP_GAIN parameters which control output power level.
  *
  * @param enable - Whether to enable the RF module (true) or power it off (false)
+ * @param rf_cal_sector - Flash sector holding the factory RF power calibration
+ *   values. The caller supplies it from the platform's flash map; the radio
+ *   never names a flash address itself.
  * @return The deepsleep flag value for recovery information (0x40 bit indicates sleep state)
  */
 #[coverage(off)]
-pub fn rf_drv_init(enable: bool) -> u8 {
+pub fn rf_drv_init(enable: bool, rf_cal_sector: u32) -> u8 {
     let result = analog_read(rega_deepsleep_flag) & 0x40;
-    // Snapshot the configuration before entering the critical section.
-    let cfg = radio_config();
 
     critical_section::with(|_| {
         if enable {
@@ -335,9 +325,10 @@ pub fn rf_drv_init(enable: bool) -> u8 {
             // Erased defaults: a failed read leaves no calibration values to apply,
             // rather than a zeroed (and plausible) set read from a dead bus.
             let mut power_settings = [0xFFu8; 0x13];
-            // The MAC sector is guaranteed to be aligned to FLASH_SECTOR_SIZE
+            // The calibration sector is 4 KiB aligned, and the first 0x13 bytes
+            // are the factory power values.
             let _ = flash_read_page(
-                cfg.flash_adr_mac,
+                rf_cal_sector,
                 power_settings.len() as u32,
                 power_settings.as_mut_ptr(),
             );
@@ -602,8 +593,10 @@ fn rf_link_slave_set_adv(adv_data_ptr: &[u8]) {
  * 5. Setting up the pairing configuration from flash or creating a new one
  * 6. Loading encryption keys for secure communication
  * 7. Configuring advertisement packets with the device's MAC address
- * 8. Retrieving mesh group addresses and initializing the mesh node
- * 9. Writing device identification information to system memory
+ *
+ * The MAC/version/CRC identification record is not written here: the platform
+ * owns the firmware identity and publishes that record through the HAL after
+ * the MAC is retrieved.
  *
  * This function must be called during device startup to enable BLE
  * communication and mesh networking capabilities.
@@ -611,10 +604,6 @@ fn rf_link_slave_set_adv(adv_data_ptr: &[u8]) {
  * @param interval - Base interval value for BLE timing operations
  */
 pub fn rf_link_slave_init<C: RadioCoexistence>(interval: u32) {
-    // One snapshot for the whole init path; the struct is `Copy`, so no
-    // configuration lock is held while the radio is set up.
-    let cfg = radio_config();
-
     // Initialize the basic MCU link layer functionality
     blc_ll_init_basic_mcu();
 
@@ -654,29 +643,6 @@ pub fn rf_link_slave_init<C: RadioCoexistence>(interval: u32) {
 
     // Enable advertising
     BLE_PERIPHERAL_ADVERTISING_ENABLED.set(true);
-
-    // Write device identification info to system memory
-    // This includes MAC address, firmware version, and data integrity check
-    let mac_as_u32 = u32::from_le_bytes([
-        identity.mac[0],
-        identity.mac[1],
-        identity.mac[2],
-        identity.mac[3],
-    ]);
-    let build_version = cfg.build_version;
-    write_reg32(SRAM_IDENT_MAC, mac_as_u32);
-    write_reg32(SRAM_IDENT_VERSION, build_version);
-    let crc_data = [
-        (mac_as_u32 & 0xFF) as u8,
-        ((mac_as_u32 >> 8) & 0xFF) as u8,
-        ((mac_as_u32 >> 16) & 0xFF) as u8,
-        ((mac_as_u32 >> 24) & 0xFF) as u8,
-        (build_version & 0xFF) as u8,
-        ((build_version >> 8) & 0xFF) as u8,
-        ((build_version >> 16) & 0xFF) as u8,
-        ((build_version >> 24) & 0xFF) as u8,
-    ];
-    write_reg16(SRAM_IDENT_CRC, crc16(&crc_data));
 }
 
 /**
@@ -1007,7 +973,6 @@ mod tests {
     ));
 
     use crate::ble::connection::SLAVE_LINK_INTERVAL;
-    use crate::config::set_radio_config;
     use crate::rf::tables::{TBL_AGC, TBL_RF_INI};
     use mesh_protocol::packet_types::{PacketAttWrite, PacketL2capHead, RfPacketAdvIndModuleT};
     use tlsr8266_hal::common::sync::SimplifyLS;
@@ -1029,6 +994,12 @@ mod tests {
         tlsr8266_hal::mcu::crypto::fake_crypto::reset();
         FakeFlash::reset();
     }
+
+    /// A flash sector the tests hand to `rf_drv_init` as the calibration sector.
+    ///
+    /// Deliberately not the shipped MAC sector: the radio must read whatever the
+    /// caller supplies, never a baked-in address.
+    const TEST_RF_CAL_SECTOR: u32 = 0x7C000;
 
     /// Sequence number the packets under test carry, so they are not duplicates.
     const NEW_SNO: [u8; 3] = [1, 2, 3];
@@ -1684,7 +1655,7 @@ mod tests {
         RF_TP_GAIN.set(initial_gain);
 
         // Call with enable=true - should initialize the driver
-        let result = rf_drv_init(true);
+        let result = rf_drv_init(true, TEST_RF_CAL_SECTOR);
 
         // Verify table initialization was loaded (observable as its writes)
         assert_rf_init_table_applied();
@@ -1715,7 +1686,7 @@ mod tests {
         // Erased flash: no power calibration, so RF_TP_BASE / RF_TP_GAIN are
         // left alone.
 
-        let result = rf_drv_init(true);
+        let result = rf_drv_init(true, TEST_RF_CAL_SECTOR);
 
         // The detected crystal reaches the table selection: the 16MHz-only
         // analog command at 0x99 (TCMD_WAREG, dat 0x31) must have run.
@@ -1737,7 +1708,7 @@ mod tests {
         FakeAnalog::set(6, ANA_UNWRITTEN);
 
         // Call with enable=false - should power off the RF driver
-        let result = rf_drv_init(false);
+        let result = rf_drv_init(false, TEST_RF_CAL_SECTOR);
 
         // Verify that the SAR ADC was powered off
         assert_eq!(FakeAnalog::get(6), 0, "SAR ADC power must be cleared");
@@ -1791,20 +1762,19 @@ mod tests {
     #[test]
     fn test_rf_drv_init_with_power_settings() {
         reset_host_fakes();
-        let cfg = radio_config();
         // Seed the deepsleep flag the driver reports back
         FakeAnalog::set(rega_deepsleep_flag, 0x40);
 
         // Seed custom power calibration values at offsets 0x11 and 0x12 of the
-        // MAC sector.
-        FakeFlash::write_slice(cfg.flash_adr_mac + 0x11, &[0x25, 0x10]);
+        // sector the caller supplies as the calibration sector.
+        FakeFlash::write_slice(TEST_RF_CAL_SECTOR + 0x11, &[0x25, 0x10]);
 
         // Reset the global variables to ensure they're modified by the function
         RF_TP_BASE.set(0);
         RF_TP_GAIN.set(0);
 
         // Call with enable=true - should initialize the driver
-        let result = rf_drv_init(true);
+        let result = rf_drv_init(true, TEST_RF_CAL_SECTOR);
 
         // Verify that RF_TP_BASE and RF_TP_GAIN were updated with the values from flash
         assert_eq!(RF_TP_BASE.get(), 0x25); // Should be set directly from power_settings[0x11]
@@ -1836,7 +1806,7 @@ mod tests {
         RF_TP_GAIN.set(initial_gain);
 
         // Call with enable=true - should initialize the driver
-        let result = rf_drv_init(true);
+        let result = rf_drv_init(true, TEST_RF_CAL_SECTOR);
 
         // When power_settings contains 0xFF (default), the values should remain unchanged
         assert_eq!(RF_TP_BASE.get(), initial_base);
@@ -1851,21 +1821,20 @@ mod tests {
     #[test]
     fn test_rf_drv_init_disabled() {
         reset_host_fakes();
-        let cfg = radio_config();
         // Seed the deepsleep flag and the SAR ADC power register
         FakeAnalog::set(rega_deepsleep_flag, 0x40);
         FakeAnalog::set(6, ANA_UNWRITTEN);
 
         // Seed valid calibration values: if the disabled path read flash they
         // would be applied, so unchanged globals prove the read never happened.
-        FakeFlash::write_slice(cfg.flash_adr_mac + 0x11, &[0x30, 0x05]);
+        FakeFlash::write_slice(TEST_RF_CAL_SECTOR + 0x11, &[0x30, 0x05]);
         let initial_base = 0x22;
         let initial_gain = 0x33;
         RF_TP_BASE.set(initial_base);
         RF_TP_GAIN.set(initial_gain);
 
         // Call with enable=false - should power off the RF driver
-        let result = rf_drv_init(false);
+        let result = rf_drv_init(false, TEST_RF_CAL_SECTOR);
 
         // Verify that the SAR ADC was powered off
         assert_eq!(FakeAnalog::get(6), 0, "SAR ADC power must be cleared");
@@ -1881,19 +1850,18 @@ mod tests {
     #[test]
     fn test_rf_drv_init_with_partial_power_settings() {
         reset_host_fakes();
-        let cfg = radio_config();
         // Seed the deepsleep flag the driver reports back
         FakeAnalog::set(rega_deepsleep_flag, 0x40);
 
         // Only the first calibration byte is set; the second stays 0xFF.
-        FakeFlash::write_slice(cfg.flash_adr_mac + 0x11, &[0x29]);
+        FakeFlash::write_slice(TEST_RF_CAL_SECTOR + 0x11, &[0x29]);
 
         // Reset the global variables to ensure they're modified by the function
         RF_TP_BASE.set(0);
         RF_TP_GAIN.set(0);
 
         // Call with enable=true - should initialize the driver
-        let result = rf_drv_init(true);
+        let result = rf_drv_init(true, TEST_RF_CAL_SECTOR);
 
         // Verify that RF_TP_BASE was updated with the value from flash
         assert_eq!(RF_TP_BASE.get(), 0x29);
@@ -2124,7 +2092,6 @@ mod tests {
     fn test_rf_link_slave_init_normal_initialization() {
         reset_host_fakes();
         crate::facade::reset_radio_state_for_test();
-        let cfg = radio_config();
 
         // Arrange - the platform supplies one identity snapshot.
         let test_interval = 2000;
@@ -2132,29 +2099,8 @@ mod tests {
         // Seed the system tick the connection deadline is based on.
         write_reg_system_tick(0xAABBCCDD);
 
-        let expected_mac_u32 = 0x44332211u32; // From the identity MAC [0x11, 0x22, 0x33, 0x44]
-        let crc_data = [
-            0x11,
-            0x22,
-            0x33,
-            0x44,
-            (cfg.build_version & 0xFF) as u8,
-            ((cfg.build_version >> 8) & 0xFF) as u8,
-            ((cfg.build_version >> 16) & 0xFF) as u8,
-            ((cfg.build_version >> 24) & 0xFF) as u8,
-        ];
-        let expected_crc = crc16(&crc_data);
-
         // Act
         rf_link_slave_init::<crate::coex::TestRadioCoexistence>(test_interval);
-
-        // The radio never writes the address/MAC flash log any more.
-        let mut written_mac = [0u8; 6];
-        FakeFlash::read_slice(cfg.flash_adr_mac, &mut written_mac);
-        assert_eq!(
-            written_mac, [0xFF; 6],
-            "the radio must not generate or persist a MAC"
-        );
 
         // `blc_ll_init_basic_mcu` ran for real.
         assert_eq!(FakeMmio::reg16(REG_RF_TIMING_CONFIG), 0xc00);
@@ -2176,38 +2122,14 @@ mod tests {
             "the access code must be the one pairing derived"
         );
 
-        assert_eq!(register_writes(0x808004), vec![expected_mac_u32]);
-        assert_eq!(register_writes(0x808008), vec![cfg.build_version]);
-        assert_eq!(register_writes(0x80800c), vec![expected_crc as u32]);
+        // The platform owns the SRAM identification record now, so the radio
+        // writes none of its three words.
+        assert!(register_writes(0x808004).is_empty());
+        assert!(register_writes(0x808008).is_empty());
+        assert!(register_writes(0x80800c).is_empty());
 
         // Verify advertising is enabled
         assert!(BLE_PERIPHERAL_ADVERTISING_ENABLED.get());
-    }
-
-    /// The version word at `0x808008` and the CRC over it must come from the
-    /// injected `RadioConfig`, not from a compile-time constant.
-    #[test]
-    fn test_rf_link_slave_init_uses_injected_build_version() {
-        reset_host_fakes();
-        crate::facade::reset_radio_state_for_test();
-
-        let original = radio_config();
-        let mut injected = original;
-        injected.build_version = 0x1234_5678;
-        set_radio_config(injected);
-
-        write_reg_system_tick(0xAABBCCDD);
-
-        rf_link_slave_init::<crate::coex::TestRadioCoexistence>(2000);
-
-        // Restore before asserting so a failure cannot leak the injected value
-        // into the next test of this single-threaded suite.
-        set_radio_config(original);
-
-        let expected_crc = crc16(&[0x11, 0x22, 0x33, 0x44, 0x78, 0x56, 0x34, 0x12]);
-        assert_eq!(register_writes(0x808004), vec![0x44332211]);
-        assert_eq!(register_writes(0x808008), vec![0x1234_5678]);
-        assert_eq!(register_writes(0x80800c), vec![expected_crc as u32]);
     }
 
     // Proof slice for the RF RX ack helper: the real accessor body runs and
@@ -2242,7 +2164,7 @@ mod tests {
     }
 
     #[test]
-    fn test_advertising_and_sram_identity_fixture_lock() {
+    fn test_advertising_fixture_lock() {
         let mut fixture = parse_fixture(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../tests/fixtures/ota_flash_adv_compat.txt"
@@ -2366,19 +2288,5 @@ mod tests {
         }
 
         drop(pkt);
-
-        assert_eq!(fixture.u32("sram.ident.mac_addr").unwrap(), 0x808004);
-        assert_eq!(fixture.u32("sram.ident.version_addr").unwrap(), 0x808008);
-        assert_eq!(fixture.u32("sram.ident.crc_addr").unwrap(), 0x80800c);
-        assert_eq!(fixture.u32("sram.ident.mac_u32").unwrap(), 44332211);
-        assert_eq!(fixture.u32("sram.ident.version_u32").unwrap(), 12345678);
-        assert_eq!(fixture.u16("sram.ident.golden_crc").unwrap(), 0x7819);
-
-        let golden = fixture.bytes("sram.ident.golden_crc_input").unwrap();
-        assert_eq!(crc16(golden.as_slice()), 0x7819);
-
-        assert_eq!(SRAM_IDENT_MAC, 0x808004);
-        assert_eq!(SRAM_IDENT_VERSION, 0x808008);
-        assert_eq!(SRAM_IDENT_CRC, 0x80800c);
     }
 }

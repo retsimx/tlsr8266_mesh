@@ -60,7 +60,7 @@ flash.region.02.start = 0x40000
 flash.region.02.end = 0x60000
 flash.region.02.sectors = 32
 flash.region.02.owner = ota_controller
-flash.region.02.reset_policy = preserve
+flash.region.02.reset_policy = special
 
 flash.region.03.name = reserved_gap
 flash.region.03.start = 0x60000
@@ -102,7 +102,7 @@ flash.region.08.start = 0x7a000
 flash.region.08.end = 0x7b000
 flash.region.08.sectors = 1
 flash.region.08.owner = platform_special
-flash.region.08.reset_policy = reset_erase_last
+flash.region.08.reset_policy = special
 
 flash.region.09.name = panic
 flash.region.09.start = 0x7b000

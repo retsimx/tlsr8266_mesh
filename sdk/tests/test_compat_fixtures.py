@@ -143,9 +143,10 @@ class DomainFixtureStructuralTests(unittest.TestCase):
 
         cursor = 0
         total_sectors = 0
-        erased_regions = []
+        special_regions = []
         for index in range(region_count):
             prefix = f"flash.region.{index:02d}"
+            name = ota[f"{prefix}.name"]
             start = as_int(ota, f"{prefix}.start")
             end = as_int(ota, f"{prefix}.end")
             sectors = as_int(ota, f"{prefix}.sectors", 0xFF)
@@ -156,12 +157,26 @@ class DomainFixtureStructuralTests(unittest.TestCase):
             self.assertEqual(sectors, (end - start) // sector_size)
             cursor = end
             total_sectors += sectors
-            if policy == "reset_erase_last":
-                erased_regions.append(start)
+            if policy == "special":
+                special_regions.append((name, start))
 
         self.assertEqual(cursor, total_size)
         self.assertEqual(total_sectors, total_size // sector_size)
-        self.assertEqual(erased_regions, [as_int(ota, "flash.reset_erase_last_addr")])
+
+        # `special` means "ordinary factory reset does not erase this sector".
+        # Exactly two regions are special — the OTA staging area and the
+        # reset-count sector — so a third region quietly marked `special` fails
+        # this contract instead of passing silently. The reset-count start is
+        # the pinned erase-last address, and the behaviour key still says the
+        # sector is erased last.
+        self.assertEqual(
+            special_regions,
+            [
+                ("ota_staging", 0x40000),
+                ("reset_count", as_int(ota, "flash.reset_erase_last_addr")),
+            ],
+        )
+        self.assertEqual(ota["factory_reset.reset_count_erased_last"], "true")
 
     def test_no_forbidden_implementation_names_in_txt_fixtures(self):
         forbidden = (

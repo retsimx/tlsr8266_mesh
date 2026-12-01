@@ -168,13 +168,14 @@ probe-tlsr --elf _build/lightblemesh trap irq_handler --timeout-ms 5000
 
 ### Stack Watermark
 
-The startup code fills free SRAM with `0xffffffff` (the `.Lfill_free_sram` loop in `rust/src/startup.rs`, a code label — not an address to read); the main stack grows down from the top of RAM at `0x80c000`, so the deepest word that is no longer `0xffffffff` is the watermark. The bottom of that free region is `_end_bss_`, read from the ELF's symbol table:
+The startup code fills free SRAM with `0xffffffff` (the `.Lfill_free_sram` loop in the HAL's `rt` module, `rust/crates/tlsr8266-hal/src/rt/mod.rs`, a code label — not an address to read); the main stack grows down from the top of RAM at `0x80c000`, so the deepest word that is no longer `0xffffffff` is the watermark. The bottom of that free region is `_end_bss_`, read from the ELF's symbol table:
 
 ```bash
 # Peak stack use since boot. Startup fills free SRAM with 0xffffffff
-# (the .Lfill_free_sram loop in rust/src/startup.rs); the main stack grows
-# down from the top of RAM (0x80c000), so the deepest word that is no longer
-# 0xffffffff is the watermark. `_end_bss_` is the bottom of that free region.
+# (the .Lfill_free_sram loop in rust/crates/tlsr8266-hal/src/rt/mod.rs);
+# the main stack grows down from the top of RAM (0x80c000), so the deepest
+# word that is no longer 0xffffffff is the watermark. `_end_bss_` is the
+# bottom of that free region.
 ELF=_build/lightblemesh
 END_BSS=0x$(${LLVM_NM:-llvm-nm} "$ELF" | awk '$3=="_end_bss_"{print $1}')
 probe-tlsr read "$END_BSS" $((0x80C000 - END_BSS)) --json |

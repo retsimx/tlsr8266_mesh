@@ -22,7 +22,7 @@ The firmware builds entirely with LLVM: a forked ARM backend lowers whole-progra
 
 2. **Link and optimize whole-program IR**: `llvm-link` merges all selected `.ll` modules into a single bitcode module (`merged.bc`), and `opt` runs the project optimization pipeline (`OPT_PASSES`, inline threshold `50`) to produce `merged_opt.bc`.
 
-3. **Emit a TC32 object**: A patched `llc` from our LLVM fork (`-march=thumb -mcpu=arm9 -mattr=+soft-float,-v6,+tc32`) lowers `merged_opt.bc` directly to an ELF object (`merged.o`) with `--filetype=obj --function-sections --data-sections`. The `+tc32` subtarget feature applies the top-nibble permutation at instruction-encode time; the assembler text layer is standard ARM Thumb-1 and needs no post-processing. The startup code (`reset` vectors and IRQ entry) is Rust `global_asm!` in `rust/src/startup.rs`, so it is part of the same module; `RUSTFLAGS` also carries `-C target-feature=+tc32` so the per-CGU target attributes that accompany rustc's file-scope asm include the feature (otherwise `llc` would assemble those asm blocks with its own attribute-derived subtarget and skip the permutation). The five TC32-only status/IRQ instructions are written as pre-encoded `.short` values in that asm because rustc's embedded LLVM validates `global_asm!` but does not know them. The forked LLVM is available at: https://github.com/retsimx/llvm-project (see [LLVM build instructions](#llvm) below).
+3. **Emit a TC32 object**: A patched `llc` from our LLVM fork (`-march=thumb -mcpu=arm9 -mattr=+soft-float,-v6,+tc32`) lowers `merged_opt.bc` directly to an ELF object (`merged.o`) with `--filetype=obj --function-sections --data-sections`. The `+tc32` subtarget feature applies the top-nibble permutation at instruction-encode time; the assembler text layer is standard ARM Thumb-1 and needs no post-processing. The startup code (`reset` vectors and IRQ entry) is Rust `global_asm!` in `tlsr8266-hal`'s `rt` module (`rust/crates/tlsr8266-hal/src/rt/mod.rs`), so it is part of the same module; `RUSTFLAGS` also carries `-C target-feature=+tc32` so the per-CGU target attributes that accompany rustc's file-scope asm include the feature (otherwise `llc` would assemble those asm blocks with its own attribute-derived subtarget and skip the permutation). The five TC32-only status/IRQ instructions are written as pre-encoded `.short` values in that asm because rustc's embedded LLVM validates `global_asm!` but does not know them. The forked LLVM is available at: https://github.com/retsimx/llvm-project (see [LLVM build instructions](#llvm) below).
 
 4. **Link and convert**: `ld.lld --tc32 --gc-sections -T ./sdk/boot.link --defsym=BUILD_VERSION=<n>` links `merged.o` into `_build/lightblemesh`, and `llvm-objcopy -O binary` produces `_build/lightblemesh.bin`. The `--tc32` flag teaches the linker to encode `bl` relocations in TC32 form; `--defsym=BUILD_VERSION` injects the single-sourced version word (`rust/src/version.rs`) into the vector table at link time. No C runtime archive is linked; Rust's `compiler_builtins` supplies the helpers emitted by the backend.
 
@@ -120,13 +120,15 @@ their own implementations through the same functions.
 | `reset_for_test` | `tlsr8266_platform::uart` | Clear the platform UART transport: TX/RX queue contents, latches, flags and drop counters. |
 | `queues::reset_for_test` | `tlsr8266_platform::mesh::queues` | Clear the mesh RX/TX queues and their drop counters. |
 
-The boot-time configuration seam is `tlsr8266_platform::set_radio_config(cfg)`:
-it installs the radio configuration and derives the rest of the boot state from
-it — the pairing credentials and the platform-owned GATT identity (device name,
-manufacturer/mesh name and firmware version, clamped into the buffers in
-`tlsr8266-platform/src/gatt/base.rs`). There is no separate GATT profile
-initialisation call; the 28-handle profile is a compile-time `.rodata` constant
-reached through `PlatformGatt::<P>::legacy_profile()`.
+The boot-time configuration seam is
+`tlsr8266_platform::install_config(identity, radio)`: it installs the radio
+configuration, remembers the product's `FirmwareIdentity` and derives the rest
+of the boot state from the two — the default mesh credentials and the
+platform-owned GATT identity (device name, manufacturer/mesh name and firmware
+version, clamped into the buffers in `tlsr8266-platform/src/gatt/base.rs`).
+There is no separate GATT profile initialisation call; the 28-handle profile is
+a compile-time `.rodata` constant reached through
+`PlatformGatt::<P>::legacy_profile()`.
 
 All of these fakes are process-global singletons (one array or map per test
 binary), which is why the suite runs with `--test-threads=1`: each test resets
@@ -235,3 +237,25 @@ sudo apt-get install -y cmake ninja-build clang lld
 | `stack gate: ... cannot decode TC32` | `LLVM_OBJDUMP` resolves to a disassembler without `+tc32`; point it at the fork's `llvm-objdump` (or put it on `PATH`). |
 | `'+tc32' is not a recognized feature ... (ignoring feature)` from cargo | Expected warning from rustc's own LLVM; the feature is forwarded to the IR and used by `llc`. |
 | `undefined symbol: __sync_synchronize` | A stale `llc`/`opt` that still lowers fences to libcalls. Rebuild the fork. |
+
+## Reliability: Interrupt-Masking Exemptions
+
+One rule governs critical sections in this firmware: **never hold an
+interrupt-masking lock across blocking I/O**. There are exactly two deliberate
+exceptions, both pre-existing (the F-13 / #124 refactor moved them into
+`tlsr8266-platform` without changing their shape). Do not add a third without a
+reliability review.
+
+- **Configuration erase** — `tlsr8266_platform::flash::erase_config_sectors`,
+  driven by the factory-reset boot sequence. The whole erase plan (pairing,
+  luminance, device/group, the panic sector, the four free sectors, and the
+  reset-count sector last) runs inside one `critical_section::with`. It is safe
+  because nothing may run the radio or a timer against a half-erased
+  configuration, and the device reboots immediately after the sequence. The
+  masking lasts the nine 4 KiB erases; no watchdog service is due in that window
+  and there is no useful work for an interrupt to do.
+- **The panic path** — `tlsr8266_platform::panic::panic_impl`. Sentinel and
+  breadcrumb first, then one *blocking* UART send, the flash record, and a
+  reboot, all inside one critical section. The device is already dead: the
+  message must leave before the reboot, and it must not go through the async log
+  queue, because the executor will never poll it again.

@@ -1,9 +1,10 @@
 //! Platform-owned value storage for the legacy GATT profile.
 //!
-//! The deployed profile serves three config-driven strings, one build-version
-//! word, one CCCD and the mesh-status / SPP / OTA / pair values. They live here,
-//! in the platform, because none of them is a radio concern: the radio only
-//! moves bytes over the air, while the platform decides what those bytes are.
+//! The deployed profile serves the product's device name, the mesh network name
+//! (the manufacturer-name characteristic), one build-version word, one CCCD and
+//! the mesh-status / SPP / OTA / pair values. They live here, in the platform,
+//! because none of them is a radio concern: the radio only moves bytes over the
+//! air, while the platform decides what those bytes are.
 //!
 //! Every string is stored zero padded together with its served length, so the
 //! bytes and the length can never disagree. Each lock is held for exactly one
@@ -12,6 +13,8 @@
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use tlsr8266_hal::common::sync::CriticalSectionMutex;
+
+use crate::config::FirmwareIdentity;
 
 /// Maximum device-name value: the ReadByType response value slot starts at
 /// offset 3 of a 22-byte array, so 19 bytes is the largest that always fits.
@@ -106,13 +109,21 @@ pub(super) fn read_spp_command(out: &mut [u8], consume: bool) -> u8 {
     len
 }
 
-/// Copy the configuration-driven GATT values into their SRAM buffers.
+/// Copy the identity-driven GATT values into their SRAM buffers.
 ///
-/// Strings are clamped to the buffer size and zero padded, so the served length
-/// and the buffer contents can never disagree. Each lock is held for exactly
-/// one copy, so no interrupt-masking lock outlives this call.
-pub fn seed_identity(cfg: &tlsr8266_radio::RadioConfig) {
-    let device_name = &cfg.device_name[..cfg.device_name.len().min(DEV_NAME_MAX)];
+/// The device name and the firmware version come from the installed
+/// [`FirmwareIdentity`], clamped to their 19- and 4-byte slots. The
+/// manufacturer-name value (GATT handle 11) is the mesh network name in the
+/// deployed profile, so it keeps coming from the radio configuration with its
+/// 16-byte clamp; the model-number value (handle 13) is a static profile
+/// constant. No other attribute is populated, and the served bytes are
+/// unchanged from the pre-platform profile.
+///
+/// Strings are zero padded, so the served length and the buffer contents can
+/// never disagree. Each lock is held for exactly one copy, so no
+/// interrupt-masking lock outlives this call.
+pub fn seed_identity(identity: &FirmwareIdentity, cfg: &tlsr8266_radio::RadioConfig) {
+    let device_name = &identity.name[..identity.name.len().min(DEV_NAME_MAX)];
     {
         let mut buf = DEV_NAME_BUF.lock();
         buf.fill(0);
@@ -131,7 +142,7 @@ pub fn seed_identity(cfg: &tlsr8266_radio::RadioConfig) {
 
     FW_REVISION_BUF
         .lock()
-        .copy_from_slice(&cfg.build_version.to_le_bytes());
+        .copy_from_slice(&identity.firmware_version.to_le_bytes());
 }
 
 /// Restore every value in this module to its power-on value.

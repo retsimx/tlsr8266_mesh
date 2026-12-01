@@ -150,6 +150,7 @@ fn ota_flash_regions_advertising_and_sram_match_fixture() {
 
     let mut cursor = 0u32;
     let mut total_sectors = 0u32;
+    let mut special_regions: Vec<(String, u32)> = Vec::new();
     for index in 0..14u8 {
         let prefix = format!("flash.region.{index:02}");
         let name = p.str(&format!("{prefix}.name")).unwrap().to_owned();
@@ -169,13 +170,27 @@ fn ota_flash_regions_advertising_and_sram_match_fixture() {
         cursor = end;
         total_sectors += sectors;
 
-        if index == 8 {
-            assert_eq!(start, reset_last);
-            assert_eq!(policy, "reset_erase_last");
+        if policy == "special" {
+            special_regions.push((name, start));
         }
     }
     assert_eq!(cursor, total_size);
     assert_eq!(total_sectors, total_size / sector_size);
+
+    // `special` means ordinary factory reset does not erase the sector. Exactly
+    // two regions are special — the OTA staging area and the reset-count
+    // sector — so a third region marked `special` (a sector whose erase someone
+    // wanted to skip) fails this contract instead of passing silently, and the
+    // reset-count region's start is the pinned erase-last address. The
+    // behaviour key still says the sector is erased last, exactly once.
+    assert_eq!(
+        special_regions,
+        vec![
+            ("ota_staging".to_owned(), 0x40000),
+            ("reset_count".to_owned(), reset_last),
+        ]
+    );
+    assert!(p.bool("factory_reset.reset_count_erased_last").unwrap());
 
     assert_eq!(p.u32("ota.flash_adr_ota_ready_flag").unwrap(), 0x3f000);
     assert_eq!(p.u8("ota.flash_ota_ready_flag").unwrap(), 0xa5);
@@ -242,8 +257,7 @@ fn ota_flash_regions_advertising_and_sram_match_fixture() {
 #[test]
 fn factory_reset_erases_exact_sectors_with_reset_count_last() {
     FakeFlash::reset();
-    crate::factory_reset::reset_for_test();
-    crate::factory_reset::erase_config_sectors();
+    tlsr8266_platform::flash::erase_config_sectors();
 
     let expected = [
         0x77000, 0x78000, 0x79000, 0x7b000, 0x7c000, 0x7d000, 0x7e000, 0x7f000, 0x7a000,

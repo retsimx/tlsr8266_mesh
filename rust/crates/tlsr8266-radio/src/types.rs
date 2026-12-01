@@ -1,6 +1,3 @@
-/// Base address of the MAC/configuration area in 512 KiB flash.
-pub const CFG_ADR_MAC_512K_FLASH: u32 = 0x76000;
-
 // Protocol constants the radio names. Product opcodes live in
 // `mesh_protocol::mesh_types` and are imported by the layers above; the radio
 // deliberately re-exports none of them.
@@ -47,11 +44,6 @@ pub struct StatusRecord {
     // don't modify, use internal
     pub alarm_id: u8, // don't modify, use internal
 }
-
-// flash mesh extend shit needed to link
-pub const CFG_ADR_CALIBRATION_512K_FLASH: u32 = CFG_ADR_MAC_512K_FLASH + 0x10;
-// don't change
-pub const CFG_SECTOR_ADR_CALIBRATION_CODE: u32 = CFG_ADR_CALIBRATION_512K_FLASH;
 
 pub const UPDATE_CONNECT_PARA_DELAY_MS: u32 = 1000;
 

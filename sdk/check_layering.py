@@ -56,27 +56,44 @@ deleted ``rust/src/sdk/`` subtree):
   root and its ISR layer) may not *reference* ``tlsr8266_pac`` at all, in any
   production expression, not merely in a ``use``.  Registers arrive through the
   HAL, so a raw PAC path in those two files is a layering inversion.
+* ``reserved-peripheral`` — the product's own subsystems (``light``,
+  ``product``, ``app``, ``irq``, ``config``) may not name a HAL entry point that
+  claims a radio/platform-reserved peripheral: TMR0 configuration, ``uart::init``,
+  ``spi::*``, ``crypto::aes*``/``crypto::encode_password``, the flash sector
+  primitives, ``pm::usb_dp_pullup_en`` and the watchdog arming calls.  The
+  classification is const data in ``tlsr8266-platform::config`` and the product
+  proves its claim table at compile time; this rule is the other half, keeping
+  the product's production code from seizing a reserved unit behind the table's
+  back.  ``watchdog::wd_clear`` is not banned: clearing the watchdog is the
+  keepalive, not a claim.  The rule is scoped to the one audited tree that holds
+  the composition root, so a workspace crate's own ``config`` module is unaffected.
 
 **Pass 2 also carries the subsystem isolation table.**  ``SUBSYSTEM_PURITY``
 maps each vertical subsystem of ``rust/src`` to the ``crate::`` modules and
 external crate roots its production code may never name.  A row lists the
 siblings and layers *above* its subsystem, never its own name, so the DAG is
-enforced from both ends.  Each file under ``rust/src/<name>/`` (``logging`` is a
-single module file, declared in ``SUBSYSTEM_ROOT_OVERRIDES``) gets that row's
+enforced from both ends.  Each file under ``rust/src/<name>/`` gets that row's
 ``<name>-upward-dep`` and ``<name>-forbidden-crate`` rules.  A subsystem that is
 *not* listed keeps the edge legal — ``light`` and ``product`` may both name
-``crate::logging`` because ``logging`` is absent from their rows, and
-``product`` is the only row allowed ``tlsr8266_radio``.  There is no ``mesh``
-row: the mesh runtime moved into ``tlsr8266-platform``, so ``rust/src/mesh`` no
-longer exists.  The ``uart`` row has likewise outlived its subsystem: F-12
-(#123) moved the transport into ``tlsr8266-platform::uart``, and the row stays
-as a regression guard.
+``crate::config`` because no row exists for it, and ``product`` is the only row
+allowed ``tlsr8266_radio``.  There is no ``mesh`` row: the mesh runtime moved
+into ``tlsr8266-platform``, so ``rust/src/mesh`` no longer exists.  The ``uart``
+row has likewise outlived its subsystem: F-12 (#123) moved the transport into
+``tlsr8266-platform::uart``, and the row stays as a regression guard.  F-13
+(#124) moved ``diagnostics`` and ``logging`` into ``tlsr8266-platform`` as well;
+those rows are gone rather than retired, because the platform now owns both
+leaves and no firmware-side module can reappear under either name.
 
-``logging-macro`` bans ``uprintln!`` / ``uprint!`` in the leaf subsystems
-``diagnostics``, ``factory_reset`` and ``ota``; the lamp, the node table and the
-composition root may log, and the platform transport owns the wire.  Like every
-isolation rule it reads ``production_code()``, so ``#[cfg(test)]`` code stays
-exempt.
+``logging-macro`` bans ``uprintln!`` / ``uprint!`` in the leaf subsystem
+``ota``; the lamp, the node table and the composition root may log, and the
+platform transport owns the wire.  Like every isolation rule it reads
+``production_code()``, so ``#[cfg(test)]`` code stays exempt.  F-13 (#124) also
+moved ``factory_reset`` into ``tlsr8266-platform``, so that leaf is no longer a
+firmware-tree row: the rule follows it by module path, together with
+``diagnostics``, because both still sit below the transport and still cost stack
+in the paths ``make stack-check`` measures.  ``runtime`` is deliberately exempt
+(its boot-abort line and the drop reporter are output contracts) and ``logging``
+owns the macros.
 
 Every row rule resolves real module paths, so a spelling cannot dodge it.  A
 ``super::`` chain that lands on the crate root is the same inversion as
@@ -212,6 +229,12 @@ ROOT_CRATE_NAMES = {os.path.normpath(DEFAULT_SRC_ROOT): FIRMWARE_CRATE}
 # * `tlsr8266-radio` (C-10) owns the BLE/RF layer and sits above the HAL: it may
 #   name the PAC, the HAL and the wire crate, and the embassy/heapless/bytemuck
 #   stack it already carried inside the firmware.
+# * `tlsr8266-platform` owns the vertical subsystems, the boot runtime and the
+#   diagnostics; its external list is the async/MMIO scaffolding plus the
+#   `static_cell` the executor cell needs and the `portable-atomic` CAS backend
+#   it must name itself so a standalone Thumb check of this crate works. F-13
+#   (#124) closed this ceiling: the row used to be `None`, so a new external
+#   dependency could arrive unnoticed.
 # * `tlsr8266_mesh` is the composition root: it may depend on every workspace
 #   crate, and nothing may depend on it.
 CARGO_DAG = {
@@ -225,7 +248,15 @@ CARGO_DAG = {
     ),
     "tlsr8266-platform": (
         frozenset({"tlsr8266-hal", "tlsr8266-radio", "mesh-protocol"}),
-        None,
+        frozenset({
+            "critical-section",
+            "embassy-executor",
+            "embassy-sync",
+            "embassy-time",
+            "heapless",
+            "portable-atomic",
+            "static_cell",
+        }),
         None,
     ),
     "tlsr8266_mesh": (
@@ -268,42 +299,12 @@ CARGO_MANIFEST_LABEL = os.path.join("rust", "Cargo.toml")
 # row to police.  The remaining rows still list `mesh` in their forbidden
 # modules because a re-created firmware-local mesh module must not become an
 # upward edge.
+#
+# `rust/src/factory_reset` is gone too: F-13 (#124) moved the whole policy into
+# `tlsr8266-platform::factory_reset`, so there is no row to police.  The
+# remaining rows still list `factory_reset` for the same reason `mesh` is
+# listed: a reintroduced firmware-local module must not become an upward edge.
 SUBSYSTEM_PURITY = {
-    # The leaf of the application layer: the panic sector, the boot breadcrumbs
-    # and the RTT mirror.  The sink is what writes the panic body, so the
-    # direction is `logging -> diagnostics::rtt`, never back.
-    "diagnostics": (
-        frozenset(
-            {"logging", "factory_reset", "ota", "light", "uart", "mesh", "app", "irq"}
-        ),
-        frozenset({"tlsr8266_pac", "tlsr8266_radio"}),
-    ),
-    # `logging` queues through `tlsr8266_platform::uart` and keeps no fn-pointer
-    # seam of its own. Its row is unchanged: it still may not reach `uart`,
-    # `tlsr8266_pac` or `tlsr8266_radio`, so a reintroduced firmware transport
-    # is still policed.
-    "logging": (
-        frozenset({"factory_reset", "ota", "light", "uart", "mesh", "app", "irq"}),
-        frozenset({"tlsr8266_pac", "tlsr8266_radio"}),
-    ),
-    # Boot-time reset detection and the configuration erase.  It returns
-    # `ResetAction`/`KickoutAction` instead of calling the layer above, so the
-    # application side of the reset lives in the caller.
-    "factory_reset": (
-        frozenset(
-            {
-                "diagnostics",
-                "logging",
-                "ota",
-                "light",
-                "uart",
-                "mesh",
-                "app",
-                "irq",
-            }
-        ),
-        frozenset({"tlsr8266_pac", "tlsr8266_radio"}),
-    ),
     # The OTA subsystem owns all OTA state and logic and reaches downward only.
     "ota": (
         frozenset(
@@ -349,11 +350,12 @@ SUBSYSTEM_PURITY = {
     ),
 }
 
-# A subsystem is normally a directory of the same name, but `logging` is a
-# single module file.  This override keeps one table: `subsystem_roots` resolves
-# each row's root as `rust/src/<name>` unless the name appears here, and the
-# purity match accepts an exact file path as well as a directory.
-SUBSYSTEM_ROOT_OVERRIDES = {"logging": "logging.rs"}
+# A subsystem is normally a directory of the same name.  A row may name a single
+# module file instead by appearing here; no row needs that today (the two that
+# did — `diagnostics` and `logging` — moved into `tlsr8266-platform` in F-13,
+# #124), so the table is empty.  `subsystem_roots` still resolves through it, and
+# the purity match accepts an exact file path as well as a directory.
+SUBSYSTEM_ROOT_OVERRIDES: dict[str, str] = {}
 
 # Rows whose subsystem no longer ships.  A row outlives its root on purpose — it
 # is a regression guard against a re-created module — but an absent root is only
@@ -365,13 +367,62 @@ RETIRED_SUBSYSTEMS = frozenset({"uart"})
 LOGGING_MACROS = ("uprintln", "uprint")
 # The leaf subsystems are not allowed to log: they sit below the transport, and
 # `uart`, `light`, `mesh` and the composition root are where output is emitted.
-LOGGING_MACRO_FORBIDDEN_SUBSYSTEMS = frozenset(
-    {"diagnostics", "factory_reset", "ota"}
-)
+# `factory_reset` was the other leaf; its policy now lives in
+# `tlsr8266-platform`, which the firmware-tree rule does not scan.
+LOGGING_MACRO_FORBIDDEN_SUBSYSTEMS = frozenset({"ota"})
+
+# The same rule follows the two stack-gate-sensitive leaves that F-13 (#124)
+# moved into `tlsr8266-platform`: the firmware rows are gone, but `factory_reset`
+# and `diagnostics` still sit below the transport, and a log call there still
+# costs stack in the paths `make stack-check` measures. Selected by module path
+# so the rule cannot silently lose them a second time. `runtime` is deliberately
+# absent — its boot-abort line and the drop reporter are output contracts pinned
+# by host tests — and `logging` itself owns the macros.
+PLATFORM_LOGGING_MACRO_FORBIDDEN_MODULES = frozenset({"factory_reset", "diagnostics"})
 
 # The composition root and its ISR layer: registers arrive through the HAL, so
 # these two files may not reference the PAC at all.
 COMPOSITION_ROOT_FILES = frozenset({"app.rs", "irq.rs"})
+
+# ---------------------------------------------------------------------------
+# Peripheral claims: a product declares a unit; it does not seize the driver.
+# ---------------------------------------------------------------------------
+# The classification itself is const data in `tlsr8266-platform::config`
+# (`PeripheralClass`, `PeripheralId`, `class_of`), and the product proves its
+# claim table with `const _: () = assert!(claims_are_valid(..))`. These are the
+# HAL calls that *claim* a radio/platform-reserved unit, so the product's own
+# subsystems may not name them: the unit arrives through a platform contract
+# instead (the luminance store, the platform runtime's boot step, ...).
+#
+# `watchdog::wd_clear` is deliberately absent. Clearing the watchdog is the
+# main-loop keepalive every product performs, not a claim on the peripheral; the
+# product's 6-second factory-reset blink legitimately needs it.
+RESERVED_HAL_ENTRY_POINTS = (
+    "timer::tmr0_configure_and_enable",
+    "timer::irq_enable_tmr0",
+    # The HAL puts TMR0's own interrupt enable in the IRQ module, not in
+    # `timer`; both spellings name the same claim on the platform's time base.
+    "irq_i::irq_enable_tmr0",
+    "uart::init",
+    "crypto::encode_password",
+    "flash::flash_write_page",
+    "flash::flash_erase_sector",
+    "flash::flash_read_page",
+    "pm::usb_dp_pullup_en",
+    "watchdog::wd_start",
+    "watchdog::wd_stop",
+    "watchdog::wd_set_interval",
+)
+# Whole blocks: every entry point of the module claims the unit (`spi::*`).
+RESERVED_HAL_ENTRY_MODULES = ("spi",)
+# Prefixes: every `crypto::aes*` routine drives the AES unit.
+RESERVED_HAL_ENTRY_PREFIXES = ("crypto::aes",)
+
+# The product subsystems: the layers that compose this lamp above the platform.
+# Their production code may claim `ProductAvailable` units only. The rule is
+# applied to the product tree only — the audited root that holds the composition
+# root — so a workspace crate's own `config` module is not caught by the name alone.
+RESERVED_HAL_OWNERS = frozenset({"light", "product", "app", "irq", "config"})
 
 # One-way ratchet, per crate: lower a ceiling when `unsafe` sites disappear,
 # never raise it.  Every number was measured by running this gate on the tree
@@ -403,16 +454,20 @@ COMPOSITION_ROOT_FILES = frozenset({"app.rs", "irq.rs"})
 # its two packed-wire views (they are field copies in the platform now), so
 # `tlsr8266_mesh` goes 14 -> 12, and the deleted radio modules take
 # `tlsr8266-radio` 6 -> 3. The workspace total falls 105 -> 100.
+# F-13 (#124) moved the TC32 runtime into the HAL (8 sites were already counted
+# there) and then `diagnostics`/`logging` into the platform: `tlsr8266_mesh` goes
+# 8 -> 0 (the RTT ring and the three log sinks were its last `unsafe` sites) and
+# `tlsr8266-platform` 18 -> 26. The workspace total stays 100.
 #
 # `sdk/tests` asserts `measured == ceiling` for all five roots.  The tool only
 # fails on an *excess*, so an improvement never blocks a developer; that
 # equality assertion is what forces the map down with the code.
 MAX_PRODUCTION_UNSAFE_BY_CRATE = {
-    "tlsr8266_mesh": 12,
+    "tlsr8266_mesh": 0,
     "tlsr8266-pac": 6,
-    "tlsr8266-hal": 16,
+    "tlsr8266-hal": 20,
     "tlsr8266-radio": 3,
-    "tlsr8266-platform": 18,
+    "tlsr8266-platform": 26,
     "mesh-protocol": 45,
 }
 
@@ -495,6 +550,38 @@ SUBSYSTEM_FORBIDDEN_CRATE_RE = {
     )
     for name, (_modules, crates) in SUBSYSTEM_PURITY.items()
 }
+
+
+def _hal_path_pattern(module: str, item: str) -> str:
+    """One ``module::item`` alternative, tolerating whitespace around ``::``.
+
+    The Rust lexer ignores that whitespace, so ``timer :: tmr0_…`` is the same
+    call as the canonical spelling and must be matched as one.
+    """
+    return rf"{module}\s*::\s*{item}"
+
+
+# One reference matcher for every reserved HAL entry point. Matched as
+# references over production code (like `app-pac`), so a qualified call and a
+# leading-`::` path are caught exactly like a canonical `use`.
+_RESERVED_HAL_ENTRY_RE = re.compile(
+    r"\b(?:"
+    + "|".join(
+        [
+            _hal_path_pattern(*point.split("::", 1)) + r"(?![A-Za-z0-9_])"
+            for point in RESERVED_HAL_ENTRY_POINTS
+        ]
+        + [
+            _hal_path_pattern(module, r"[A-Za-z_][A-Za-z0-9_]*")
+            for module in RESERVED_HAL_ENTRY_MODULES
+        ]
+        + [
+            _hal_path_pattern(*prefix.split("::", 1)) + r"[A-Za-z0-9_]*"
+            for prefix in RESERVED_HAL_ENTRY_PREFIXES
+        ]
+    )
+    + r")"
+)
 
 # --- universal pass (R-9) -------------------------------------------------
 # `state-removed` runs on the raw file text: the test mask would hide the
@@ -1370,13 +1457,50 @@ def audit_subsystem_purity_source(
     return collector.found
 
 
+def audit_reserved_peripheral_source(text: str, path: str, owner: str) -> list[Violation]:
+    """Reject a product subsystem naming a reserved HAL entry point.
+
+    ``owner`` is the product subsystem the file belongs to (its crate-relative
+    top module, e.g. ``light`` or ``app``), and the reported rule is
+    ``reserved-peripheral``. Runs on ``production_code()``, so a subsystem's own
+    ``#[cfg(test)]`` module may still stand the HAL in.
+    """
+    code = production_code(text)
+    found: list[Violation] = []
+    for match in _RESERVED_HAL_ENTRY_RE.finditer(code):
+        line = code.count("\n", 0, match.start()) + 1
+        term = re.sub(r"\s+", "", match.group(0))
+        found.append(
+            Violation(
+                path,
+                line,
+                "reserved-peripheral",
+                f"{owner} may not name `{term}`: "
+                "it belongs to a radio/platform-reserved peripheral",
+            )
+        )
+    return found
+
+
+def _product_owner(module: tuple[str, ...]) -> str | None:
+    """The product subsystem a crate-relative module path belongs to.
+
+    A product subsystem is a top-level module (``light``, ``product``) or a
+    top-level module file (``app``, ``irq``, ``config``); a file nested one or
+    more levels below it belongs to the same subsystem.
+    """
+    if not module:
+        return None
+    return module[0] if module[0] in RESERVED_HAL_OWNERS else None
+
+
 def subsystem_roots(src_root: str) -> dict[str, str]:
     """The real path of every [`SUBSYSTEM_PURITY`] row under ``src_root``.
 
-    A row is normally the directory of the same name; ``logging`` overrides it
-    with its single module file, which is why the returned value may name a file
-    rather than a directory.  Keeping the resolution here means `main` and the
-    tests can never disagree about what a row covers.
+    A row is normally the directory of the same name; ``SUBSYSTEM_ROOT_OVERRIDES``
+    can name a single module file instead, which is why the returned value may
+    name a file rather than a directory.  Keeping the resolution here means
+    `main` and the tests can never disagree about what a row covers.
     """
     return {
         name: os.path.join(src_root, SUBSYSTEM_ROOT_OVERRIDES.get(name, name))
@@ -1462,6 +1586,7 @@ def audit_universal_source(
     module: tuple[str, ...],
     subsystem: str | None = None,
     composition_root: bool = False,
+    product_owner: str | None = None,
 ) -> tuple[list[Violation], int]:
     """Apply every universal rule to one file.
 
@@ -1552,6 +1677,13 @@ def audit_universal_source(
                 collector.add(
                     match.start(), "logging-macro", match.group(0).replace(" ", "")
                 )
+
+    # The product's own subsystems may not claim a radio/platform-reserved unit
+    # by calling its HAL driver; `product_owner` is `None` for every other tree.
+    if product_owner is not None:
+        collector.found.extend(
+            audit_reserved_peripheral_source(text, path, product_owner)
+        )
 
     collector.found.sort(key=lambda item: (item.line, item.rule, item.violation))
     return collector.found, unsafe_total
@@ -1650,21 +1782,30 @@ def audit_universal(
     test_modules = (
         test_only_module_files(paths) if name == "tlsr8266-platform" else set()
     )
+    # The product tree is the one audited root that holds the composition root:
+    # only its subsystems are held to the peripheral-claim rule.
+    product_tree = any(_is_composition_root(path, root) for path in paths)
     for path in paths:
         with open(path, "r", encoding="utf-8") as handle:
             text = handle.read()
+        module = _module_segments(path, root)
         found, count = audit_universal_source(
             text,
             _display_path(path),
-            _module_segments(path, root),
+            module,
             subsystem=_subsystem_of(path, roots),
             composition_root=_is_composition_root(path, root),
+            product_owner=_product_owner(module) if product_tree else None,
         )
         violations.extend(found)
         if name == "tlsr8266-platform" and os.path.normpath(path) not in test_modules:
             violations.extend(
                 audit_platform_purity_source(text, _display_path(path))
             )
+            if module and module[0] in PLATFORM_LOGGING_MACRO_FORBIDDEN_MODULES:
+                violations.extend(
+                    audit_logging_macro_source(text, _display_path(path))
+                )
         unsafe_total += count
 
     if enforce_budget and ceiling is not None and unsafe_total > ceiling:
@@ -1713,6 +1854,20 @@ def audit_platform_purity_source(text: str, path: str) -> list[Violation]:
                 )
             )
     return found
+
+
+def audit_logging_macro_source(text: str, path: str) -> list[Violation]:
+    """Reject `uprintln!`/`uprint!` in a module that may not log.
+
+    The firmware rows select the same rule by subsystem name; the platform's
+    stack-gate-sensitive modules are selected by path (see
+    [`PLATFORM_LOGGING_MACRO_FORBIDDEN_MODULES`]). Test code is exempt, exactly
+    as it is for every other rule that reads [`production_code`].
+    """
+    collector = _Collector(path, text)
+    for match in _LOGGING_RE.finditer(production_code(text)):
+        collector.add(match.start(), "logging-macro", match.group(0).replace(" ", ""))
+    return collector.found
 
 
 def rust_files(root: str) -> list[str]:

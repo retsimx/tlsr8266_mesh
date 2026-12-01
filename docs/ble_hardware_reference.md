@@ -451,22 +451,26 @@ Each GPIO port (PA–PF) occupies an 8-byte register block:
 
 ## 3. System Initialisation Sequence
 
-From cold boot to BLE operational. Entry point: `main_entrypoint()` in `lib.rs`.
+From cold boot to BLE operational. Entry point: `main_entrypoint()` in `lib.rs`, which delegates to `tlsr8266_platform::runtime::boot`.
 
 ### 3.1 Boot Sequence (Numbered Steps)
 
-`main_entrypoint()` is referenced from the assembler bootstrap in `startup.rs`.
+`main_entrypoint()` delegates to `tlsr8266_platform::runtime::boot`; the
+assembler bootstrap that branches to it lives in the HAL's `rt` module
+(`rust/crates/tlsr8266-hal/src/rt/mod.rs`).
 
-1. **OTA recovery** — `ota::handle_ota_update()` (a free function in `ota/mod.rs`,
-   `#[link_section = ".ram_code"]`). Runs first, before any clock, task or
-   interrupt exists. If `FLASH_ADR_OTA_READY_FLAG` (0x3F000) reads
+1. **OTA recovery** — `tlsr8266_platform::ota::handle_ota_update()` (the platform
+   boot entry, `#[link_section = ".ram_code"]`). Runs first, before any clock,
+   task or interrupt exists. If the `OtaReady` region
+   (`FLASH_MAP.region(RegionKind::OtaReady).start`, 0x3F000) reads
    `FLASH_OTA_READY_FLAG` (0xA5), it enables the peripheral clocks and system
    tick for the copy (`ota_enable_clocks_for_copy()`: `reg_rst1` = 0,
    `reg_clk_en1` = 0xFF, `reg_system_tick_ctrl` = 0x01), masks interrupts,
-   copies the staged image from `FLASH_ADR_LIGHT_NEW_FW` page by page (erasing
-   each 4 KiB sector first), clears the ready flag, and latches an MCU reboot
-   (`reg_pwdn_ctrl` = `Reboot`). A flash bus stall returns *before* the flag is
-   cleared, so the copy is retried on the next boot.
+   copies the staged image from the `OtaStaging` region
+   (`FLASH_MAP.region(RegionKind::OtaStaging).start`, 0x40000) page by page
+   (erasing each 4 KiB sector first), clears the ready flag, and latches an MCU
+   reboot (`reg_pwdn_ctrl` = `Reboot`). A flash bus stall returns *before* the
+   flag is cleared, so the copy is retried on the next boot.
 2. **CPU wakeup init** — `cpu_wakeup_init()` loads the 19-entry
    `TBL_CPU_WAKEUP_INIT` table through `load_tbl_cmd_set()`: it releases the
    module resets (`reg_rst0`–`reg_rst2` = 0), enables the peripheral clocks
@@ -474,11 +478,13 @@ From cold boot to BLE operational. Entry point: `main_entrypoint()` in `lib.rs`.
    starts TMR0 and the system tick, and applies the crystal-oscillator and
    power-down trims (analog 0x05, 0x20, 0x2C, 0x2D, 0x81).
 3. **Create the executor** — `EXECUTOR.init(Executor::new())`. `EXECUTOR` is the
-   `static_cell::StaticCell<Executor>` in `lib.rs`; `Executor::new()` wraps
-   `embassy_executor::raw::Executor` with a null pender context.
-4. **Spawn the root task** — `executor.run(|spawner| spawner.spawn(app::main_task(spawner).unwrap()))`.
-   `Executor::run` never returns; it polls the root task and every task the root
-   task spawns later.
+   `static_cell::StaticCell<Executor>` in `tlsr8266_platform::runtime` (one per
+   image); `Executor::new()` wraps `embassy_executor::raw::Executor` with a null
+   pender context.
+4. **Spawn the root task** — `executor.run(|spawner| spawn_main(&spawner))`,
+   where the product's `main_entrypoint` passes `app::spawn_main`. `Executor::run`
+   never returns; it polls the root task and every task the root task spawns
+   later.
 
 The rest of the sequence runs inside `app::main_task` (the boot order is
 normative — design 018 §5):
@@ -510,17 +516,18 @@ normative — design 018 §5):
 11. **Seam registration** — every remaining callback slot is filled *before*
     `rf_drv_init(true)`: `light::set_status_update_hook()`. The OTA and mesh seams
     are the platform's `RadioCoexistence` implementation, not a separate registry.
-12. **Radio config and GATT identity** — `tlsr8266_platform::set_radio_config(RADIO_CONFIG)`
-    seeds the radio config, the pairing credentials and the platform-owned GATT
-    identity buffers, so the first advertisement carries the vendor id and the
-    first GATT read the configured names and version. There is no separate GATT
-    profile initialisation call: the 28-handle profile is a compile-time
-    `.rodata` constant.
+12. **Radio config and GATT identity** — `tlsr8266_platform::install_config(FIRMWARE_IDENTITY, RADIO_CONFIG)`
+    installs the radio config, remembers the product's `FirmwareIdentity` and
+    seeds the pairing credentials and the platform-owned GATT identity buffers,
+    so the first advertisement carries the vendor id and the first GATT read the
+    configured names and version. There is no separate GATT profile
+    initialisation call: the 28-handle profile is a compile-time `.rodata`
+    constant.
 13. **RF driver init** — `rf_drv_init(true)`:
     1. Read deep-sleep flag from analog register 0x3F, mask with 0x40.
     2. Load the `TBL_RF_INI` entries — all 61 on a 16 MHz part, the first 57 on a 12 MHz part (selected by `is_16mhz_xtal()`); each entry is an `(address, data, command)` tuple written to the appropriate register or analog address (command 0xC3 = digital register write, command 0xC8 = analog register write).
     3. Load the first 6 AGC table entries from `TBL_AGC` (7 defined; the loop takes 6) into `reg_rf_rx_gain_agc` (0x480, indexed).
-    4. Read power calibration bytes from flash at `FLASH_ADR_MAC + 0x11` and `+ 0x12`. If valid (≠ 0xFF):
+    4. Read power calibration bytes from flash in the `Mac` region (`FLASH_MAP.region(RegionKind::Mac).start`) at `+ 0x11` and `+ 0x12`. If valid (≠ 0xFF):
        - Set `RF_TP_BASE` from byte at offset 0x11.
        - Calculate `RF_TP_GAIN = ((RF_TP_BASE − 0x19) << 8) / 80` if base > 0x19, else 0.
        - Secondary calibration at offset 0x12 may override gain calculation.
@@ -539,7 +546,7 @@ normative — design 018 §5):
     4. Set `MESH_LISTEN_INTERVAL_US = interval × CLOCK_SYS_CLOCK_1US`.
     5. Schedule first system tick IRQ: `tick + 100 ms`.
     6. Write `0x68` to address 0xF04.
-    7. Read or generate 6-byte MAC from `FLASH_ADR_MAC`. If flash reads `0xFFFFFFFF`, generate random MAC via `rand()` and write to flash.
+    7. Read or generate 6-byte MAC from the `Mac` region (`FLASH_MAP.region(RegionKind::Mac).start`). If flash reads `0xFFFFFFFF`, generate random MAC via `rand()` and write to flash.
     8. Copy MAC into `PKT_ADV.adv_a`.
     9. Configure advertisement data via `rf_link_slave_set_adv()`.
     10. Load pairing keys from flash via `pair_load_key()`.
@@ -548,7 +555,9 @@ normative — design 018 §5):
     13. Enable advertising: `BLE_PERIPHERAL_ADVERTISING_ENABLED = true`.
     14. Load group addresses from flash via `retrieve_dev_grp_address()`.
     15. Init mesh node table via `mesh_node_table_init()`.
-    16. Write device info (MAC + build version + CRC16) to memory at 0x808004.
+    16. Publish the device info record (MAC + build version + CRC16) at `0x808004`.
+        The platform writes it via `tlsr8266_hal::mcu::ident::write_device_ident`
+        immediately after the MAC is retrieved; the radio no longer writes it.
 15. **Spawn the per-owner tasks** — `mesh_packet_sender`, `mesh_packet_rcv`,
     `uart_rx`, `uart_tx`, `light_manager`, `panic_check`. The two UART tasks are
     the platform's `uart::runtime` loops (`define_platform_tasks!` wrappers);
@@ -556,12 +565,12 @@ normative — design 018 §5):
     arrives, so a headless light never retries DMA TX for the boot banners.
 16. **Enable interrupts** — `irq_enable()`: write 1 to `reg_irq_en` (0x643).
 17. **Send boot notification** — broadcast `LGT_POWER_ON` mesh message to address 0xFFFF.
-18. **Enter the heartbeat loop** — `loop { HEARTBEAT += 1; wd_clear();
-    main_loop(&mut flash_store).await;
-    tlsr8266_platform::uart::clear_error(); }`. `HEARTBEAT` is
-    the `AtomicU32` in `lib.rs`; `main_loop` awaits
-    `Timer::after(LOOP_INTERVAL_US)` and then runs `light_user_func`,
-    `rf_link_slave_proc` and `led_indicate_step`.
+18. **Enter the heartbeat loop** — the product's `main_loop` awaits
+    `Timer::after(LOOP_INTERVAL_US)`, calls the platform's
+    `runtime::main_loop_iteration` (heartbeat, watchdog clear, drop report, UART
+    error clear and the factory-reset timing window) and then runs
+    `light_user_func`, `rf_link_slave_proc` and `led_indicate_step`. `HEARTBEAT`
+    is the `AtomicU32` in `tlsr8266_platform::runtime`.
 19. **Idle stall** — when no task is runnable, `Executor::run` writes
     `reg_pwdn_ctrl` (0x6F) = `0x80` (`FldPwdnCtrl::Sleep`) with the wakeup mask
     set to `reg_irq_mask & 0x00FF_FFFF`. The core sleeps until an enabled
@@ -702,7 +711,7 @@ Example data channel frequencies: Ch 0 = 2404 MHz, Ch 10 = 2424 MHz, Ch 11 = 242
 
 ### 4.4 Power Calibration
 
-Calibration values are stored in flash at `FLASH_ADR_MAC`:
+Calibration values are stored in flash in the `Mac` region (`FLASH_MAP.region(RegionKind::Mac).start`):
 
 - **Offset 0x11** — `RF_TP_BASE`: base power value (0x00–0xFF, 0xFF = uncalibrated).
 - **Offset 0x12** — secondary calibration reference.
@@ -878,7 +887,7 @@ Additional sources enabled at runtime:
 
 ### 6.3 TC32 Interrupt Vector and ISR Calling Convention
 
-The TC32 core uses a fixed interrupt vector table in flash, defined in `rust/src/startup.rs` (`global_asm!`):
+The TC32 core uses a fixed interrupt vector table in flash, defined in the HAL's `rt` module (`rust/crates/tlsr8266-hal/src/rt/mod.rs`) with `global_asm!`:
 
 ```asm
 .org 0x0   b   __reset          ; Reset vector at flash offset 0x0
@@ -924,10 +933,14 @@ LLVM fork).
 ### 6.4 IRQ Dispatch Flow (`irq_handler`)
 
 `irq_handler()` is placed in `.ram_code`. `irq_handler` itself lives in
-`rust/src/irq.rs` (the composition root) and delegates the RF path to
-`tlsr8266_radio::irq::handle_rf_irq` and the BLE system-timer path to
-`tlsr8266_radio::irq::handle_ble_system_timer_irq`; both are `#[inline(always)]`, so
-the RF code stays inlined into `.ram_code`. Execution sequence:
+`rust/src/irq.rs` (the product's fan-out: it reads the pending sources and
+calls the owner of each) and delegates the RF path to
+`tlsr8266_radio::irq::handle_rf_irq`, the BLE system-timer path to
+`tlsr8266_radio::irq::handle_ble_system_timer_irq` (through a product-side
+out-of-line shim so the IRQ stack gate can measure the chain), the TMR0 time
+base and OTA supervision to `tlsr8266_platform::runtime::service_tmr0`, and the
+UART path to `tlsr8266_platform::uart::take_rx_and_ack_tx_irq`. Execution
+sequence:
 
 ```
 irq_handler()
@@ -1514,7 +1527,7 @@ by `legacy_attrs!`, so the table stays generic over the product id type) and
 referenced as `PlatformGatt::<P>::LEGACY_ATTRS`, a promoted const in `.rodata`.
 The profile adds no GATT SRAM; the only mutable GATT bytes are the identity,
 CCCD, status and SPP buffers in `tlsr8266-platform/src/gatt/base.rs`, seeded by
-`tlsr8266_platform::set_radio_config` from `RadioConfig`.
+`tlsr8266_platform::install_config` from the `FirmwareIdentity` and `RadioConfig`.
 
 There is no sentinel row at runtime. `tests/fixtures/gatt_compat.txt` keeps 29
 rows because F-3 pins the legacy table including row 0; row 0's `span = 28` is a
@@ -1770,7 +1783,7 @@ OTA firmware updates are delivered over the **OTA** GATT characteristic (UUID `0
 
 | Parameter | Value |
 |-----------|-------|
-| Staging base address | `FLASH_ADR_LIGHT_NEW_FW = 0x40000` |
+| Staging base address | `FLASH_MAP.region(RegionKind::OtaStaging).start` = `0x40000` |
 | Maximum firmware size | `FW_SIZE_MAX_K = 128 KB` |
 | Sectors erased for OTA | `ceil(128 / 4) = 32 sectors` (each 4 KB) |
 | Firmware size field offset | `+0x18` from start of staged firmware |
@@ -1791,7 +1804,7 @@ Packet data length = 16 bytes (BLE) or 8 bytes (UART/mesh relay).
 
 When the last packet is received (`cur_idx == ota_pkt_total`):
 
-1. Read `new_fw_size` from `FLASH_ADR_LIGHT_NEW_FW + 0x18` (4 bytes, little-endian).
+1. Read `new_fw_size` from the `OtaStaging` region start (`FLASH_MAP.region(RegionKind::OtaStaging).start`) `+ 0x18` (4 bytes, little-endian).
 2. Compute `ota_pkt_total = ceil(new_fw_size / packet_len)`.
 3. Verify that at least 3 packets were received.
 4. All checks passed → `OtaState::Ok` → device reboots and applies the staged firmware.
@@ -1800,7 +1813,7 @@ The firmware itself never compares versions and cannot reject a downgrade — `r
 
 ### 15.6 Version Word
 
-The version word lives at **image offset 2**, not at `+0x18`: `rust/src/startup.rs` emits a 2-byte `b __reset` at offset 0 and the `.word (BUILD_VERSION)` immediately after it, so for the staged image the address is `FLASH_ADR_LIGHT_NEW_FW + 2` (`+0x18` holds `new_fw_size`). The bit layout:
+The version word lives at **image offset 2**, not at `+0x18`: the HAL's `rt` module (`rust/crates/tlsr8266-hal/src/rt/mod.rs`) emits a 2-byte `b __reset` at offset 0 and the `.word (BUILD_VERSION)` immediately after it, so for the staged image the address is the `OtaStaging` region start `+ 2` (`+0x18` holds `new_fw_size`). The bit layout:
 
 | Bit | Name | Description |
 |-----|------|-------------|
@@ -1882,15 +1895,15 @@ The IV is constructed from fields within the packet header. The 4-byte MIC is ap
 
 ### 17.1 Flash Address Map
 
-| Address | Size | Symbol | Contents |
+| Address | Size | Region (`tlsr8266_platform::config::FLASH_MAP`) | Contents |
 |---------|------|--------|----------|
-| `0x40000` | 128 KB | `FLASH_ADR_LIGHT_NEW_FW` | OTA staging area for new firmware |
-| `0x76000` | 4 KB | `FLASH_ADR_MAC` | Device BLE MAC address |
-| `0x77000` | 4 KB | `FLASH_ADR_PAIRING` | Mesh credentials (wear-leveled, 64-byte slots) |
-| `0x78000` | 4 KB | `FLASH_ADR_LUM` | Luminosity / brightness state |
-| `0x79000` | 4 KB | `FLASH_ADR_DEV_GRP_ADR` | Mesh group address list (max 0x1000 B / 2048 entries) |
-| `0x7A000` | 4 KB | `FLASH_ADR_RESET_CNT` | Reset counter (used for factory reset detection) |
-| `0x7B000` | 4 KB | `FLASH_ADR_PANIC_INFO` | Panic / crash information |
+| `0x40000` | 128 KB | `RegionKind::OtaStaging` | OTA staging area for new firmware |
+| `0x76000` | 4 KB | `RegionKind::Mac` | Device BLE MAC address |
+| `0x77000` | 4 KB | `RegionKind::Pairing` | Mesh credentials (wear-leveled, 64-byte slots) |
+| `0x78000` | 4 KB | `RegionKind::Luminance` | Luminosity / brightness state |
+| `0x79000` | 4 KB | `RegionKind::DeviceGroup` | Mesh group address list (max 0x1000 B / 2048 entries) |
+| `0x7A000` | 4 KB | `RegionKind::ResetCount` | Reset counter (used for factory reset detection) |
+| `0x7B000` | 4 KB | `RegionKind::Panic` | Panic / crash information |
 
 ### 17.2 Pairing Sector Layout (`0x77000`, 4 KB)
 

@@ -1,6 +1,14 @@
-#![cfg(target_os = "none")]
+// The `pub mod rt` declaration in `lib.rs` carries the same gate; repeating it
+// here keeps this file self-describing and makes it impossible to pull the
+// Thumb/TC32 assembly into a host build through a second `mod` declaration.
+#![cfg(all(target_os = "none", feature = "rt"))]
 
 //! TC32 reset vector table, pre-cache stub and the IRQ entry thunk.
+//!
+//! The HAL owns the generic TC32 runtime, so a second product does not have to
+//! copy this assembly: it links `tlsr8266-hal` with the `rt` feature (on by
+//! default from the firmware package) and the resulting image gets the reset
+//! vector, the pre-cache stub and the IRQ frame from this module.
 //!
 //! Only three things must be assembly:
 //!
@@ -23,7 +31,7 @@
 //! | Offset | Contents |
 //! |-------:|----------|
 //! | `0x00` | `b __reset` (2-byte Thumb branch) |
-//! | `0x02` | `BUILD_VERSION`, injected by `ld.lld --defsym` from `rust/src/version.rs` |
+//! | `0x02` | `BUILD_VERSION`, injected by `ld.lld --defsym` from the product's `version.rs` |
 //! | `0x08` | `"TLNK"` magic (`0x544c4e4b`) |
 //! | `0x0c` | `0x00880120`: RAM destination/entry hint used by the boot ROM |
 //! | `0x10` | `b __irq` |

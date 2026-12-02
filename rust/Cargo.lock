@@ -276,6 +276,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fixture-product"
+version = "0.1.0"
+dependencies = [
+ "embassy-executor",
+ "embassy-time",
+ "mesh-protocol",
+ "tlsr8266-hal",
+ "tlsr8266-platform",
+ "tlsr8266-radio",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

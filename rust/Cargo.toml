@@ -6,6 +6,9 @@ members = [
     "crates/tlsr8266-hal",
     "crates/tlsr8266-radio",
     "crates/tlsr8266-platform",
+    # Non-shipping proof that a second product composes the platform; never a
+    # default make target and never a release artifact.
+    "crates/fixture-product",
 ]
 resolver = "2"
 

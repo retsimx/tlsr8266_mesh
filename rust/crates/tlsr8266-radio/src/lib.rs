@@ -49,9 +49,8 @@ pub mod coex;
 pub mod config;
 
 pub use coex::{
-    AdvertisementSlot, AttTxPacket, AuxiliaryRfPlan, ConnectionPlan, ConnectionSlot, FrameAuth,
-    FrameIngressTag, LinkAction, LinkEvent, LinkIdentity, ListenSlot, QueueFull, RadioAction,
-    RadioCoexistence, RadioFrame, RxContext, StatusEnqueueOutcome,
+    AdvertisementSlot, AttTxPacket, ConnectionPlan, ConnectionSlot, FrameAuth, FrameIngressTag,
+    LinkAction, LinkEvent, LinkIdentity, QueueFull, RadioAction, RadioCoexistence, RadioFrame,
 };
 
 pub use gatt::{

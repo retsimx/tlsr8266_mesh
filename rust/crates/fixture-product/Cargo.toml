@@ -1,0 +1,22 @@
+[package]
+name = "fixture-product"
+version = "0.1.0"
+edition = "2021"
+# Non-shipping: never published, never released, never a default make target.
+# `sdk/check_layering.py` carries the explicit classification as well.
+publish = false
+
+[lib]
+name = "fixture_product"
+path = "src/lib.rs"
+
+[dependencies]
+mesh-protocol = { path = "../mesh-protocol" }
+# The generic TC32 runtime (image header, reset stub, IRQ frame) lives behind
+# this feature; the light package turns it on through its own `rt` default, so
+# a second product has to enable it on the HAL dependency it names.
+tlsr8266-hal = { path = "../tlsr8266-hal", features = ["rt"] }
+tlsr8266-radio = { path = "../tlsr8266-radio" }
+tlsr8266-platform = { path = "../tlsr8266-platform" }
+embassy-executor = { version = "0.10", features = [] }
+embassy-time = { version = "0.5", features = ["tick-hz-32_000_000"] }

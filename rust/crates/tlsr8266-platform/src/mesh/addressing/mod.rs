@@ -46,8 +46,9 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 
-use mesh_protocol::mesh_types::{DEVICE_ADDR_MASK_DEFAULT, DEV_ADDR_PAR_WITH_MAC, MAX_GROUP_COUNT};
+use mesh_protocol::legacy::platform::DEV_ADDR_PAR_WITH_MAC;
 use mesh_protocol::packet_types::Packet;
+use mesh_protocol::platform::{DEVICE_ADDR_MASK_DEFAULT, MAX_GROUP_COUNT};
 use tlsr8266_hal::common::sync::{CriticalSectionMutex, SimplifyLS};
 use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_read_page, flash_write_page};
 use tlsr8266_hal::mcu::random::rand;

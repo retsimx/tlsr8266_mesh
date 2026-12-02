@@ -1,14 +1,6 @@
-// Protocol constants the radio names. Product opcodes live in
-// `mesh_protocol::mesh_types` and are imported by the layers above; the radio
-// deliberately re-exports none of them.
-pub use mesh_protocol::mesh_types::{
-    is_unicast_addr, mesh_status_offline_sweeps, mesh_status_timeout_ms, CMD_END_OTA,
-    CMD_NOTIFY_MESH_PAIR_END, CMD_OTA_DATA, CMD_START_OTA, DEVICE_ADDR_MASK_DEFAULT,
-    DEV_ADDR_PAR_WITH_MAC, GET_DEV_ADDR, GET_GROUP1, GET_GROUP2, GET_GROUP3, GET_STATUS,
-    GET_USER_NOTIFY, MAX_GROUP_COUNT, MESH_NODE_MASK_LEN, MESH_NODE_MAX_NUM,
-    MESH_STATUS_RECORDS_PER_PACKET, MESH_STATUS_SWEEP_MS, MESH_STATUS_TIMEOUT_SAFETY_FACTOR,
-    MESH_STATUS_TX_CADENCE_MS, ONLINE_STATUS_TIMEOUT, PAR_READ_MESH_PAIR_CONFIRM,
-};
+// Radio-owned constants and types. Product opcodes live in
+// `mesh_protocol::legacy::*` and platform facts in `mesh_protocol::platform`;
+// the layers above import those directly, so the radio re-exports none of them.
 
 pub const LOOP_INTERVAL_US: u64 = 10000;
 
@@ -37,24 +29,12 @@ pub struct LightRxBuff {
     pub unk4: [u8; 40], // 24
 }
 
-#[derive(Clone, Copy)]
-#[repr(C, packed)]
-pub struct StatusRecord {
-    pub adr: [u8; 1],
-    // don't modify, use internal
-    pub alarm_id: u8, // don't modify, use internal
-}
-
 pub const UPDATE_CONNECT_PARA_DELAY_MS: u32 = 1000;
 
 pub const INTERVAL_THRESHOLD: u16 = 16;
-pub const ONLINE_STATUS_COMP: u32 = 3;
-pub const SLAVE_READ_STATUS_BUSY_TIMEOUT: u32 = 25000;
 
 pub const ADV_INTERVAL2LISTEN_INTERVAL: u16 = 4;
 pub const ONLINE_STATUS_INTERVAL2LISTEN_INTERVAL: u16 = 8;
-
-pub const SEND_MESH_STATUS_INTERVAL_MS: u32 = 200;
 
 // Internal parameter array indices for mesh packet processing
 pub const INTERNAL_PAR_STATUS_DATA: usize = 0;
@@ -490,35 +470,24 @@ mod tests {
 
     /// Tests constant values are correctly defined.
     ///
-    /// This test verifies that key constants used throughout the light
-    /// module have expected values for proper system operation.
+    /// This test verifies key constants the radio itself owns. Protocol and
+    /// platform facts (node-table limits, status cadence, group counts) are
+    /// asserted next to their owning constants in `mesh-protocol`.
     ///
     /// # Algorithm
     ///
-    /// 1. Test PWM-related constants
-    /// 2. Test mesh networking constants
-    /// 3. Test timeout and interval constants
+    /// 1. Test timeout and interval constants
+    /// 2. Test buffer size constants
+    /// 3. Test bridge constants
     ///
     /// # Notes
     ///
     /// * Constants must match hardware and protocol requirements
     #[test]
     fn test_light_constants() {
-        // Mesh constants
-        assert_eq!(MAX_GROUP_COUNT, 8);
-        assert_eq!(MESH_NODE_MAX_NUM, 64);
-        assert_eq!(MESH_NODE_MASK_LEN, ((MESH_NODE_MAX_NUM + 31) >> 5));
-
-        // Timeout and interval constants
-        assert_eq!(ONLINE_STATUS_TIMEOUT, 3000);
-        assert_eq!(MESH_STATUS_TX_CADENCE_MS, 250);
-        assert_eq!(MESH_STATUS_TIMEOUT_SAFETY_FACTOR, 4);
-        assert_eq!(MESH_STATUS_RECORDS_PER_PACKET, 5);
         assert_eq!(AUTH_TIME, 60);
         assert_eq!(LOOP_INTERVAL_US, 10000);
         assert_eq!(UPDATE_CONNECT_PARA_DELAY_MS, 1000);
-        assert_eq!(SLAVE_READ_STATUS_BUSY_TIMEOUT, 25000);
-        assert_eq!(SEND_MESH_STATUS_INTERVAL_MS, 200);
 
         // Buffer size constants
         assert_eq!(LIGHT_RX_BUFF_COUNT, 8);

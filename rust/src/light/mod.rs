@@ -3,26 +3,25 @@
 //!
 //! The dependency direction is strictly downward. This directory owns every
 //! light-domain decision and may reach only `tlsr8266_hal`, `mesh_protocol`,
+//! `tlsr8266_platform` (the node-status publisher and nothing else),
 //! `crate::config` and the crates the lamp maths already needs (`fixed`,
-//! `embassy_sync`, `embassy_time`, `const_format`). It never
-//! names the SDK, the OTA subsystem, the UART bridge, the mesh manager, the
-//! reset subsystem, diagnostics, logging or the PAC register crate, and every
+//! `embassy_sync`, `embassy_time`, `const_format`). It never names the SDK, the
+//! OTA subsystem, the UART bridge, a firmware-local mesh module, the reset
+//! subsystem, diagnostics, logging or the PAC register crate, and every
 //! line of it is plain safe code (`sdk/check_layering.py` enforces all of it).
 //!
-//! The one thing the subsystem cannot do itself is publish its on/off state into
-//! the mesh node table: that publisher lives in
-//! `tlsr8266_platform::mesh::node::update_local_status`, above this module.
-//! Instead of depending upward, the composition root registers it once at boot
-//! through [`set_status_update_hook`], so every report is an indirect call
-//! through a pointer this module owns.
+//! Reporting the on/off state is a direct call into the platform's node table
+//! (`tlsr8266_platform::mesh::node::update_local_status`): the publisher is a
+//! plain function, so nothing has to be registered at boot and no report goes
+//! through a function pointer.
 
 pub mod effects;
 pub mod transitions;
 
-use mesh_protocol::mesh_types::{
-    LGT_CMD_LIGHT_ONOFF, LGT_CMD_SET_LIGHT, LIGHT_OFF_PARAM, LIGHT_ON_PARAM, MESH_NODE_ST_PAR_LEN,
+use mesh_protocol::legacy::light::{
+    LGT_CMD_LIGHT_ONOFF, LGT_CMD_SET_LIGHT, LIGHT_OFF_PARAM, LIGHT_ON_PARAM,
 };
-use tlsr8266_hal::common::sync::CriticalSectionMutex;
+use mesh_protocol::platform::MESH_NODE_ST_PAR_LEN;
 
 use transitions::{is_light_off, LIGHT_CMD_CHANNEL, LIGHT_HW};
 
@@ -48,41 +47,9 @@ pub const PMW_MAX_TICK_MULTI: u16 = 41;
 // must less or equal than (255*256)
 pub const PMW_MAX_TICK: u16 = PMW_MAX_TICK_BASE * PMW_MAX_TICK_MULTI;
 
-/// The mesh node table update the light subsystem cannot perform itself.
-type StatusUpdateHook = Option<fn(&[u8])>;
-
-/// Registered once by the composition root before any mesh traffic exists, so
-/// the slot is never observed empty in production.
-static STATUS_UPDATE_HOOK: CriticalSectionMutex<StatusUpdateHook> = CriticalSectionMutex::new(None);
-
-/// Install the routine that publishes a light status buffer to the mesh.
-pub fn set_status_update_hook(cb: fn(&[u8])) {
-    *STATUS_UPDATE_HOOK.lock() = Some(cb);
-}
-
-/// Hand a status buffer to the registered publisher, if any.
-///
-/// `#[inline(never)]` on purpose: the call is indirect, so the whole point of
-/// having a symbol here is that `sdk/stack_analysis.py` can attribute the
-/// publisher's frame to this dispatcher (see its `INDIRECT_EDGES`). The hook is
-/// copied out of the mutex first: the critical section must not cover the
-/// publisher, which touches mesh state and the UART bridge.
-#[inline(never)]
-fn notify_status_update(data: &[u8]) {
-    let hook = *STATUS_UPDATE_HOOK.lock();
-    if let Some(cb) = hook {
-        cb(data);
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn clear_status_update_hook() {
-    *STATUS_UPDATE_HOOK.lock() = None;
-}
-
 /// Report the current on/off state to the mesh status buffer.
 pub fn device_status_update() {
-    // Snapshot the on/off state under the lock; the mesh notification below
+    // Snapshot the on/off state under the lock; the platform publisher below
     // must not run inside the critical section.
     let on = if is_light_off() { 0 } else { 1 };
 
@@ -92,7 +59,10 @@ pub fn device_status_update() {
     st_val_par[0] = on;
     st_val_par[1] = 0xff;
 
-    notify_status_update(&st_val_par);
+    tlsr8266_platform::mesh::node::update_local_status(&st_val_par);
+
+    #[cfg(test)]
+    status_probe::record(&st_val_par);
 }
 
 /// Queue one decoded frame for [`light_manager_task`].
@@ -228,11 +198,15 @@ pub fn apply(batch: LightCommandBatch) {
 
 #[cfg(test)]
 pub(crate) mod status_probe {
-    //! Host-test observer for [`super::set_status_update_hook`].
+    //! Host-test observer for [`super::device_status_update`].
     //!
-    //! The production hook is a plain `fn` pointer, so a test installs this
-    //! recorder and reads back the last status buffer it was handed plus how many
-    //! times it ran. The state is process-wide, so every test resets it first.
+    //! There is no hook to install any more: the lamp publishes straight into
+    //! the platform node table. This recorder captures the same buffer on its
+    //! way past and counts publisher calls so a test can still assert "reported
+    //! once". The state is process-wide, so every test resets it first.
+    //!
+    //! Only the lamp's own host tests read it, so it is compiled for `cfg(test)`
+    //! alone; a production image carries the direct call and nothing else.
 
     use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -240,18 +214,18 @@ pub(crate) mod status_probe {
     static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
     static CALLS: AtomicU32 = AtomicU32::new(0);
 
-    fn hook(data: &[u8]) {
+    pub(crate) fn record(data: &[u8]) {
         let byte0 = data.first().copied().unwrap_or(0xff) as u32;
         let byte1 = data.get(1).copied().unwrap_or(0xff) as u32;
         LAST.store(byte0 << 8 | byte1, Ordering::SeqCst);
         CALLS.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Clear the recorder and install it as the status hook.
+    /// Clear the recorder and the node table slot the next report lands in.
     pub(crate) fn reset() {
         LAST.store(u32::MAX, Ordering::SeqCst);
         CALLS.store(0, Ordering::SeqCst);
-        super::set_status_update_hook(hook);
+        tlsr8266_platform::mesh::node::reset_for_test();
     }
 
     pub(crate) fn calls() -> u32 {
@@ -312,16 +286,27 @@ mod tests {
     }
 
     #[test]
-    fn test_device_status_update_without_hook_is_a_no_op() {
+    fn test_device_status_update_publishes_into_the_node_table_without_registration() {
+        // No boot-time registration step exists any more: the report reaches the
+        // platform's node table by a direct call, so this is the whole contract.
         reset_for_test();
         status_probe::reset();
-        clear_status_update_hook();
+        light_onoff_hw(true);
 
-        // No publisher registered: the report must be dropped, not panic.
         device_status_update();
 
-        assert_eq!(status_probe::calls(), 0, "no hook, no publish");
-        assert_eq!(status_probe::last(), None);
+        let (par, miss) = {
+            let table = tlsr8266_platform::mesh::node::MESH_NODE_ST.lock();
+            (table[0].val.par, table[0].miss)
+        };
+        assert_eq!(par, [1, 0xff], "the lit lamp publishes [on, 0xff]");
+        assert_eq!(miss, 1, "the local node starts a fresh miss count");
+        assert_eq!(
+            tlsr8266_platform::mesh::node::report_mask_for_test()[0] & 1,
+            1,
+            "the local node is marked for status reporting"
+        );
+        assert_eq!(status_probe::calls(), 1, "one status report per update");
     }
 
     // --- LightCommand / decode_light_command / apply ---
@@ -511,9 +496,10 @@ mod tests {
 
     #[test]
     fn test_administration_and_ota_opcodes_decode_to_nothing() {
-        use mesh_protocol::mesh_types::{
+        use mesh_protocol::legacy::light::LIGHT_ADD_GRP_PARAM;
+        use mesh_protocol::legacy::platform::{
             CMD_END_OTA, CMD_OTA_DATA, CMD_START_OTA, LGT_CMD_CONFIG_DEV_ADDR, LGT_CMD_KICK_OUT,
-            LGT_CMD_LIGHT_CONFIG_GRP, LGT_CMD_MESH_PAIR, LGT_CMD_SET_MAC_ADDR, LIGHT_ADD_GRP_PARAM,
+            LGT_CMD_LIGHT_CONFIG_GRP, LGT_CMD_MESH_PAIR, LGT_CMD_SET_MAC_ADDR,
         };
 
         // A fully populated parameter block: only the opcode may decide, so no

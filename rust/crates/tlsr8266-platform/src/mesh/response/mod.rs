@@ -26,10 +26,10 @@
 use core::cmp::min;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8};
 
-use mesh_protocol::mesh_types::MESH_NODE_ST_VAL_LEN;
 use mesh_protocol::packet_types::{
     Packet, PacketAttCmd, PacketAttData, PacketAttValue, PacketL2capHead,
 };
+use mesh_protocol::platform::{MESH_NODE_ST_VAL_LEN, SLAVE_READ_STATUS_BUSY_TIMEOUT};
 use tlsr8266_hal::common::sync::{CriticalSectionMutex, SimplifyLS};
 use tlsr8266_hal::mcu::clock::{clock_time, CLOCK_SYS_CLOCK_1US};
 use tlsr8266_radio::types::{
@@ -37,7 +37,7 @@ use tlsr8266_radio::types::{
     PKT_ATT_DATA_STATUS_DATA, PKT_ATT_DATA_STATUS_PARAM, PKT_VAL_MAC_APP_RELAY_TIMING,
     PKT_VAL_MAC_APP_RESPONSE_TYPE,
 };
-use tlsr8266_radio::{radio_config, AttTxPacket, StatusEnqueueOutcome};
+use tlsr8266_radio::{radio_config, AttTxPacket};
 
 use crate::api::{MeshResponse, Product};
 use crate::mesh::addressing::device_address;
@@ -45,12 +45,13 @@ use crate::mesh::codec::{self, response_indicator, response_type, PKT_COMMAND, P
 use crate::mesh::node;
 use crate::mesh::queues::enqueue_mesh_tx;
 use crate::window;
+use crate::window::StatusEnqueueOutcome;
 
 /// Response opcode of a status read, i.e. `codec::legacy::CMD_READ_STATUS`.
 ///
 /// The codec keeps its opcode table private, so the one value this module needs
 /// to special-case is repeated here as a numeric legacy constant. The codec
-/// tests pin the same value to `mesh_protocol::mesh_types`.
+/// tests pin the same value to the protocol crate.
 const CMD_READ_STATUS: u8 = 0x1a;
 
 /// The reply-type marker the protocol sets on the first command byte.
@@ -428,7 +429,7 @@ pub fn enqueue_product_reply(request: &PacketAttValue, response: &MeshResponse) 
 /// platform owns the busy timestamp and the response state.
 pub fn on_status_timeout(now_tick: u32) {
     if SLAVE_READ_STATUS_BUSY.get() != 0
-        && tlsr8266_radio::types::SLAVE_READ_STATUS_BUSY_TIMEOUT * CLOCK_SYS_CLOCK_1US * 1000
+        && SLAVE_READ_STATUS_BUSY_TIMEOUT * CLOCK_SYS_CLOCK_1US * 1000
             < now_tick.wrapping_sub(DEVICE_STATUS_READ_BUSY_TIMESTAMP.get())
     {
         read_status_stop();

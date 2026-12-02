@@ -612,7 +612,7 @@ pub fn reset_for_test() {
 mod tests {
     use super::*;
     use crate::light::{apply, decode_light_command, status_probe};
-    use mesh_protocol::mesh_types::{
+    use mesh_protocol::legacy::light::{
         LGT_CMD_LIGHT_ONOFF, LGT_CMD_SET_LIGHT, LIGHT_OFF_PARAM, LIGHT_ON_PARAM,
     };
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;

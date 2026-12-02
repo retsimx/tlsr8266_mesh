@@ -18,13 +18,13 @@ The firmware builds entirely with LLVM: a forked ARM backend lowers whole-progra
 
 `sdk/build_firmware.py` (invoked by `make`) orchestrates the whole-module LLVM IR pipeline:
 
-1. **Generate per-crate LLVM IR**: Cargo builds `rust/Cargo.toml` (a six-crate workspace: the `tlsr8266_mesh` binary crate plus `crates/mesh-protocol`, `crates/tlsr8266-pac`, `crates/tlsr8266-hal`, `crates/tlsr8266-radio` and `crates/tlsr8266-platform`; `cargo build --package tlsr8266_mesh --lib --release -Z build-std=core --target thumbv6m-none-eabi --message-format=json`) with `RUSTFLAGS="--emit=llvm-ir"`, emitting `.ll` IR files for `core`, dependencies, and the first-party crates. `sdk/build_firmware.py` maps Cargo's JSON `compiler-artifact` records to their exact `.ll` modules and links all first-party modules.
+1. **Generate per-crate LLVM IR**: Cargo builds `rust/Cargo.toml` (a seven-package workspace: the two products `tlsr8266_mesh` and the non-shipping `fixture-product`, plus the `crates/mesh-protocol`, `crates/tlsr8266-pac`, `crates/tlsr8266-hal`, `crates/tlsr8266-radio` and `crates/tlsr8266-platform` libraries; `cargo build --package <package> --lib --release -Z build-std=core --target thumbv6m-none-eabi --message-format=json`, where `<package>` is the driver's `--package`, default `tlsr8266_mesh`) with `RUSTFLAGS="--emit=llvm-ir"`, emitting `.ll` IR files for `core`, dependencies, and the first-party crates. `sdk/build_firmware.py` maps Cargo's JSON `compiler-artifact` records to their exact `.ll` modules and links all first-party modules.
 
 2. **Link and optimize whole-program IR**: `llvm-link` merges all selected `.ll` modules into a single bitcode module (`merged.bc`), and `opt` runs the project optimization pipeline (`OPT_PASSES`, inline threshold `50`) to produce `merged_opt.bc`.
 
 3. **Emit a TC32 object**: A patched `llc` from our LLVM fork (`-march=thumb -mcpu=arm9 -mattr=+soft-float,-v6,+tc32`) lowers `merged_opt.bc` directly to an ELF object (`merged.o`) with `--filetype=obj --function-sections --data-sections`. The `+tc32` subtarget feature applies the top-nibble permutation at instruction-encode time; the assembler text layer is standard ARM Thumb-1 and needs no post-processing. The startup code (`reset` vectors and IRQ entry) is Rust `global_asm!` in `tlsr8266-hal`'s `rt` module (`rust/crates/tlsr8266-hal/src/rt/mod.rs`), so it is part of the same module; `RUSTFLAGS` also carries `-C target-feature=+tc32` so the per-CGU target attributes that accompany rustc's file-scope asm include the feature (otherwise `llc` would assemble those asm blocks with its own attribute-derived subtarget and skip the permutation). The five TC32-only status/IRQ instructions are written as pre-encoded `.short` values in that asm because rustc's embedded LLVM validates `global_asm!` but does not know them. The forked LLVM is available at: https://github.com/retsimx/llvm-project (see [LLVM build instructions](#llvm) below).
 
-4. **Link and convert**: `ld.lld --tc32 --gc-sections -T ./sdk/boot.link --defsym=BUILD_VERSION=<n>` links `merged.o` into `_build/lightblemesh`, and `llvm-objcopy -O binary` produces `_build/lightblemesh.bin`. The `--tc32` flag teaches the linker to encode `bl` relocations in TC32 form; `--defsym=BUILD_VERSION` injects the single-sourced version word (`rust/src/version.rs`) into the vector table at link time. No C runtime archive is linked; Rust's `compiler_builtins` supplies the helpers emitted by the backend.
+4. **Link and convert**: `ld.lld --tc32 --gc-sections -T <linker-script> --defsym=BUILD_VERSION=<n>` links `merged.o` into `_build/<image>` (`<linker-script>` is `--linker-script`, default `sdk/boot.link`; `<image>` is `--image-name`, default `lightblemesh`), and `llvm-objcopy -O binary` produces `_build/<image>.bin`. The `--tc32` flag teaches the linker to encode `bl` relocations in TC32 form; `--defsym=BUILD_VERSION` injects the single-sourced version word (`--version-file`, default `rust/src/version.rs`) into the vector table at link time. The same resolved linker-script path is the `-T` argument and the manifest's cache input, so a cache hit cannot claim a script the link did not use. No C runtime archive is linked; Rust's `compiler_builtins` supplies the helpers emitted by the backend.
 
 5. **Flash the firmware**: The binary is flashed to the MCU via SWire (`probe-tlsr`) or BLE/UART OTA.
 
@@ -62,9 +62,92 @@ From the repository root, run:
 make
 ```
 
-The built firmware will be in the `_build` directory (`_build/lightblemesh` and `_build/lightblemesh.bin`; use `make FEATURES=rtt` for RTT logging and `make check` to run `stack-check` and `image-size-check`). `sdk/build_firmware.py` resolves `llc`, `llvm-link`, `opt`, `ld.lld`, and `llvm-objcopy` from, in order, the `--llc`/`--llvm-link`/`--opt`/`--ld`/`--objcopy` flags, the `LLC`/`LLVM_LINK`/`OPT`/`LLD`/`LLVM_OBJCOPY` environment variables, a `.env` file at the repository root, and finally `../llvm/build/bin/<tool>`; `LLC=/path/to/llc make` still works because the Makefile forwards these as flags. Repeated `make` runs are incremental thanks to the per-feature manifest cache, and `make bump-version` is the explicit way to bump `BUILD_VERSION` (it now edits only `rust/src/version.rs`).
+The built firmware will be in the `_build` directory (`_build/lightblemesh` and `_build/lightblemesh.bin`; use `make FEATURES=rtt` for RTT logging and `make check` to run `stack-check` and `image-size-check`). `sdk/build_firmware.py` resolves `llc`, `llvm-link`, `opt`, `ld.lld`, and `llvm-objcopy` from, in order, the `--llc`/`--llvm-link`/`--opt`/`--ld`/`--objcopy` flags, the `LLC`/`LLVM_LINK`/`OPT`/`LLD`/`LLVM_OBJCOPY` environment variables, a `.env` file at the repository root, and finally `../llvm/build-native/bin/<tool>` then `../llvm/build/bin/<tool>`; `LLC=/path/to/llc make` still works because the Makefile forwards these as flags. Repeated `make` runs are incremental thanks to the per-feature manifest cache, and `make bump-version` is the explicit way to bump the lamp's `BUILD_VERSION` (it edits only `rust/src/version.rs`; a product with its own `--version-file` bumps that file itself).
 
 > **Clean builds on toolchain bumps:** Whenever `rust/rust-toolchain.toml` is bumped — especially across Cargo target-layout changes (such as Cargo 1.100+ moving build outputs from `deps/` to `build/<crate>/<hash>/out/`) — run `cd rust && cargo clean` (or `make distclean`) before rebuilding so stale `deps/` artifacts and new `build/` artifacts do not linger together in `rust/target/`. Use `make clean` to wipe `_build` alone, or `make distclean` to wipe `_build` and `rust/target/`.
+
+### Products and build inputs
+
+The build is parameterized by four independent product inputs rather than by a
+product preset table. `sdk/build_firmware.py` takes them as flags; the
+`Makefile` forwards its four variables verbatim and has no product literals of
+its own.
+
+| Flag | Driver default | Makefile variable | Selects |
+|---|---|---|---|
+| `--package` | `tlsr8266_mesh` | `PACKAGE` | the Cargo package to build |
+| `--image-name` | `lightblemesh` | `TARGET` | the ELF/BIN stem under `_build/<slug>/` and `_build/` |
+| `--version-file` | `rust/src/version.rs` | `VERSION_FILE` | the file holding `BUILD_VERSION` |
+| `--linker-script` | `sdk/boot.link` | `LINKER_SCRIPT` | the `ld.lld -T` script |
+
+`PACKAGE` and `TARGET` are deliberately separate: the package names the Cargo
+selection, the stem names the output. All four are cache inputs, so switching
+product, version source or linker script cannot reuse another selection's
+`merged.o`. The defaults reproduce the shipping light product exactly:
+`make` still writes `_build/lightblemesh` and `_build/lightblemesh.bin`.
+
+The second product in the tree is the non-shipping fixture
+(`rust/crates/fixture-product`, package `fixture-product`). It is built
+explicitly, never by `all` or `check`:
+
+```bash
+# driver form
+python3 sdk/build_firmware.py --package fixture-product \
+    --image-name fixture_switch \
+    --version-file rust/crates/fixture-product/src/version.rs
+
+# Makefile variable form
+make PACKAGE=fixture-product TARGET=fixture_switch \
+     VERSION_FILE=rust/crates/fixture-product/src/version.rs
+
+# with the fixture's own stack baseline and the shared image gate
+make fixture
+```
+
+The driver form resolves the LLVM tools exactly as `make` does (flags, then
+environment, then `.env`, then `../llvm/build-native/bin` and
+`../llvm/build/bin`); pass `--llc`/`--llvm-link`/`--opt`/`--ld`/`--objcopy` when
+the fork lives somewhere else.
+
+All three produce `_build/fixture_switch` and `_build/fixture_switch.bin`. A new
+product follows the same pattern with its own package, stem and version file.
+[products.md](products.md) documents the contract a product implements and the
+gates it has to pass.
+
+The fixture exists to prove the product boundary links; it is not a supported
+appliance and is never a release artifact. `sdk/check_layering.py` enforces that
+(`non-shipping fixtures`), including that its image stem never reaches the
+default/`check` surface or a CI artifact upload.
+
+### Protocol module ownership
+
+`mesh-protocol` is partitioned by *owner*, not by convenience, so a layer
+cannot accidentally acquire another layer's wire vocabulary:
+
+| Module | Holds | Who may name it |
+|---|---|---|
+| `mesh_protocol::platform` | product-neutral envelope facts the platform composes: node-record lengths, status value/cadence/timeout budget, address masks, `START_UP_FLAG`, pairing opcodes | platform, product |
+| `mesh_protocol::legacy::platform` | deployed Telink opcodes the platform answers: pairing, administration, OTA, link-level reports | platform, product |
+| `mesh_protocol::legacy::light` | the lamp-only opcodes and payload parameters | the lamp product only |
+| `mesh_protocol::mesh_types` | packed structs (`MeshNodeStValT`, `MeshNodeStT`, `PairState`, `OtaState`) and the pure layout functions that derive from the platform constants | every consumer |
+| `packet_types`, `service`, `uart`, `crc` | frame layouts, UUIDs, UART framing, CRC | every consumer |
+
+The split is physical, and `sdk/check_layering.py` enforces both directions:
+
+- `platform-legacy-split` — `tlsr8266-platform` production code may name
+  `mesh_protocol::platform` and `mesh_protocol::legacy::platform` but never
+  `mesh_protocol::legacy::light`.
+- `radio-legacy-purity` — `tlsr8266-radio` production code may carry the frame
+  layouts in `mesh_protocol::packet_types`, but may not name `legacy::*`,
+  `platform`, or the legacy/status identifiers the split moved out of it. The
+  live `RadioCoexistence` link/security methods are the sanctioned seam and are
+  not banned.
+- `fixture-purity` / `product-purity` — neither product may name the other's
+  vocabulary.
+
+There are no re-export shims. `mesh_types` keeps no `pub const` of a moved name,
+so a consumer that still expects a constant there fails to compile instead of
+following an alias.
 
 ## Testing
 
@@ -74,7 +157,7 @@ ships on the MCU runs unmodified against faked hardware on the host. This works
 by remapping the register space of the MCU to a local byte array that is
 read/written instead and can be asserted on by tests.
 
-To run the test suite, an x86 compatible machine is needed, and there is a helper script which runs the whole workspace (all five crates) in a single process against the 32-bit target that matches the MCU's pointer width:
+To run the test suite, an x86 compatible machine is needed, and there is a helper script which runs the whole workspace (every package, including the non-shipping fixture) in a single process against the 32-bit target that matches the MCU's pointer width:
 
 ```bash
 ./rust/run_tests.sh
@@ -111,8 +194,8 @@ it is needed.
 | `fake_crypto` | `tlsr8266_hal::mcu::crypto::fake_crypto` | AES transport: `FakeAesMode::SoftwareAes` (default; real FIPS-197 in pure Rust) or `MmioRegisters` for tests whose subject is the `0x540`/`0x548`/`0x550` write-poll-read sequence. |
 
 The radio crate sits below the application layer and therefore never calls into
-it directly: those edges are seams installed at boot, and host tests install
-their own implementations through the same functions.
+it directly: those edges are the `RadioCoexistence` trait, and host tests supply
+their own implementation of the same trait.
 
 | Seam | Path | Purpose |
 |---|---|---|
@@ -120,7 +203,15 @@ their own implementations through the same functions.
 | `reset_for_test` | `tlsr8266_platform::uart` | Clear the platform UART transport: TX/RX queue contents, latches, flags and drop counters. |
 | `queues::reset_for_test` | `tlsr8266_platform::mesh::queues` | Clear the mesh RX/TX queues and their drop counters. |
 
-The boot-time configuration seam is
+These are typed trait implementations, not registries. F-14 (#125) deleted the
+last project-owned function-pointer hook (`light::set_status_update_hook` and its
+`STATUS_UPDATE_HOOK` static): the lamp now calls
+`tlsr8266_platform::mesh::node::update_local_status` directly, and the
+`hook-field` rule rejects a stored `fn(...)` type in the radio, the platform or
+the firmware's `{app,irq,light,product}` modules. A `fn(&Spawner)` *parameter*
+(`runtime::boot`) and `impl Fn` bounds remain legal.
+
+The boot-time configuration injection is
 `tlsr8266_platform::install_config(identity, radio)`: it installs the radio
 configuration, remembers the product's `FirmwareIdentity` and derives the rest
 of the boot state from the two — the default mesh credentials and the

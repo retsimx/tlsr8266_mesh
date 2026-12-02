@@ -505,9 +505,6 @@ mod tests {
         STUB_PAIRING_UNSETTLED.set(false);
         FLASH_CONFIGURATION_INDEX.set(0);
 
-        crate::coex::TestRadioCoexistence::set_read_pointer(0);
-        crate::coex::TestRadioCoexistence::set_write_pointer(0);
-
         // Reset channel map to known state and seed the packet-init copy so a
         // "not rebuilt" assertion has something to compare against.
         {

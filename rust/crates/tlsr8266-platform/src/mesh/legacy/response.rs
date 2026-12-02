@@ -1,9 +1,10 @@
 //! The legacy mesh administration query responses.
 
-use mesh_protocol::mesh_types::{
-    GET_DEV_ADDR, GET_GROUP1, GET_GROUP2, GET_GROUP3, GET_USER_NOTIFY, MAX_GROUP_COUNT,
+use mesh_protocol::legacy::platform::{
+    GET_DEV_ADDR, GET_GROUP1, GET_GROUP2, GET_GROUP3, GET_USER_NOTIFY,
 };
 use mesh_protocol::packet_types::PacketAttValue;
+use mesh_protocol::platform::MAX_GROUP_COUNT;
 
 use super::{RSP_DEV_ADDR, RSP_GROUP1, RSP_GROUP2, RSP_GROUP3, RSP_USER_NOTIFY};
 

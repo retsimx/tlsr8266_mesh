@@ -23,14 +23,15 @@ Model and caveats (reported alongside the result):
   * Indirect dispatch (``fn`` pointers, ``bx rN`` / legacy ``tjex``) has no
     ``bl`` edge to walk, so the known dispatchers are declared explicitly in
     ``INDIRECT_EDGES`` (caller substring -> callee substrings, resolved against
-    the linked symbols). That covers every remaining fn-pointer seam: the light
-    subsystem's status-update hook (``light::notify_status_update``, which the
-    composition root points at ``platform::mesh::node::update_local_status``)
-    plus the three embassy-channel waker pads F-11 (#122) inlined. The
-    ``logging`` / ``uart`` seams C-8 (#70) introduced (``LogSinks``,
+    the linked symbols). That covers the three embassy-channel waker pads F-11
+    (#122) inlined into the platform. The former light status hook
+    (``light::notify_status_update`` -> ``platform::mesh::node::update_local_status``)
+    was deleted by F-14 (#125): ``device_status_update`` now calls the platform
+    publisher directly, so that call has a real ``bl`` edge and needs no row.
+    The ``logging`` / ``uart`` seams C-8 (#70) introduced (``LogSinks``,
     ``UartTxOps`` and the UART command handler) were retired by F-12 (#123):
     the transport lives in ``tlsr8266-platform::uart`` and names its callers
-    directly, so the table is now 4 legacy edges and carries no app-callback,
+    directly, so the table is now 3 legacy edges and carries no app-callback,
     mesh-relay, OTA or UART/log row.
     An indirect dispatch pushes a return address,
     so it is modelled as a *normal* call, never a tail call. Every entry must
@@ -140,10 +141,12 @@ WORD_RE = re.compile(
 # F-11 (#122) deleted the radio ``BleAppHooks`` / ``MeshEventHooks`` mesh seams
 # (``emit_light_event``, ``on_light_data``, ``on_light_response``,
 # ``on_uart_mesh_rx``, ``dispatch_uart_mesh_rx``): the platform router now owns
-# mesh delivery and calls ``P::on_mesh`` / ``Product::on_event`` directly. The
-# light status hook survives, but it now points at the platform node table
-# (``platform::mesh::node::update_local_status``) instead of the radio's
-# ``ll_device_status_update``, so its callee pattern moved with it.
+# mesh delivery and calls ``P::on_mesh`` / ``Product::on_event`` directly.
+#
+# F-14 (#125) deleted the last one: the light status hook. The lamp's
+# ``device_status_update`` now calls
+# ``platform::mesh::node::update_local_status`` directly, so the old
+# ``notify_status_update`` dispatcher is gone and its row with it.
 #
 # F-11 also inlined the embassy channel/signal waker dispatch into three
 # platform functions. Thumb-1 has no ``blx reg``, so the ARM asm printer emits a
@@ -153,11 +156,10 @@ WORD_RE = re.compile(
 # ``embassy_executor::raw::waker::wake``. Those three rows keep the pad's real
 # callee charged instead of scoring it as 0 B.
 #
-# The table is 4 entries. A row for a symbol that no longer exists is a hard
+# The table is 3 entries. A row for a symbol that no longer exists is a hard
 # gate failure (``_resolve_one``), so leaving a stale row in would fail every
 # build.
 INDIRECT_EDGES: dict[str, tuple[str, ...]] = {
-    "notify_status_update": ("update_local_status",),
     "mesh::queues::submit_frame": ("waker::wake",),
     "mesh::queues::enqueue_mesh_tx": ("waker::wake",),
     "mesh::router::dispatch_local": ("waker::wake",),

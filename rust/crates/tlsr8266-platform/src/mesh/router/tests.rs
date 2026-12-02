@@ -3,7 +3,8 @@
 use super::*;
 use core::sync::atomic::{AtomicBool, AtomicU32};
 
-use mesh_protocol::mesh_types as wire;
+use mesh_protocol::legacy::light as wire_light;
+use mesh_protocol::legacy::platform as wire;
 use mesh_protocol::packet_types::{MeshPkt, PacketAttWrite, PacketL2capHead};
 use tlsr8266_hal::mcu::clock::fake_clock;
 use tlsr8266_radio::host_mmio::FakeMmio;
@@ -262,10 +263,10 @@ fn queued(index: usize) -> crate::mesh::queues::SendPkt {
 fn numeric_legacy_constants_match_the_wire_protocol() {
     assert_eq!(CMD_CONFIG_GROUP, wire::LGT_CMD_LIGHT_CONFIG_GRP);
     assert_eq!(CMD_CONFIG_DEV_ADDR, wire::LGT_CMD_CONFIG_DEV_ADDR);
-    assert_eq!(CMD_READ_STATUS, wire::LGT_CMD_LIGHT_READ_STATUS);
-    assert_eq!(CMD_GROUP_REQ, wire::LGT_CMD_LIGHT_GRP_REQ);
+    assert_eq!(CMD_READ_STATUS, wire_light::LGT_CMD_LIGHT_READ_STATUS);
+    assert_eq!(CMD_GROUP_REQ, wire_light::LGT_CMD_LIGHT_GRP_REQ);
     assert_eq!(CMD_USER_NOTIFY_REQ, wire::LGT_CMD_USER_NOTIFY_REQ);
-    assert_eq!(CMD_ACK, wire::LGT_CMD_LIGHT_ACK);
+    assert_eq!(CMD_ACK, wire_light::LGT_CMD_LIGHT_ACK);
 
     assert_eq!(IND_STATUS, wire::GET_STATUS);
     assert_eq!(IND_GROUP1, wire::GET_GROUP1);
@@ -703,7 +704,7 @@ fn bridge_group_request_uses_the_parameterised_slot() {
     );
     assert_eq!(
         response::SLAVE_READ_STATUS_BUSY.load(Ordering::Relaxed),
-        wire::LGT_CMD_LIGHT_GRP_RSP2
+        wire_light::LGT_CMD_LIGHT_GRP_RSP2
     );
 }
 
@@ -746,7 +747,7 @@ fn bridge_product_reply_goes_to_the_ble_status_window() {
     reset();
 
     let mut response = MeshResponse::new();
-    response.command = [wire::LGT_CMD_LIGHT_STATUS, 0, 0];
+    response.command = [wire_light::LGT_CMD_LIGHT_STATUS, 0, 0];
     response.payload[..2].copy_from_slice(&[0xab, 0xcd]);
     response.len = 2;
     *PRODUCT_RESPONSE.lock() = response;
@@ -773,7 +774,7 @@ fn bridge_product_reply_goes_to_the_ble_status_window() {
     let status = crate::window::peek_status_response().expect("bridged product reply");
     assert_eq!(
         status.att_data().dat[7],
-        wire::LGT_CMD_LIGHT_STATUS | RESPONSE_MARKER
+        wire_light::LGT_CMD_LIGHT_STATUS | RESPONSE_MARKER
     );
     assert_eq!(&status.att_data().dat[10..12], &[0xab, 0xcd]);
 
@@ -789,7 +790,7 @@ fn aux_product_reply_still_goes_to_the_rf_queue() {
     reset();
 
     let mut response = MeshResponse::new();
-    response.command = [wire::LGT_CMD_LIGHT_STATUS, 0, 0];
+    response.command = [wire_light::LGT_CMD_LIGHT_STATUS, 0, 0];
     response.payload[..2].copy_from_slice(&[0xab, 0xcd]);
     response.len = 2;
     *PRODUCT_RESPONSE.lock() = response;

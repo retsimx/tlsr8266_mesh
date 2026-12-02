@@ -5,9 +5,8 @@ use core::marker::PhantomData;
 use mesh_protocol::packet_types::Packet;
 use tlsr8266_hal::common::sync::SimplifyLS;
 use tlsr8266_radio::{
-    AdvertisementSlot, AttTxPacket, AuxiliaryRfPlan, ConnectionPlan, ConnectionSlot, FrameAuth,
-    LinkAction, LinkEvent, LinkIdentity, ListenSlot, QueueFull, RadioAction, RadioCoexistence,
-    RadioFrame, RxContext, StatusEnqueueOutcome,
+    AdvertisementSlot, AttTxPacket, ConnectionPlan, ConnectionSlot, FrameAuth, LinkAction,
+    LinkEvent, LinkIdentity, QueueFull, RadioAction, RadioCoexistence, RadioFrame,
 };
 
 use crate::api::Product;
@@ -68,17 +67,6 @@ impl<P: Product> RadioCoexistence for PlatformRadio<P> {
         }
     }
 
-    fn auxiliary_rf() -> AuxiliaryRfPlan {
-        AuxiliaryRfPlan {
-            access_code: 0,
-            listen_channels: [0; 4],
-        }
-    }
-
-    fn on_aux_receive(_frame: &RadioFrame, _context: RxContext) -> RadioAction {
-        RadioAction::Ignore
-    }
-
     fn submit_aux_frame(frame: RadioFrame) -> Result<(), QueueFull> {
         if crate::mesh::queues::submit_frame(frame) {
             Ok(())
@@ -98,10 +86,6 @@ impl<P: Product> RadioCoexistence for PlatformRadio<P> {
 
     fn on_connection_slot(slot: ConnectionSlot) -> ConnectionPlan {
         crate::ota::poll_connection_slot::<P>(slot.current_tick)
-    }
-
-    fn on_aux_listen_slot(_slot: ListenSlot) -> RadioAction {
-        RadioAction::Ignore
     }
 
     fn on_post_advertisement(_slot: AdvertisementSlot) -> RadioAction {
@@ -151,14 +135,6 @@ impl<P: Product> RadioCoexistence for PlatformRadio<P> {
         }
     }
 
-    fn on_bulk_gatt_write(l2cap_len: u16, payload: &[u8]) {
-        crate::ota::gatt::on_write::<P>(l2cap_len, payload);
-    }
-
-    fn on_bulk_gatt_read() {
-        crate::ota::gatt::on_read();
-    }
-
     #[inline(never)]
     fn handle_att(packet: &Packet) -> Option<Packet> {
         tlsr8266_radio::GattServer::<crate::gatt::PlatformGatt<P>>::new(
@@ -167,32 +143,8 @@ impl<P: Product> RadioCoexistence for PlatformRadio<P> {
         .handle_packet(packet)
     }
 
-    fn start_status_window() -> bool {
-        crate::window::start_status_window()
-    }
-
-    fn stop_status_window() {
-        crate::window::stop_status_window();
-    }
-
-    fn enqueue_status_response(source_addr: u8, packet: &Packet) -> StatusEnqueueOutcome {
-        crate::window::enqueue_status_response(source_addr, packet)
-    }
-
-    fn peek_status_response() -> Option<Packet> {
-        crate::window::peek_status_response()
-    }
-
-    fn advance_status_response() {
-        crate::window::advance_status_response();
-    }
-
     fn auth_aux_frame(packet: &mut Packet) -> FrameAuth {
         crate::mesh::security::auth_aux_frame(packet)
-    }
-
-    fn auth_gatt_frame(packet: &mut Packet) -> FrameAuth {
-        crate::mesh::security::auth_gatt_frame(packet)
     }
 
     fn encrypt_tx_packet(packet: &mut Packet) {
@@ -225,15 +177,6 @@ impl<P: Product> RadioCoexistence for PlatformRadio<P> {
 
     fn session_authenticated() -> bool {
         crate::mesh::security::login_ok()
-    }
-
-    fn on_pair_write(payload: &[u8]) {
-        crate::mesh::pairing::pair_write_payload(payload);
-        crate::mesh::events::deliver::<P>();
-    }
-
-    fn on_pair_read() {
-        crate::mesh::pairing::pair_read_arm();
     }
 
     fn service_pairing() {

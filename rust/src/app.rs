@@ -70,8 +70,8 @@ pub(crate) const RADIO_CONFIG: tlsr8266_radio::RadioConfig = tlsr8266_radio::Rad
 /// Boot order is normative (design 018 §5) and is a composition of platform
 /// steps: `runtime::boot` in `main_entrypoint` has already run the OTA recovery
 /// before any clock or IRQ exists, then this task brings the peripherals up
-/// through `runtime::platform_init`, words and prints the reset reason, installs
-/// the remaining cross-layer hook **before** `rf_drv_init` populates the
+/// through `runtime::platform_init`, words and prints the reset reason,
+/// installs the board configuration **before** `rf_drv_init` populates the
 /// radio, and only then starts the platform task set and enters the main loop.
 #[embassy_executor::task]
 pub async fn main_task(spawner: Spawner) {
@@ -80,7 +80,6 @@ pub async fn main_task(spawner: Spawner) {
     // 28-handle GATT profile here proves the platform/product split links.
     let _light_platform = LightPlatform::new();
     let _light_gatt = LightPlatformGatt::legacy_profile();
-    let _light_rf_plan = <LightPlatformRadio as tlsr8266_radio::RadioCoexistence>::auxiliary_rf();
 
     // Clock, DMA, GPIO, IRQ and the platform-owned UART transport, then the
     // retained-state read. The banner wording stays here: the platform reports
@@ -93,11 +92,6 @@ pub async fn main_task(spawner: Spawner) {
         BUILD_VERSION,
         if is_16mhz_xtal() { 16 } else { 12 }
     );
-
-    // The light subsystem owns the lamp but not the mesh node table: publish its
-    // on/off state through the platform's status hook instead of letting `light`
-    // depend on the mesh runtime. Registered here, before any mesh traffic exists.
-    crate::light::set_status_update_hook(tlsr8266_platform::mesh::node::update_local_status);
 
     // Install the board configuration and the firmware identity before the
     // radio starts: the first advertisement must already carry the vendor id,

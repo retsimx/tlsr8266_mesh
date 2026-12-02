@@ -15,7 +15,7 @@
 //! the platform envelopes and transmits it. This module never writes a frame
 //! header, source, destination or sequence number.
 
-use mesh_protocol::mesh_types::{LGT_CMD_LIGHT_READ_STATUS, LGT_CMD_LIGHT_STATUS};
+use mesh_protocol::legacy::light::{LGT_CMD_LIGHT_READ_STATUS, LGT_CMD_LIGHT_STATUS};
 use tlsr8266_platform::api::{MeshRequest, MeshResponse, ProductResult};
 
 use crate::light;
@@ -75,10 +75,11 @@ fn build_status_reply(response: &mut MeshResponse) -> ProductResult {
 mod tests {
     use super::*;
     use crate::light::transitions::{is_light_off, light_onoff_hw};
-    use mesh_protocol::mesh_types::{
-        LGT_CMD_LIGHT_CONFIG_GRP, LGT_CMD_LIGHT_ONOFF, LGT_CMD_SET_LIGHT, LIGHT_ADD_GRP_PARAM,
-        LIGHT_OFF_PARAM, LIGHT_ON_PARAM,
+    use mesh_protocol::legacy::light::{
+        LGT_CMD_LIGHT_ONOFF, LGT_CMD_SET_LIGHT, LIGHT_ADD_GRP_PARAM, LIGHT_OFF_PARAM,
+        LIGHT_ON_PARAM,
     };
+    use mesh_protocol::legacy::platform::LGT_CMD_LIGHT_CONFIG_GRP;
 
     /// A canonical payload with `op` and a parameter block.
     fn payload(op: u8, params: [u8; 16]) -> [u8; 17] {

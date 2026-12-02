@@ -1,24 +1,18 @@
-//! Mesh node status records, pairing protocol constants, light control commands
-//! and OTA wire constants.
+//! Mesh node status records, the pairing state machine's states and the packed
+//! wire layouts shared by both ends.
 //!
-//! Both ends of the wire agree on these byte layouts and discriminants: the
-//! status advertisement payload, the pairing opcodes the central writes, the
-//! pairing state machine the firmware reports back, the light control commands
-//! and their parameters, and the OTA opcodes and completion states exchanged
-//! during a firmware transfer.
+//! The byte layouts and discriminants here describe a *record* rather than a
+//! command: the status advertisement record, the pairing state the firmware
+//! reports back, and the OTA completion state. The envelope values they are
+//! built from live in [`crate::platform`]; the deployed Telink opcodes live in
+//! [`crate::legacy`].
 
 use bytemuck::{Pod, Zeroable};
 
-pub const MESH_NODE_ST_VAL_LEN: usize = 4;
-// MIN: 4,   MAX: 10
-pub const MESH_NODE_ST_PAR_LEN: usize = MESH_NODE_ST_VAL_LEN - 2;
-
-/// Size of the status value region in one status advertisement packet.
-///
-/// `mesh_node_adv_status` fills `MESH_STATUS_VALUE_LEN` bytes and
-/// `rf_link_rc_data` decodes exactly the same span, so this is the single
-/// source of truth for the per-packet record capacity.
-pub const MESH_STATUS_VALUE_LEN: usize = 24;
+use crate::platform::{
+    MESH_NODE_MAX_NUM, MESH_NODE_ST_PAR_LEN, MESH_STATUS_RECORDS_PER_PACKET, MESH_STATUS_SWEEP_MS,
+    MESH_STATUS_TIMEOUT_SAFETY_FACTOR, MESH_STATUS_TX_CADENCE_MS, ONLINE_STATUS_TIMEOUT,
+};
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C, packed)]
@@ -94,42 +88,6 @@ impl From<u8> for PairState {
     }
 }
 
-// Pairing Opcodes - Used in pair_write to identify the command type
-pub const PAIR_OP_EXCHANGE_RANDOM: u8 = 0x01; // Exchange random challenge
-pub const PAIR_OP_SET_MESH_NAME: u8 = 0x04; // Set mesh network name
-pub const PAIR_OP_SET_MESH_PASSWORD: u8 = 0x05; // Set mesh network password
-pub const PAIR_OP_SET_MESH_LTK: u8 = 0x06; // Set long-term key
-pub const PAIR_OP_GET_MESH_LTK: u8 = 0x08; // Request long-term key
-pub const PAIR_OP_RESET_MESH: u8 = 0x0A; // Reset mesh configuration
-pub const PAIR_OP_VERIFY_CREDENTIALS: u8 = 0x0C; // Verify credentials
-pub const PAIR_OP_DELETE_PAIRING: u8 = 0x0E; // Delete pairing information
-
-// --- Light control commands and mesh status timing ------------------------
-
-pub const ONLINE_STATUS_TIMEOUT: u32 = 3000;
-
-/// Effective measured status advertisement period in ms.
-///
-/// The configured interval is `SEND_MESH_STATUS_INTERVAL_MS` (200 ms) but the
-/// measured mean is ~226 ms and the worst case ~277 ms, so the deadline derives
-/// from this conservative round-up rather than the optimistic nominal value.
-pub const MESH_STATUS_TX_CADENCE_MS: u32 = 250;
-
-/// Loss/jitter safety margin applied to the coverage period.
-///
-/// This is deliberately *not* a hop-count multiplier: a relayed record is
-/// refreshed once per coverage sweep, so the margin absorbs packet loss and
-/// jitter (one successful window plus three missed windows).
-pub const MESH_STATUS_TIMEOUT_SAFETY_FACTOR: u32 = 4;
-
-/// Remote node records carried per status advertisement packet.
-///
-/// A status value region holds `MESH_STATUS_VALUE_LEN / MESH_NODE_ST_VAL_LEN`
-/// records and the first is always this device, leaving 5 remote records. The
-/// `const _` assertion in `mesh_management` fails the build if this drifts from
-/// the wire capacity used by `mesh_node_adv_status`/`rf_link_rc_data`.
-pub const MESH_STATUS_RECORDS_PER_PACKET: u32 = 5;
-
 /// Cadence-derived offline deadline in ms for a mesh of `node_count` known
 /// nodes (self included), clamped to [`ONLINE_STATUS_TIMEOUT`].
 ///
@@ -151,13 +109,6 @@ pub fn mesh_status_timeout_ms(node_count: u32) -> u32 {
     (coverage_ms * MESH_STATUS_TIMEOUT_SAFETY_FACTOR).max(ONLINE_STATUS_TIMEOUT)
 }
 
-/// Status sweep cadence in ms: `mesh_node_flush_status` runs at most this often.
-///
-/// Each run advances every online remote's `miss` counter by one, so a node's
-/// age in sweeps is `miss - 1` and the offline deadline in sweeps is the
-/// deadline in ms divided by this cadence.
-pub const MESH_STATUS_SWEEP_MS: u32 = 500;
-
 /// Offline deadline expressed in [`MESH_STATUS_SWEEP_MS`] sweeps for a mesh of
 /// `node_count` nodes, clamped to `1..=254`.
 ///
@@ -169,90 +120,10 @@ pub fn mesh_status_offline_sweeps(node_count: u32) -> u8 {
     sweeps.clamp(1, 254) as u8
 }
 
-pub const MAX_GROUP_COUNT: u8 = 8;
-
-//app use
-pub const PAR_READ_MESH_PAIR_CONFIRM: u8 = 0x0a;
-
-// op cmd 11xxxxxxzzzzzzzzzzzzzzzz z's=VENDOR_ID  xxxxxx=LGT_CMD_
-pub const LGT_CMD_NOTIFY_MESH: u8 = 0x02;
-//internal use
-pub const LGT_CMD_MESH_PAIR: u8 = 0x09;
-pub const LGT_CMD_MESH_CMD_NOTIFY: u8 = 0x0a;
-pub const CMD_NOTIFY_MESH_PAIR_END: u8 = 0x00;
-
-pub const LGT_CMD_LIGHT_ONOFF: u8 = 0x10;
-//internal use
-pub const LGT_CMD_LIGHT_GRP_RSP1: u8 = 0x14;
-//get group rsp: 8groups low 1bytes
-pub const LGT_CMD_LIGHT_GRP_RSP2: u8 = 0x15;
-//get group rsp: front 4groups 2bytes
-pub const LGT_CMD_LIGHT_GRP_RSP3: u8 = 0x16;
-//get group rsp: behind 4groups 2bytes
-pub const LGT_CMD_LIGHT_CONFIG_GRP: u8 = 0x17;
-//add or del group
-//internal use
-pub const LGT_CMD_LIGHT_READ_STATUS: u8 = 0x1a;
-//get status req
-pub const LGT_CMD_LIGHT_STATUS: u8 = 0x1b;
-//get status rsp
-pub const LGT_CMD_LIGHT_GRP_REQ: u8 = 0x1d;
-//get group req
-pub const LGT_CMD_CONFIG_DEV_ADDR: u8 = 0x20;
-//add device address
-pub const DEV_ADDR_PAR_WITH_MAC: u8 = 0x01;
-pub const LGT_CMD_DEV_ADDR_RSP: u8 = 0x21;
-//rsp
-pub const LGT_CMD_KICK_OUT: u8 = 0x23;
-
-pub const LGT_CMD_USER_NOTIFY_REQ: u8 = 0x2a;
-pub const LGT_CMD_USER_NOTIFY_RSP: u8 = 0x2b;
-
-pub const LGT_CMD_SET_LIGHT: u8 = 0x30;
-pub const LGT_CMD_SET_MAC_ADDR: u8 = 0x31;
-pub const LGT_POWER_ON: u8 = 0x32;
-pub const LGT_PANIC_MSG: u8 = 0x34;
-
-// Sent to acknowledge a non-notify message
-pub const LGT_CMD_LIGHT_ACK: u8 = 0x35;
-
-pub const GET_STATUS: u8 = 0;
-pub const GET_GROUP1: u8 = 1;
-// return 8 GROUP_ADDRESS(low 1byte)
-pub const GET_GROUP2: u8 = 2;
-// return front 4 GROUP_ADDRESS
-pub const GET_GROUP3: u8 = 3;
-// return behind 4 GROUP_ADDRESS
-pub const GET_DEV_ADDR: u8 = 4;
-// return device address
-pub const GET_USER_NOTIFY: u8 = 7;
-// return user notify info
-pub const CMD_START_OTA: u8 = 8;
-pub const CMD_OTA_DATA: u8 = 9;
-pub const CMD_END_OTA: u8 = 10;
-
-pub const LGT_CMD_SET_MESH_INFO: u8 = 0xc5;
-pub const LGT_CMD_SET_DEV_ADDR: u8 = 0xc6;
-pub const LGT_CMD_DEL_PAIR: u8 = 0xc7;
-pub const LGT_CMD_MESH_PAIR_TIMEOUT: u8 = 0xcf;
-
-pub const LIGHT_OFF_PARAM: u8 = 0x00;
-pub const LIGHT_ON_PARAM: u8 = 0x01;
-
-pub const LIGHT_ADD_GRP_PARAM: u8 = 0x01;
-pub const LIGHT_DEL_GRP_PARAM: u8 = 0x00;
-
-pub const DEVICE_ADDR_MASK_DEFAULT: u16 = 0x7FFF;
-
-pub const MESH_NODE_MAX_NUM: usize = 64;
-pub const MESH_NODE_MASK_LEN: usize = (MESH_NODE_MAX_NUM + 31) >> 5;
-
 #[inline(always)]
 pub fn is_unicast_addr(p_addr: &[u8]) -> bool {
     p_addr[1] & 0x80 == 0
 }
-
-// --- OTA transfer ---------------------------------------------------------
 
 /// OTA transfer completion state, shared by both ends of the wire.
 #[repr(C)]
@@ -265,30 +136,6 @@ pub enum OtaState {
     MasterOtaRebootOnly = 3,
 }
 
-/// Boot flag word written into the new-firmware header.
-pub const START_UP_FLAG: u32 = 0x544c4e4b;
-
-/// Default mesh-OTA supervision timeout, in seconds.
-pub const RF_SLAVE_OTA_TIMEOUT_DEFAULT_SECONDS: u16 = 30;
-
-// OTA opcodes; `LGT_CMD_*` shares the `11xxxxxxzzzzzzzzzzzzzzzz` command space
-// with the light commands. The `_REQ`/`_RSP` pairs are contiguous by design.
-pub const LGT_CMD_START_OTA_REQ: u8 = 0x24;
-pub const LGT_CMD_START_OTA_RSP: u8 = 0x25;
-pub const LGT_CMD_OTA_DATA_REQ: u8 = 0x26;
-pub const LGT_CMD_OTA_DATA_RSP: u8 = 0x27;
-pub const LGT_CMD_END_OTA_REQ: u8 = 0x28;
-pub const LGT_CMD_END_OTA_RSP: u8 = 0x29;
-
-// Product-neutral aliases for the three OTA response opcodes. The OTA engine is
-// owned by `tlsr8266-platform`, which may not name `lgt_*` identifiers
-// (`sdk/check_layering.py` bans them there). The aliases carry the *same*
-// values as the `LGT_CMD_*` constants, so there is still exactly one wire
-// contract.
-pub const OTA_CMD_START_RSP: u8 = LGT_CMD_START_OTA_RSP;
-pub const OTA_CMD_DATA_RSP: u8 = LGT_CMD_OTA_DATA_RSP;
-pub const OTA_CMD_END_RSP: u8 = LGT_CMD_END_OTA_RSP;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,38 +147,6 @@ mod tests {
         assert_eq!(OtaState::Ok as u8, 1);
         assert_eq!(OtaState::Error as u8, 2);
         assert_eq!(OtaState::MasterOtaRebootOnly as u8, 3);
-    }
-
-    /// The boot flag and supervision timeout are shared with the host tooling
-    /// and the new-firmware header, so their values are part of the contract.
-    #[test]
-    fn ota_wire_constants_are_pinned() {
-        assert_eq!(START_UP_FLAG, 0x544c4e4b);
-        assert_eq!(RF_SLAVE_OTA_TIMEOUT_DEFAULT_SECONDS, 30);
-    }
-
-    /// Six contiguous opcodes: start, data and end each with a request and a
-    /// response.
-    #[test]
-    fn ota_opcodes_are_pinned() {
-        assert_eq!(LGT_CMD_START_OTA_REQ, 0x24);
-        assert_eq!(LGT_CMD_START_OTA_RSP, 0x25);
-        assert_eq!(LGT_CMD_OTA_DATA_REQ, 0x26);
-        assert_eq!(LGT_CMD_OTA_DATA_RSP, 0x27);
-        assert_eq!(LGT_CMD_END_OTA_REQ, 0x28);
-        assert_eq!(LGT_CMD_END_OTA_RSP, 0x29);
-    }
-
-    /// The product-neutral aliases exist so `tlsr8266-platform` can name the
-    /// response opcodes without `lgt_*`; they must pin the same wire values.
-    #[test]
-    fn ota_response_aliases_match_legacy_opcodes() {
-        assert_eq!(OTA_CMD_START_RSP, LGT_CMD_START_OTA_RSP);
-        assert_eq!(OTA_CMD_DATA_RSP, LGT_CMD_OTA_DATA_RSP);
-        assert_eq!(OTA_CMD_END_RSP, LGT_CMD_END_OTA_RSP);
-        assert_eq!(OTA_CMD_START_RSP, 0x25);
-        assert_eq!(OTA_CMD_DATA_RSP, 0x27);
-        assert_eq!(OTA_CMD_END_RSP, 0x29);
     }
 
     /// Tests the is_unicast_addr function.

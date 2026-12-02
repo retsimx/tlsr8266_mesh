@@ -9,7 +9,7 @@
 //!
 //! The protocol predates the platform split, so the wire opcodes are repeated
 //! here as numeric constants ([`legacy`]) instead of being named from
-//! `mesh_protocol::mesh_types`; the unit tests pin every value back to that
+//! `mesh_protocol::legacy`; the unit tests pin every value back to that
 //! module so a protocol change fails the build rather than drifting.
 
 use heapless::Deque;
@@ -23,7 +23,7 @@ use tlsr8266_radio::types::{INTERNAL_PAR_RETRANSMIT_COUNT, INTERNAL_PAR_SEND_ACK
 ///
 /// `sdk/check_layering.py` keeps concrete product identifiers out of this crate,
 /// so the mesh protocol's constants are not named here. Each value is pinned to
-/// its `mesh_protocol::mesh_types` counterpart by the unit tests.
+/// its `mesh_protocol::legacy` counterpart by the unit tests.
 mod legacy {
     // Administration and pairing.
     pub const CMD_MESH_PAIR: u8 = 0x09;

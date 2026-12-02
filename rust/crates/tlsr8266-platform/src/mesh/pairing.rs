@@ -1,11 +1,10 @@
 //! GATT pairing protocol: the pair opcodes, the deferred read reply and the
 //! credential deletion policy.
 //!
-//! The radio never names an opcode, a credential field or a protocol state. It
-//! hands the ATT payload of a pair write to
-//! [`RadioCoexistence::on_pair_write`](tlsr8266_radio::RadioCoexistence), tells
-//! the platform a pair read was issued, and later asks for the deferred reply
-//! through `poll_deferred_att`.
+//! The radio never names an opcode, a credential field or a protocol state. Its
+//! GATT backend hands the ATT payload of a pair write to [`pair_write_payload`],
+//! arms a pair-read reply with [`pair_read_arm`], and the radio later asks for
+//! the deferred reply through `poll_deferred_att`.
 //!
 //! # Protocol
 //!
@@ -34,12 +33,13 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::api::{AdminAction, CredentialChange, PairingEvent};
 use crate::mesh::events;
-use mesh_protocol::mesh_types::{
-    PairState, PAIR_OP_DELETE_PAIRING, PAIR_OP_EXCHANGE_RANDOM, PAIR_OP_GET_MESH_LTK,
-    PAIR_OP_RESET_MESH, PAIR_OP_SET_MESH_LTK, PAIR_OP_SET_MESH_NAME, PAIR_OP_SET_MESH_PASSWORD,
+use mesh_protocol::mesh_types::PairState;
+use mesh_protocol::packet_types::{Packet, PacketAttRawValue, PacketAttReadRsp, PacketL2capHead};
+use mesh_protocol::platform::{
+    PAIR_OP_DELETE_PAIRING, PAIR_OP_EXCHANGE_RANDOM, PAIR_OP_GET_MESH_LTK, PAIR_OP_RESET_MESH,
+    PAIR_OP_SET_MESH_LTK, PAIR_OP_SET_MESH_NAME, PAIR_OP_SET_MESH_PASSWORD,
     PAIR_OP_VERIFY_CREDENTIALS,
 };
-use mesh_protocol::packet_types::{Packet, PacketAttRawValue, PacketAttReadRsp, PacketL2capHead};
 use tlsr8266_hal::common::sync::{CriticalSectionMutex, SimplifyLS};
 use tlsr8266_hal::mcu::clock::clock_time;
 use tlsr8266_hal::mcu::crypto::{aes_att_decryption, aes_att_encryption};
@@ -3459,19 +3459,25 @@ mod tests {
         assert!(PAIR_LOGIN_OK.get());
     }
 
-    // --- Coexistence seam ---
+    // --- Pairing attribute handlers ---
 
     type Radio = crate::coex::PlatformRadio<crate::ota::test_product::TestProduct>;
 
+    /// The GATT backend's pairing-write path: the protocol first, then the
+    /// product hears what the peer wrote.
+    fn pair_attribute_write(payload: &[u8]) {
+        pair_write_payload(payload);
+        crate::mesh::events::deliver::<crate::ota::test_product::TestProduct>();
+    }
+
     #[test]
-    fn test_coexistence_pair_write_reaches_the_protocol() {
-        use tlsr8266_radio::RadioCoexistence;
+    fn test_pair_attribute_write_reaches_the_protocol() {
         setup_proc_state(PairState::Idle, false, true, true, false, false);
 
         let mut payload = [0u8; 9];
         payload[0] = PAIR_OP_EXCHANGE_RANDOM;
         payload[1..].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-        Radio::on_pair_write(&payload);
+        pair_attribute_write(&payload);
 
         assert_eq!(PAIR_STATE.lock().pair_randm, [1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(BLE_PAIR_ST.get(), PairState::AwaitingRandom);
@@ -3499,13 +3505,13 @@ mod tests {
         pair_read_arm();
         let direct = pair_proc().expect("a pending read must produce a reply");
 
-        // ...is exactly what the radio collects through the seam.
+        // ...is exactly what the radio collects through the deferred carrier.
         arm();
         assert!(
             Radio::poll_deferred_att().is_none(),
             "no reply is owed before the read is armed"
         );
-        Radio::on_pair_read();
+        pair_read_arm();
         let deferred = Radio::poll_deferred_att()
             .expect("an armed read must queue the reply")
             .packet;
@@ -3574,12 +3580,11 @@ mod tests {
     }
 
     /// Provisioned credentials arrive through the GATT write path and the
-    /// product hears about them when `on_pair_write` returns.
+    /// product hears about them once the protocol has taken them.
     #[test]
     fn test_pair_write_delivers_the_provisioned_event_to_the_product() {
         use crate::api::PlatformEvent;
         use crate::ota::test_product::take_events;
-        use tlsr8266_radio::RadioCoexistence;
 
         reset_host_fakes();
         let _ = take_events();
@@ -3591,7 +3596,7 @@ mod tests {
         payload[0] = PAIR_OP_SET_MESH_LTK;
         payload[1..].copy_from_slice(&[0x77; 16]);
 
-        Radio::on_pair_write(&payload);
+        pair_attribute_write(&payload);
 
         assert_eq!(
             take_events().as_slice(),

@@ -27,9 +27,10 @@ Caching model
 -------------
 * ``_build/<feature_slug>/manifest.json`` records everything that can change
   the linked image. A cache hit requires parsed-JSON equality with the freshly
-  computed manifest *and* the presence of both ``lightblemesh`` and
-  ``lightblemesh.bin``. Anything else (edited source, rebuilt LLVM tool, changed
-  flag string, different feature selection) misses and re-runs the pipeline.
+  computed manifest *and* the presence of both ``<image>`` and ``<image>.bin``.
+  Anything else (edited source, rebuilt LLVM tool, changed flag string,
+  different feature selection, package, version file or linker script) misses
+  and re-runs the pipeline.
 * Feature selections are isolated per slug (``default``, ``rtt``, ...) so each
   keeps its own intermediates, while Cargo uses the single ``rust/target/``
   directory (run from ``rust/`` so rustup finds ``rust-toolchain.toml``); the
@@ -43,8 +44,14 @@ anchored at the repository root, so the driver is cwd-independent.
 
 Usage:
     python3 sdk/build_firmware.py [--features <csv_or_space_list>]
-        [--manifest-path rust/Cargo.toml] [--llc <path>] [--llvm-link <path>]
+        [--manifest-path rust/Cargo.toml] [--package tlsr8266_mesh]
+        [--image-name lightblemesh] [--version-file rust/src/version.rs]
+        [--linker-script sdk/boot.link] [--llc <path>] [--llvm-link <path>]
         [--opt <path>] [--ld <path>] [--objcopy <path>] [--out-dir _build]
+
+The package, image stem, version file and linker script are independent inputs
+so a second product can be built without editing this driver. Their defaults
+are the shipping light product.
 
 LLVM tools resolve from ``--llc``/``--llvm-link``/``--opt``/``--ld``/
 ``--objcopy``, then ``LLC``/``LLVM_LINK``/``OPT``/``LLD``/``LLVM_OBJCOPY`` in
@@ -68,8 +75,9 @@ from typing import TextIO
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 TARGET = "lightblemesh"
+DEFAULT_PACKAGE = "tlsr8266_mesh"
 DEFAULT_MANIFEST = "rust/Cargo.toml"
 DEFAULT_OUT_DIR = "_build"
 
@@ -156,7 +164,10 @@ LLC_FLAGS = "-march=thumb -mcpu=arm9 -mattr=+soft-float,-v6,+tc32"
 # binary.
 LLC_EXTRA_FLAGS = "--filetype=obj --function-sections --data-sections"
 OBJCOPY_FLAGS = "-O binary"
-LLD_FLAGS = "--tc32 --gc-sections -T ./sdk/boot.link"
+# `-T <script>` is *not* here: the linker script is a single resolved value that
+# is passed to `ld.lld` and recorded in the cache manifest, so the two cannot
+# disagree about which script produced the image.
+LLD_FLAGS = "--tc32 --gc-sections"
 
 VERSION_RS_REL = "rust/src/version.rs"
 CARGO_MANIFEST_REL = "rust/Cargo.toml"
@@ -361,15 +372,17 @@ def _read_version(path: Path, pattern: re.Pattern[str], expected: str) -> int:
     return int(match.group(1))
 
 
-def read_build_version(repo_root: Path) -> int:
-    """Read ``BUILD_VERSION`` from ``rust/src/version.rs``.
+def read_build_version(
+    repo_root: Path, version_file: str | Path = VERSION_RS_REL
+) -> int:
+    """Read ``BUILD_VERSION`` from ``version_file`` (by default ``rust/src/version.rs``).
 
-    That file is the single source of truth: there is no second version file to
-    cross-check. Raises :class:`BuildError` when it is missing or unparsable, and
-    the driver never rewrites it.
+    That file is the single source of truth for the selection: there is no second
+    version file to cross-check. Raises :class:`BuildError` when it is missing or
+    unparsable, and the driver never rewrites it.
     """
     return _read_version(
-        Path(repo_root) / VERSION_RS_REL,
+        _anchor(str(version_file), Path(repo_root)),
         VERSION_RS_RE,
         "pub const BUILD_VERSION: u32 = <N>;",
     )
@@ -795,8 +808,15 @@ def compute_manifest(
     linker_script: Path,
     tools: dict[str, Path],
     toolchain: dict[str, object] | None = None,
+    *,
+    package: str = DEFAULT_PACKAGE,
 ) -> dict:
-    """Build the deterministic manifest that guards the LLVM pipeline."""
+    """Build the deterministic manifest that guards the LLVM pipeline.
+
+    ``package`` and the resolved ``linker_script`` are recorded so a switch of
+    either is a guaranteed cache miss rather than a silent reuse of another
+    product's ``merged.o``.
+    """
     missing = [name for name in TOOL_ORDER if name not in tools]
     if missing:
         raise BuildError(f"manifest is missing tool entries: {missing}", exit_code=2)
@@ -806,9 +826,11 @@ def compute_manifest(
     return {
         "schema_version": SCHEMA_VERSION,
         "features": list(features),
+        "package": package,
         "build_version": version,
         "build_inputs": _input_entries(build_inputs),
         "ll_inputs": ll_inputs,
+        "linker_script": _display_path(linker_script),
         "linker_script_sha256": _sha256(linker_script),
         "tools": {name: _tool_entry(tools[name]) for name in TOOL_ORDER},
         "toolchain": dict(toolchain) if toolchain is not None else {},
@@ -888,13 +910,15 @@ def _run_step(
 # ---------------------------------------------------------------------------
 
 
-def _cargo_build(manifest_path: Path, features: Sequence[str]) -> list[Path]:
+def _cargo_build(
+    manifest_path: Path, features: Sequence[str], package: str = DEFAULT_PACKAGE
+) -> list[Path]:
     """Run Cargo from the manifest's directory and resolve the exact IR inputs."""
     cmd = [
         "cargo",
         "build",
         "--package",
-        "tlsr8266_mesh",
+        package,
         "--lib",
         "--release",
         "-Z",
@@ -925,15 +949,15 @@ def _cargo_build(manifest_path: Path, features: Sequence[str]) -> list[Path]:
     return resolve_ll_paths(rlibs)
 
 
-def _stage_paths(stage_dir: Path) -> dict[str, str]:
+def _stage_paths(stage_dir: Path, image_name: str = TARGET) -> dict[str, str]:
     """The per-feature intermediates and outputs, as argv-ready strings."""
     stage = Path(stage_dir)
     return {
         "bc": str(stage / "merged.bc"),
         "opt_bc": str(stage / "merged_opt.bc"),
         "obj": str(stage / "merged.o"),
-        "elf": str(stage / TARGET),
-        "bin": str(stage / f"{TARGET}.bin"),
+        "elf": str(stage / image_name),
+        "bin": str(stage / f"{image_name}.bin"),
         "preserve_api": str(stage / OPT_PRESERVE_API_NAME),
     }
 
@@ -943,9 +967,11 @@ def _pipeline_commands(
     ll_paths: Sequence[Path],
     tools: dict[str, Path],
     version: int,
+    linker_script: Path,
+    image_name: str = TARGET,
 ) -> list[tuple[str, list[str]]]:
     """The five pure-LLVM commands that turn IR into the flashable image."""
-    paths = _stage_paths(stage_dir)
+    paths = _stage_paths(stage_dir, image_name)
     return [
         (
             "llvm-link",
@@ -979,6 +1005,8 @@ def _pipeline_commands(
             [
                 str(tools["ld"]),
                 *LLD_FLAGS.split(),
+                "-T",
+                str(linker_script),
                 f"--defsym=BUILD_VERSION={version}",
                 "-o",
                 paths["elf"],
@@ -1024,21 +1052,35 @@ def _resolve_tools(
     return resolved
 
 
-def _build_inputs(repo_root: Path) -> list[Path]:
+def _build_inputs(
+    repo_root: Path,
+    *,
+    manifest_path: Path | None = None,
+    version_file: Path | None = None,
+    linker_script: Path | None = None,
+) -> list[Path]:
     """The repo files whose content guards the LLVM pipeline cache.
 
-    The root manifest and the toolchain pin always participate. The lockfile and
+    The selected manifest, version file and linker script always participate, so
+    switching product or version source cannot reuse another selection's
+    ``merged.o``. The toolchain pin always participates too. The lockfile and
     the per-crate manifests are optional so a fresh checkout that has not
     resolved dependencies (or a workspace with no member crates) still builds.
     """
     root = Path(repo_root)
-    inputs = [root / CARGO_MANIFEST_REL, root / RUST_TOOLCHAIN_REL]
+    manifest = (
+        root / CARGO_MANIFEST_REL if manifest_path is None else Path(manifest_path)
+    )
+    version = root / VERSION_RS_REL if version_file is None else Path(version_file)
+    linker = root / LINKER_SCRIPT_REL if linker_script is None else Path(linker_script)
+    inputs = [manifest, root / RUST_TOOLCHAIN_REL]
     lockfile = root / CARGO_LOCK_REL
     if lockfile.is_file():
         inputs.append(lockfile)
     crates_dir = root / WORKSPACE_CRATES_REL
     if crates_dir.is_dir():
         inputs.extend(sorted(crates_dir.glob("*/Cargo.toml")))
+    inputs.extend([version, linker])
     return inputs
 
 
@@ -1046,10 +1088,13 @@ def _run_build(args: argparse.Namespace) -> int:
     repo_root = REPO_ROOT
     out_root = _anchor(args.out_dir, repo_root)
     manifest_path = _anchor(args.manifest_path, repo_root)
+    version_file = _anchor(args.version_file, repo_root)
+    linker_script = _anchor(args.linker_script, repo_root)
+    image_name = args.image_name
     features = parse_features(args.features)
     slug = feature_slug(features)
 
-    build_version = read_build_version(repo_root)
+    build_version = read_build_version(repo_root, version_file)
 
     dotenv = {
         key: value
@@ -1066,12 +1111,16 @@ def _run_build(args: argparse.Namespace) -> int:
         f"llc LLVM {toolchain['fork_llvm']}"
     )
 
-    ll_paths = _cargo_build(manifest_path, features)
+    ll_paths = _cargo_build(manifest_path, features, args.package)
 
-    linker_script = repo_root / LINKER_SCRIPT_REL
-    build_inputs = _build_inputs(repo_root)
+    build_inputs = _build_inputs(
+        repo_root,
+        manifest_path=manifest_path,
+        version_file=version_file,
+        linker_script=linker_script,
+    )
     stage_dir = out_root / slug
-    stage = _stage_paths(stage_dir)
+    stage = _stage_paths(stage_dir, image_name)
     write_opt_public_api_file(stage_dir, ll_paths)
 
     manifest = compute_manifest(
@@ -1082,6 +1131,7 @@ def _run_build(args: argparse.Namespace) -> int:
         linker_script,
         tools,
         toolchain=toolchain,
+        package=args.package,
     )
     target = Path(stage["elf"])
     target_bin = Path(stage["bin"])
@@ -1094,12 +1144,14 @@ def _run_build(args: argparse.Namespace) -> int:
         print(f"Build manifest unchanged for '{slug}'; skipping LLVM/TC32 link.")
     else:
         stage_dir.mkdir(parents=True, exist_ok=True)
-        for label, cmd in _pipeline_commands(stage_dir, ll_paths, tools, build_version):
+        for label, cmd in _pipeline_commands(
+            stage_dir, ll_paths, tools, build_version, linker_script, image_name
+        ):
             _run_step(cmd, cwd=repo_root, what=label)
         _write_json(stage_dir / "manifest.json", manifest)
 
-    sync_outputs(target, out_root / TARGET)
-    sync_outputs(target_bin, out_root / f"{TARGET}.bin")
+    sync_outputs(target, out_root / image_name)
+    sync_outputs(target_bin, out_root / f"{image_name}.bin")
     return 0
 
 
@@ -1123,6 +1175,32 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MANIFEST,
         metavar="PATH",
         help=f"Cargo manifest to build (default: {DEFAULT_MANIFEST}).",
+    )
+    parser.add_argument(
+        "--package",
+        default=DEFAULT_PACKAGE,
+        metavar="NAME",
+        help=f"Cargo package to build (default: {DEFAULT_PACKAGE}).",
+    )
+    parser.add_argument(
+        "--image-name",
+        default=TARGET,
+        metavar="STEM",
+        help=f"ELF/BIN stem in the stage directory and {DEFAULT_OUT_DIR}/ "
+        f"(default: {TARGET}).",
+    )
+    parser.add_argument(
+        "--version-file",
+        default=VERSION_RS_REL,
+        metavar="PATH",
+        help=f"file holding BUILD_VERSION, also a cache input "
+        f"(default: {VERSION_RS_REL}).",
+    )
+    parser.add_argument(
+        "--linker-script",
+        default=LINKER_SCRIPT_REL,
+        metavar="PATH",
+        help=f"ld.lld -T script, also a cache input (default: {LINKER_SCRIPT_REL}).",
     )
     parser.add_argument(
         "--llc",

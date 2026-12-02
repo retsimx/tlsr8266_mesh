@@ -31,7 +31,7 @@ pub mod fsm;
 mod tests;
 
 use heapless::Vec;
-use mesh_protocol::mesh_types::CMD_NOTIFY_MESH_PAIR_END;
+use mesh_protocol::legacy::platform::CMD_NOTIFY_MESH_PAIR_END;
 use mesh_protocol::packet_types::{Packet, PacketAttCmd, PacketAttValue, PacketL2capHead};
 use tlsr8266_hal::common::sync::CriticalSectionMutex;
 use tlsr8266_hal::mcu::clock::{clock_time, sleep_us};

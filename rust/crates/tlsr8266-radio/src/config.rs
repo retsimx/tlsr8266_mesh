@@ -11,10 +11,10 @@
 //!
 //! Production builds the struct once in `app.rs` from the crate-root `config`
 //! module and installs it with `tlsr8266_platform::install_config` before the
-//! radio is started. The literals in [`DEFAULT`] mirror today's factory values,
-//! so host unit tests need no set-up and a read that happens before injection
-//! still returns exactly the values the firmware reported before this seam
-//! existed.
+//! radio is started. There is no factory default in the shipped firmware: the
+//! slot's compile-time initialiser carries no identity at all, so a build that
+//! forgot to inject cannot quietly advertise someone else's mesh. Host tests
+//! install the explicit fixture below through the same `set_radio_config` seam.
 
 use tlsr8266_hal::common::sync::CriticalSectionMutex;
 
@@ -43,14 +43,29 @@ pub struct RadioConfig {
     pub pair_valid_flag: u8,
 }
 
-/// Factory defaults, byte-identical to the crate-root configuration constants.
+/// The configuration slot's compile-time initialiser: no identity at all.
 ///
-/// These literals deliberately duplicate the crate-root `config` values: that
-/// duplication is what removes the last upward import from the radio crate, and it keeps
-/// host tests boilerplate-free. The crate-root `config` module remains
-/// production's source of truth, injected by `app.rs` through
-/// `tlsr8266_platform::install_config`.
-pub(crate) const DEFAULT: RadioConfig = RadioConfig {
+/// Only [`set_radio_config`] ever installs a real configuration, and production
+/// does so in `main_task` through `tlsr8266_platform::install_config` before the
+/// radio starts. Host tests inject [`TEST_CONFIG`] the same way.
+const UNCONFIGURED: RadioConfig = RadioConfig {
+    vendor_id: 0,
+    default_mesh_name: "",
+    default_mesh_pwd: "",
+    default_mesh_pwd_encode_sk: "",
+    default_mesh_ltk: [0; 16],
+    out_of_mesh_name: "",
+    pair_valid_flag: 0,
+};
+
+/// The factory configuration host tests install through [`set_radio_config`].
+///
+/// Gated on `not(target_os = "none")` rather than `cfg(test)`: the platform and
+/// product host tests reach it through
+/// `tlsr8266_radio::reset_radio_state_for_test`, and they link the radio crate
+/// as a plain dependency (no `cfg(test)`).
+#[cfg(not(target_os = "none"))]
+pub(crate) const TEST_CONFIG: RadioConfig = RadioConfig {
     vendor_id: 0x0211,
     default_mesh_name: "out_of_mesh",
     default_mesh_pwd: "123",
@@ -63,7 +78,7 @@ pub(crate) const DEFAULT: RadioConfig = RadioConfig {
     pair_valid_flag: 0xFA,
 };
 
-static RADIO_CONFIG: CriticalSectionMutex<RadioConfig> = CriticalSectionMutex::new(DEFAULT);
+static RADIO_CONFIG: CriticalSectionMutex<RadioConfig> = CriticalSectionMutex::new(UNCONFIGURED);
 
 /// Copy the active configuration out of the lock and release it immediately.
 ///
@@ -90,13 +105,14 @@ mod tests {
 
     use crate::rf::drv_8266::{ADV_PRI_DATA, ADV_RSP_PRI_DATA};
 
-    /// Restore the factory configuration after a test that injected its own.
-    fn restore_default() {
-        set_radio_config(DEFAULT);
+    /// Install the explicit host-test fixture and leave it active.
+    fn install_test_config() {
+        set_radio_config(TEST_CONFIG);
     }
 
     #[test]
-    fn default_matches_factory_configuration() {
+    fn installed_test_config_matches_the_factory_values() {
+        install_test_config();
         let cfg = radio_config();
 
         assert_eq!(cfg.vendor_id, 0x0211);
@@ -114,20 +130,36 @@ mod tests {
         assert_eq!(cfg.pair_valid_flag, 0xFA);
     }
 
+    /// The module-level initialiser must not carry a shippable identity:
+    /// nothing installs it in production, so it is the one value a build that
+    /// forgot to inject would expose.
+    #[test]
+    fn the_unconfigured_slot_carries_no_identity() {
+        assert_eq!(UNCONFIGURED.vendor_id, 0);
+        assert!(UNCONFIGURED.default_mesh_name.is_empty());
+        assert!(UNCONFIGURED.default_mesh_pwd.is_empty());
+        assert!(UNCONFIGURED.default_mesh_pwd_encode_sk.is_empty());
+        assert_eq!(UNCONFIGURED.default_mesh_ltk, [0; 16]);
+        assert!(UNCONFIGURED.out_of_mesh_name.is_empty());
+        assert_eq!(UNCONFIGURED.pair_valid_flag, 0);
+    }
+
     #[test]
     fn injected_config_round_trips() {
+        install_test_config();
         let mut cfg = radio_config();
         cfg.out_of_mesh_name = "other_mesh";
         set_radio_config(cfg);
 
         let read_back = radio_config();
-        restore_default();
+        install_test_config();
 
         assert_eq!(read_back.out_of_mesh_name, "other_mesh");
     }
 
     #[test]
     fn set_radio_config_propagates_vendor_id_to_both_advertising_payloads() {
+        install_test_config();
         let mut cfg = radio_config();
         cfg.vendor_id = 0xABCD;
         set_radio_config(cfg);
@@ -140,7 +172,7 @@ mod tests {
             let adv = ADV_RSP_PRI_DATA.lock();
             (adv.manufacture_id, adv.mesh_product_uuid)
         };
-        restore_default();
+        install_test_config();
 
         assert_eq!(pri_id, 0xABCD, "ADV_PRI_DATA must carry the vendor id");
         assert_eq!(
@@ -153,7 +185,7 @@ mod tests {
             "ADV_RSP_PRI_DATA uuid must follow the vendor id"
         );
 
-        // Restoring the default config must put the factory vendor id back.
+        // Re-installing the fixture must put the factory vendor id back.
         let factory_vendor_id = radio_config().vendor_id;
         let pri_id = ADV_PRI_DATA.lock().manufacture_id;
         let rsp_id = ADV_RSP_PRI_DATA.lock().manufacture_id;

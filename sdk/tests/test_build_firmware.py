@@ -177,15 +177,23 @@ class _RepoCase(_TempCase):
         ll_paths: list[Path] | None = None,
         tools: dict[str, Path] | None = None,
         toolchain: dict[str, object] | None = None,
+        package: str = build_firmware.DEFAULT_PACKAGE,
+        linker_script: Path | None = None,
+        build_inputs: list[Path] | None = None,
     ) -> dict:
         return build_firmware.compute_manifest(
             list(features),
             [self.ll_a, self.ll_b] if ll_paths is None else ll_paths,
             3543,
-            [self.cargo_toml, self.rust_toolchain],
-            self.boot_link,
+            (
+                [self.cargo_toml, self.rust_toolchain, self.version_rs, self.boot_link]
+                if build_inputs is None
+                else build_inputs
+            ),
+            self.boot_link if linker_script is None else linker_script,
             self.tools if tools is None else tools,
             toolchain=toolchain,
+            package=package,
         )
 
 
@@ -209,7 +217,7 @@ class TestFeatureSelection(unittest.TestCase):
 
 class TestToolTable(unittest.TestCase):
     def test_pipeline_is_llvm_only(self) -> None:
-        self.assertEqual(build_firmware.SCHEMA_VERSION, 4)
+        self.assertEqual(build_firmware.SCHEMA_VERSION, 5)
         self.assertEqual(build_firmware.OPT_PASSES, OPT_PASSES_LITERAL)
         self.assertEqual(build_firmware.OPT_INLINE_THRESHOLD, OPT_INLINE_THRESHOLD_LITERAL)
         self.assertEqual(
@@ -249,8 +257,10 @@ class TestToolTable(unittest.TestCase):
             build_firmware.LLC_FLAGS, "-march=thumb -mcpu=arm9 -mattr=+soft-float,-v6,+tc32"
         )
         self.assertEqual(
-            build_firmware.LLD_FLAGS, "--tc32 --gc-sections -T ./sdk/boot.link"
+            build_firmware.LLD_FLAGS, "--tc32 --gc-sections"
         )
+        # The linker script is a flag input, never a literal inside LLD_FLAGS.
+        self.assertNotIn("-T", build_firmware.LLD_FLAGS)
 
 
 class TestDotenvAndToolResolution(_TempCase):
@@ -526,6 +536,7 @@ class TestArtifactResolution(_RepoCase):
                 resolved,
                 {name: Path(f"/tools/{name}") for name in build_firmware.TOOL_ORDER},
                 3543,
+                self.boot_link,
             )
             if label == "llvm-link"
         )
@@ -656,19 +667,26 @@ class TestManifestAndCache(_RepoCase):
 
     def test_manifest_shape_is_llvm_only(self) -> None:
         baseline = self.compute()
-        self.assertEqual(baseline["schema_version"], 4)
+        self.assertEqual(baseline["schema_version"], 5)
         self.assertEqual(baseline["build_version"], 3543)
+        self.assertEqual(baseline["package"], "tlsr8266_mesh")
         self.assertEqual(set(baseline), {
             "schema_version",
             "features",
+            "package",
             "build_version",
             "build_inputs",
             "ll_inputs",
+            "linker_script",
             "linker_script_sha256",
             "tools",
             "toolchain",
             "flags",
         })
+        self.assertEqual(
+            baseline["linker_script"],
+            build_firmware._display_path(self.boot_link),
+        )
         self.assertEqual(list(baseline["tools"]), list(build_firmware.TOOL_ORDER))
         resolved_literal = sorted(PRESERVE_ROOTS_LITERAL)
         api_literal = "".join(f"{name}\n" for name in resolved_literal)
@@ -742,12 +760,29 @@ class TestManifestAndCache(_RepoCase):
                 self.assertFalse(build_firmware.manifests_equal(baseline, self.compute()))
 
         with self.subTest("LLD_FLAGS"):
-            with mock.patch.object(build_firmware, "LLD_FLAGS", "--tc32 --gc-sections"):
+            with mock.patch.object(
+                build_firmware, "LLD_FLAGS", "--tc32 --gc-sections --no-rosegment"
+            ):
                 self.assertFalse(build_firmware.manifests_equal(baseline, self.compute()))
 
         with self.subTest("feature list"):
             self.assertFalse(
                 build_firmware.manifests_equal(baseline, self.compute(features=("rtt",)))
+            )
+
+        with self.subTest("package"):
+            self.assertFalse(
+                build_firmware.manifests_equal(
+                    baseline, self.compute(package="fixture-product")
+                )
+            )
+
+        with self.subTest("linker script path"):
+            other_link = _write(self.repo / "sdk/fixture.link", "ENTRY(reset)\n")
+            self.assertFalse(
+                build_firmware.manifests_equal(
+                    baseline, self.compute(linker_script=other_link)
+                )
             )
 
         with self.subTest("tool mtime_ns"):
@@ -907,6 +942,8 @@ class TestBuildInputs(_RepoCase):
                 "rust/Cargo.lock",
                 "rust/crates/alpha-sorted-first/Cargo.toml",
                 "rust/crates/tlsr8266-pac/Cargo.toml",
+                "rust/src/version.rs",
+                "sdk/boot.link",
             ],
         )
         self.assertIn(
@@ -932,8 +969,35 @@ class TestBuildInputs(_RepoCase):
             manifest = self._compute_from_driver_inputs()
         self.assertEqual(
             [entry["path"] for entry in manifest["build_inputs"]],
-            ["rust/Cargo.toml", "rust/rust-toolchain.toml"],
+            [
+                "rust/Cargo.toml",
+                "rust/rust-toolchain.toml",
+                "rust/src/version.rs",
+                "sdk/boot.link",
+            ],
         )
+
+    def test_selected_version_file_and_linker_script_join_the_cache_key(self) -> None:
+        fixture_version = _write(
+            self.repo / "rust/src/fixture_version.rs",
+            "pub const BUILD_VERSION: u32 = 3543;\n",
+        )
+        fixture_link = _write(self.repo / "sdk/fixture.link", "ENTRY(reset)\n")
+        with mock.patch.object(build_firmware, "REPO_ROOT", self.repo):
+            baseline = self._compute_from_driver_inputs()
+            inputs = build_firmware._build_inputs(
+                self.repo, version_file=fixture_version, linker_script=fixture_link
+            )
+            switched = build_firmware.compute_manifest(
+                [], [self.ll_a, self.ll_b], 3543, inputs, fixture_link, self.tools
+            )
+
+        self.assertEqual(
+            [entry["path"] for entry in switched["build_inputs"]][-2:],
+            ["rust/src/fixture_version.rs", "sdk/fixture.link"],
+        )
+        self.assertEqual(switched["linker_script"], "sdk/fixture.link")
+        self.assertFalse(build_firmware.manifests_equal(baseline, switched))
 
     def test_run_build_cache_key_covers_crate_manifests(self) -> None:
         _write(self.repo / "rust/crates/tlsr8266-pac/Cargo.toml", "[package]\n")
@@ -972,6 +1036,129 @@ class TestBuildInputs(_RepoCase):
         runner.assert_not_called()
 
 
+class TestProductSelection(_RepoCase):
+    """The four flag inputs select a product without touching the driver."""
+
+    def _run_driver(self, extra_args: list[str]) -> tuple[list[tuple], list[list[str]]]:
+        args = build_firmware._build_parser().parse_args(
+            [
+                *extra_args,
+                *[
+                    part
+                    for name in build_firmware.TOOL_ORDER
+                    for part in (
+                        build_firmware.TOOL_FLAGS[name],
+                        str(self.tools[name]),
+                    )
+                ],
+            ]
+        )
+        cargo_calls: list[tuple] = []
+        pipeline_calls: list[list[str]] = []
+
+        def fake_cargo(manifest_path, features, package=build_firmware.DEFAULT_PACKAGE):
+            cargo_calls.append((manifest_path, list(features), package))
+            return [self.ll_a, self.ll_b]
+
+        def fake_run(cmd, *, cwd=None, capture=False, capture_stderr=False, env=None):
+            argv = [str(part) for part in cmd]
+            pipeline_calls.append(argv)
+            if "-o" in argv:
+                output = Path(argv[argv.index("-o") + 1])
+            else:
+                output = Path(argv[-1])
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(b"artifact")
+            return subprocess.CompletedProcess(argv, 0)
+
+        with (
+            mock.patch.object(build_firmware, "REPO_ROOT", self.repo),
+            mock.patch.object(
+                build_firmware, "probe_toolchain", return_value=FAKE_TOOLCHAIN
+            ),
+            mock.patch.object(
+                build_firmware, "_cargo_build", side_effect=fake_cargo
+            ),
+            mock.patch.object(build_firmware, "run_command", side_effect=fake_run),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(build_firmware._run_build(args), 0)
+
+        return cargo_calls, pipeline_calls
+
+    def test_help_documents_the_new_flag_defaults(self) -> None:
+        parser = build_firmware._build_parser()
+        args = parser.parse_args([])
+        self.assertEqual(args.package, "tlsr8266_mesh")
+        self.assertEqual(args.image_name, "lightblemesh")
+        self.assertEqual(args.version_file, "rust/src/version.rs")
+        self.assertEqual(args.linker_script, "sdk/boot.link")
+
+        help_text = " ".join(parser.format_help().split())
+        for flag in ("--package", "--image-name", "--version-file", "--linker-script"):
+            self.assertIn(flag, help_text)
+        for default in (
+            "tlsr8266_mesh",
+            "lightblemesh",
+            "rust/src/version.rs",
+            "sdk/boot.link",
+        ):
+            self.assertIn(f"default: {default}", help_text)
+
+    def test_default_selection_keeps_lightblemesh_outputs(self) -> None:
+        cargo_calls, _ = self._run_driver([])
+
+        self.assertEqual(
+            cargo_calls,
+            [(self.repo / "rust/Cargo.toml", [], "tlsr8266_mesh")],
+        )
+        self.assertEqual((self.out / "lightblemesh").read_bytes(), b"artifact")
+        self.assertEqual((self.out / "lightblemesh.bin").read_bytes(), b"artifact")
+        manifest = json.loads((self.out / "default" / "manifest.json").read_text())
+        self.assertEqual(manifest["package"], "tlsr8266_mesh")
+        self.assertEqual(manifest["linker_script"], "sdk/boot.link")
+
+    def test_fixture_selection_uses_package_image_and_linker_script(self) -> None:
+        linker = _write(self.repo / "sdk/fixture.link", "ENTRY(reset)\n")
+        cargo_calls, pipeline_calls = self._run_driver(
+            [
+                "--package",
+                "fixture-product",
+                "--image-name",
+                "fixture_switch",
+                "--linker-script",
+                "sdk/fixture.link",
+            ]
+        )
+
+        self.assertEqual(
+            cargo_calls,
+            [(self.repo / "rust/Cargo.toml", [], "fixture-product")],
+        )
+        self.assertEqual((self.out / "fixture_switch").read_bytes(), b"artifact")
+        self.assertEqual((self.out / "fixture_switch.bin").read_bytes(), b"artifact")
+        self.assertFalse((self.out / "lightblemesh").exists())
+        self.assertFalse((self.out / "lightblemesh.bin").exists())
+
+        # Stage paths carry the selected stem, and the default stage copy is the
+        # per-feature directory the Makefile documents.
+        self.assertTrue((self.out / "default" / "fixture_switch").is_file())
+        self.assertTrue((self.out / "default" / "fixture_switch.bin").is_file())
+
+        manifest = json.loads((self.out / "default" / "manifest.json").read_text())
+        self.assertEqual(manifest["package"], "fixture-product")
+        self.assertEqual(manifest["linker_script"], "sdk/fixture.link")
+
+        ld_call = next(
+            argv for argv in pipeline_calls if argv[0] == str(self.tools["ld"])
+        )
+        script_index = ld_call.index("-T") + 1
+        self.assertEqual(ld_call[script_index], str(linker))
+        self.assertEqual(
+            ld_call[script_index], str(self.repo / manifest["linker_script"])
+        )
+
+
 class TestPipelineCommands(_TempCase):
     """Pin the normative argv of the five-step pure-LLVM pipeline.
 
@@ -982,6 +1169,7 @@ class TestPipelineCommands(_TempCase):
 
     def test_stage_paths_and_argv_are_frozen(self) -> None:
         stage = self.root / "_build" / "default"
+        linker = self.root / "sdk" / "boot.link"
         tools = {name: Path(f"/tools/{name}") for name in build_firmware.TOOL_ORDER}
         ll_paths = [Path("/ir/alpha-11111111.ll"), Path("/ir/beta-22222222.ll")]
 
@@ -997,7 +1185,9 @@ class TestPipelineCommands(_TempCase):
             },
         )
 
-        commands = build_firmware._pipeline_commands(stage, ll_paths, tools, 3543)
+        commands = build_firmware._pipeline_commands(
+            stage, ll_paths, tools, 3543, linker
+        )
 
         self.assertEqual(
             [label for label, _ in commands],
@@ -1039,7 +1229,7 @@ class TestPipelineCommands(_TempCase):
                     "--tc32",
                     "--gc-sections",
                     "-T",
-                    "./sdk/boot.link",
+                    str(linker),
                     "--defsym=BUILD_VERSION=3543",
                     "-o",
                     str(stage / "lightblemesh"),
@@ -1074,6 +1264,61 @@ class TestPipelineCommands(_TempCase):
             self.assertNotIn("inline", opt_passes)
             self.assertNotRegex(opt_passes, r"(?:^|,)strip(?:-|,|$)")
             self.assertNotRegex(opt_passes, r"(?:^|,)strip-dead")
+
+    def test_image_name_selects_stage_and_output_stem(self) -> None:
+        stage = self.root / "_build" / "default"
+        linker = self.root / "sdk" / "boot.link"
+        tools = {name: Path(f"/tools/{name}") for name in build_firmware.TOOL_ORDER}
+
+        paths = build_firmware._stage_paths(stage, "fixture_switch")
+        self.assertEqual(paths["elf"], str(stage / "fixture_switch"))
+        self.assertEqual(paths["bin"], str(stage / "fixture_switch.bin"))
+
+        commands = build_firmware._pipeline_commands(
+            stage, [], tools, 1, linker, "fixture_switch"
+        )
+        ld_argv = next(argv for label, argv in commands if label == "ld")
+        self.assertEqual(ld_argv[-2], str(stage / "fixture_switch"))
+        self.assertEqual(
+            commands[-1][1][-2:],
+            [str(stage / "fixture_switch"), str(stage / "fixture_switch.bin")],
+        )
+
+    def test_linker_script_flag_and_manifest_agree(self) -> None:
+        stage = self.root / "_build" / "default"
+        linker = _write(self.root / "sdk" / "fixture.link", "ENTRY(reset)\n")
+        ll_path = _write(self.root / "ir" / "alpha-11111111.ll", "alpha\n")
+        tools = {name: Path(f"/tools/{name}") for name in build_firmware.TOOL_ORDER}
+        ll_paths = [ll_path]
+
+        commands = build_firmware._pipeline_commands(
+            stage, ll_paths, tools, 7, linker
+        )
+        ld_argv = next(argv for label, argv in commands if label == "ld")
+
+        tool_paths = {
+            name: _executable(self.root / "tools" / name)
+            for name in build_firmware.TOOL_ORDER
+        }
+        cargo_toml = _write(self.root / "rust" / "Cargo.toml", "[workspace]\n")
+        with mock.patch.object(build_firmware, "REPO_ROOT", self.root):
+            manifest = build_firmware.compute_manifest(
+                [], ll_paths, 7, [cargo_toml], linker, tool_paths
+            )
+            self.assertEqual(
+                build_firmware._display_path(linker), manifest["linker_script"]
+            )
+
+        script_index = ld_argv.index("-T") + 1
+        self.assertEqual(ld_argv[script_index], str(linker))
+        self.assertEqual(
+            ld_argv[script_index], str(self.root / manifest["linker_script"])
+        )
+        self.assertEqual(manifest["linker_script"], "sdk/fixture.link")
+        self.assertEqual(
+            manifest["linker_script_sha256"],
+            hashlib.sha256(linker.read_bytes()).hexdigest(),
+        )
 
 
 class TestBuildVersion(_RepoCase):

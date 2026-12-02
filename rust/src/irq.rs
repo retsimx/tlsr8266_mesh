@@ -122,7 +122,8 @@ fn handle_system_timer_irq() {
 #[coverage(off)]
 mod tests {
     use super::*;
-    use mesh_protocol::mesh_types::{OtaState, START_UP_FLAG};
+    use mesh_protocol::mesh_types::OtaState;
+    use mesh_protocol::platform::START_UP_FLAG;
     use tlsr8266_hal::common::sync::SimplifyLS;
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
     use tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog;

@@ -11,15 +11,27 @@ spellings (``tpush``, ``tpop``, ``tsub sp``, ``tadd sp``, ``tjl``, ``tj``,
 This exists to evidence the RAM budget: the main stack grows down from the top
 of RAM into the free region above ``_end_bss_`` (see ``sdk/boot.link`` and
 ``rust/src/startup.rs``), so the deepest reachable chain is the number the RAM
-gate must fit. The IRQ stack (``irq_stk``, 1792 B) is separate.
+gate must fit. The IRQ stack (``irq_stk``) is separate and is sized from the
+measured worst case, not from a fixed size plus a safety margin.
 
 Model and caveats (reported alongside the result):
   * Conservative frame model: a callee's whole frame is charged on top of the
     caller's whole frame, ignoring call-site sp offsets. This is an upper bound.
   * Tail calls (``b <sym>`` / ``tj <sym>`` to a known function) do not grow the
     stack; the callee replaces the caller's frame.
-  * Interrupt nesting on the IRQ stack is not modelled (assumes non-nested);
-    the ``__irq`` register-save preamble is added as a fixed constant.
+  * The IRQ stack assumes no nesting: the handler runs to completion before the
+    core takes another IRQ. Three checks run over the set of functions reachable
+    from ``irq_handler`` and each one fails closed when that premise stops
+    holding: (a) no main-context code (``main_entrypoint``, ``Executor::run``,
+    ``TaskStorage::poll``); (b) no ``str``/``strh`` store overlapping
+    ``reg_irq_mask``, with the address resolved through the literal pool;
+    (c) no ``tlsr8266_hal::mcu::irq_i::irq_enable``. Every pattern must match at
+    least one function or store site in each image, so a renamed symbol or a
+    changed store shape cannot turn a check into a silent pass. The remaining
+    premise is hardware: while the core is in IRQ mode it takes no further IRQ
+    even with ``reg_irq_en`` set. The repo cannot prove that; the HIL stack read
+    is the observation. The ``__irq`` register-save preamble is added as a fixed
+    constant.
   * Indirect dispatch (``fn`` pointers, ``bx rN`` / legacy ``tjex``) has no
     ``bl`` edge to walk, so the known dispatchers are declared explicitly in
     ``INDIRECT_EDGES`` (caller substring -> callee substrings, resolved against
@@ -38,6 +50,13 @@ Model and caveats (reported alongside the result):
     resolve to exactly one function; otherwise the gate fails rather than
     silently scoring the missing callee as 0 B (which is what ``longest_path``
     does with an unknown name).
+  * The direct-edge model fails closed. A ``bl``/``b``/``tjl``/``tj`` target
+    that is not a parsed function and is not an intra-function ``+0x`` label
+    (``b <self+0x10>``), a conditional branch that leaves its function, a
+    ``+0x`` label into a different function, an unbalanced demangled target, a
+    dynamic ``sp`` write outside ``__reset`` (``mov sp, rN``), and an undecoded
+    word (``.short``/``.inst``/``<unknown>``) outside ``__start``/``__reset``/
+    ``__irq`` all fail the gate instead of scoring a missing callee as 0 B.
   * The ``.ram_code`` boot-copy gate (``check_ram_reachability``) is separate
     from the stack model and fails closed: it is a reachability walk rooted at
     the boot OTA entry point, not a whole-image claim. A misspelled or inlined
@@ -55,9 +74,13 @@ Strict GATT/project-indirect modeling is the direct-CLI default. Pass
 ``--legacy`` only to opt out to the compatibility 4-edge graph.
 
 It also acts as a build gate: it derives the main/IRQ stack budgets from the
-ELF's linker symbols and exits non-zero if either margin drops below
-``--min-margin`` (default 400 B, >= the largest observed frame) or if a call
-cycle is detected. Wire it into the build/CI with ``make stack-check``.
+ELF's linker symbols and exits non-zero if a call cycle is detected, if the IRQ
+worst case overflows ``IRQ_STK_SIZE``, or if the main worst case does not fit
+the free SRAM above ``_end_bss_``. There is no safety margin on either stack.
+The IRQ stack must equal its rounded worst case across every gated image, which
+``--irq-size-check <baseline...>`` enforces, and ``--irq-size-check`` needs no
+ELF. Wire it into the build/CI with ``make stack-check`` and
+``make stack-size-check``.
 """
 
 from __future__ import annotations
@@ -76,15 +99,63 @@ from dataclasses import dataclass, field
 # callee-saved, so the AAPCS handler preserves them itself.
 IRQ_PREAMBLE_BYTES = 28
 
+# Gate check (b): the 32-bit interrupt mask. `reg_irq_en` is its top byte
+# (`reg_irq_mask` at 0x640, `reg_irq_en` at 0x643), so one store range covers
+# both. Only `str`/`strh` count: a byte store is how a critical section restores
+# the enable byte it read, which is legitimate inside the handler.
+IRQ_MASK_START = 0x800640
+IRQ_MASK_END = 0x800643
+STORE_WIDTH = {"str": 4, "strh": 2}
+
+# Gate check (a): main-context code that must never be reachable from
+# irq_handler. These are the demangled shapes the linked lamp images use; the
+# `Executor::run`/`Executor::poll` spellings match nothing (`poll` is inlined
+# into `run`), which is exactly why this check must prove each pattern live.
+MAIN_ENTRYPOINT_PATTERN = r"^main_entrypoint$"
+EXECUTOR_RUN_PATTERN = r"^<tlsr8266_hal::runtime::executor::Executor>::run::"
+TASK_POLL_PATTERN = r"^<embassy_executor::raw::TaskStorage<.*>>::poll$"
+MAIN_CONTEXT_PATTERNS = (
+    MAIN_ENTRYPOINT_PATTERN,
+    EXECUTOR_RUN_PATTERN,
+    TASK_POLL_PATTERN,
+)
+# The two frames that sit above every task poll body, which is dispatched
+# indirectly. `Executor::poll` has no symbol of its own: it is inlined.
+EXECUTOR_ENTRY_PATTERNS = (MAIN_ENTRYPOINT_PATTERN, EXECUTOR_RUN_PATTERN)
+
+# Gate check (c): a real (non-inlined) irq_enable symbol, with an optional
+# monomorphisation suffix.
+IRQ_ENABLE_RE = re.compile(r"^tlsr8266_hal::mcu::irq_i::irq_enable(?:$|::)")
+
+# The IRQ stack is the measured worst case rounded up to the next 0x100 B. That
+# rounding slack is the only slack: there is no margin on top of it.
+IRQ_STACK_QUANTUM = 0x100
+
 HEADER_RE = re.compile(r"^([0-9a-fA-F]+) <(.*)>:\s*$")
 # Accept both llvm-objdump's standard ARM Thumb spellings and the legacy TC32
 # `t*` spellings. The optional address before `<symbol>` covers Thumb/TC32
 # disassemblers that emit either `bl 0x1234 <sym>` or `bl <sym>`.
+#
+# A demangled Rust symbol can itself contain `<...>` (a monomorphised generic,
+# e.g. `a::f::<b::C<d::E>>`), so each capture runs to the *last* `<...>` before
+# the optional `@` comment or the end of the line. The old `<([^>]+)>` stopped at
+# the first `>`, recording `a::f::<b::C<d::E` while HEADER_RE kept the full
+# name: the callee then resolved to nothing and `longest_path` scored it as a
+# 0-byte leaf. Group 1 is the mnemonic, group 2 the target.
 CALL_RE = re.compile(
-    r"\b(?:tjl|bl|blx)\b\s+(?:(?:0x)?[0-9a-fA-F]+\s+)?<([^>]+)>"
+    r"\b(tjl|bl|blx)\b\s+(?:(?:0x)?[0-9a-fA-F]+\s+)?<(.+)>(?=\s*(?:@|$))"
 )
 TAIL_RE = re.compile(
-    r"\b(?:tj|b)\b\s+(?:(?:0x)?[0-9a-fA-F]+\s+)?<([^>]+)>"
+    r"\b(tj|b)\b\s+(?:(?:0x)?[0-9a-fA-F]+\s+)?<(.+)>(?=\s*(?:@|$))"
+)
+# Conditional branches. They stay inside their function in the model (a branch
+# does not push a return address), so they are recorded for validation but never
+# added to the call graph. The legacy TC32 disassembler spells them `tj<cond>`;
+# llvm-objdump emits `b<cond>`.
+_COND_CODES = r"(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)"
+COND_BRANCH_RE = re.compile(
+    rf"\b((?:b|tj){_COND_CODES})\b\s+(?:(?:0x)?[0-9a-fA-F]+\s+)?<(.+)>"
+    r"(?=\s*(?:@|$))"
 )
 PUSH_RE = re.compile(r"\b(?:tpush|push)\s*\{([^}]*)\}")
 POP_RE = re.compile(r"\b(?:tpop|pop)\s*\{([^}]*)\}")
@@ -108,6 +179,34 @@ INSTRUCTION_ADDRESS_RE = re.compile(r"^\s*([0-9a-fA-F]+):")
 WORD_RE = re.compile(
     r"^\s*([0-9a-fA-F]+):\s+[0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*\s+"
     r"\.word\s+(?:0x)?([0-9a-fA-F]+)\s*$"
+)
+# A word the disassembler cannot decode is printed as a directive (`.short`,
+# `.inst`) or as `<unknown>`. Either one hides an instruction from the frame and
+# `sp` model, so the parser records it and the gate fails closed everywhere but
+# the three assembly entry stubs (`__start`, `__reset`, `__irq`).
+UNDECODED_RE = re.compile(r"\.(?:short|inst)(?:\.\w+)?\b|<unknown>")
+# `sp` as the first operand is a destination, unless the mnemonic only reads its
+# operand or the instruction is the modelled `add`/`sub sp, #imm` adjustment.
+SP_OPERAND_RE = re.compile(r"\b([a-z][a-z0-9]*)\s+sp\b\s*(?:,\s*(.*?))?\s*(?:@.*)?$")
+SP_IMMEDIATE_RE = re.compile(r"#(?:0x[0-9a-fA-F]+|\d+)$")
+SP_READ_ONLY_MNEMONICS = frozenset({"cmp", "cmn", "tst", "teq"})
+SP_IMMEDIATE_MNEMONICS = frozenset(
+    {"add", "adds", "tadd", "taddcs", "sub", "subs", "tsub", "tsubcs"}
+)
+# A literal-pool load. `llvm-objdump` prints the resolved address in the
+# trailing comment (`ldr r5, [pc, #0xc4]  @ 0x568 <irq_handler+0xcc>`); without
+# the comment the Thumb arithmetic is `align(insn_addr + 4, 4) + offset`, which
+# reproduces that comment on every such instruction in the audit images (2227
+# in the default image, 2251 in RTT). The printed offset is already in bytes.
+POOL_LOAD_RE = re.compile(
+    r"\bldr\s+(r\d+),\s*\[pc(?:,\s*#(0x[0-9a-fA-F]+|\d+))?\]"
+    r"(?:\s*@\s*0x([0-9a-fA-F]+))?"
+)
+# A store through a register. `strb` is deliberately absent: a byte store is how
+# a critical section restores the enable byte it read, and the handler is
+# allowed to do that.
+POOL_STORE_RE = re.compile(
+    r"\b(str|strh)\s+(r\d+),\s*\[(r\d+)(?:,\s*#(0x[0-9a-fA-F]+|\d+))?\]"
 )
 
 # Dispatchers that reach the application through a function pointer, so the
@@ -210,6 +309,18 @@ class Func:
     indirect_insts: list[tuple[int, str, str]] = field(default_factory=list)
     # (address, value) for every inline `.word` literal-pool entry in the body.
     literals: list[tuple[int, int]] = field(default_factory=list)
+    # Every direct branch site: (address, mnemonic, raw target, conditional,
+    # tail). Recorded even when the target is an intra-function label the call
+    # graph drops, so validation can print caller, address and target.
+    direct_sites: list[tuple[int, str, str, bool, bool]] = field(default_factory=list)
+    # (address, instruction text) for every instruction whose destination is sp.
+    sp_writes: list[tuple[int, str]] = field(default_factory=list)
+    # (address, line) for every word the disassembler did not decode.
+    undecoded: list[tuple[int, str]] = field(default_factory=list)
+    # (instruction address, mnemonic, effective address) for every `str`/`strh`
+    # whose base register came from this function's literal pool. Check (b)
+    # fails if one overlaps `reg_irq_mask` and is reachable from `irq_handler`.
+    resolved_stores: list[tuple[int, str, int]] = field(default_factory=list)
 
     @property
     def indirect_sites(self) -> list[tuple[int, str, str]]:
@@ -236,27 +347,123 @@ def reg_count(spec: str) -> int:
     return total
 
 
+def _offset_target_base(target: str) -> str | None:
+    """Return the base symbol of an objdump ``<sym+0xNN>`` target, or ``None``.
+
+    ``llvm-objdump`` prints a branch to a local label as ``<enclosing+0xNN>``
+    rather than as a named function. The base is the text before the last
+    ``+0x`` so a demangled name that itself contains ``+0x`` is not split early.
+    """
+    match = re.fullmatch(r"(.+)\+0x[0-9a-fA-F]+", target)
+    return match.group(1) if match else None
+
+
+def _is_intra_function_target(target: str, caller: str) -> bool:
+    """True when ``target`` is ``<caller+0xNN>``: a branch inside this frame."""
+    return _offset_target_base(target) == caller
+
+
+def _writes_sp(line: str) -> bool:
+    """True when the instruction writes ``sp`` outside the modelled forms.
+
+    ``push``/``pop`` and ``add``/``sub sp, #imm`` are the frame bookkeeping the
+    model charges. Anything else naming ``sp`` as its destination (``mov sp,
+    rN``, ``add sp, rN``, ``ldr sp, [..]``) makes the frame unknowable, so the
+    gate fails closed. Mnemonics that only read their first operand are exempt.
+    """
+    if PUSH_RE.search(line) or POP_RE.search(line):
+        return False
+    match = SP_OPERAND_RE.search(line)
+    if match is None:
+        return False
+    mnemonic = match.group(1).lower()
+    if mnemonic in SP_READ_ONLY_MNEMONICS:
+        return False
+    if mnemonic in SP_IMMEDIATE_MNEMONICS:
+        return SP_IMMEDIATE_RE.match((match.group(2) or "").strip()) is None
+    return True
+
+
+def _pool_address(inst_addr: int, match: "re.Match[str]") -> int:
+    """Address of the literal a ``ldr rN, [pc, #imm]`` reads.
+
+    ``llvm-objdump`` prints the resolved address in the ``@ 0xADDR`` comment.
+    Without the comment the Thumb arithmetic is ``align(insn_addr + 4, 4) +
+    offset``; the printed offset is already in bytes. That arithmetic
+    reproduces every such comment in the 61fb663 audit images.
+    """
+    if match.group(3):
+        return int(match.group(3), 16)
+    offset = int(match.group(2), 0) if match.group(2) else 0
+    return ((inst_addr + 4) & ~3) + offset
+
+
+def _resolve_pool_stores(
+    func: Func, pool_ops: list[tuple[int, str, str, int]]
+) -> None:
+    """Resolve ``str``/``strh`` effective addresses through the literal pool.
+
+    ``pool_ops`` holds the function's ``ldr rN, [pc, ...]`` and ``str``/``strh``
+    sites in address order, as ``(address, op, register, value)``: the literal
+    address for a load, the immediate offset for a store. Replaying them in
+    order keeps a register's value right when a function reloads it, and the
+    pool word itself is looked up in this function's own ``.word`` entries.
+
+    Both directions matter, because check (b) fails closed on a *reported*
+    store:
+
+    * A register overwritten by anything other than another pool load keeps its
+      last pool value. An unrecognised instruction can therefore report a store
+      that is not a mask write -- conservative, never a miss.
+    * A load whose word is not in this function's own ``.word`` entries drops
+      the register (``registers.pop``), so a later store through it is not
+      reported. That is the only false-negative shape. It does not occur on the
+      gated images (0 pc-relative loads resolve outside their own pool in
+      default/RTT/fixture), and ``collect_irq_soundness`` fails closed if the
+      store class disappears entirely: it requires at least one resolved
+      ``reg_irq_mask`` store per image.
+    """
+    literals = dict(func.literals)
+    registers: dict[str, int] = {}
+    for addr, op, reg, value in pool_ops:
+        if op == "ldr":
+            if value in literals:
+                registers[reg] = literals[value]
+            else:
+                registers.pop(reg, None)
+        elif reg in registers:
+            func.resolved_stores.append((addr, op, registers[reg] + value))
+
+
 def parse_functions(disasm: str) -> dict[str, Func]:
     funcs: dict[str, Func] = {}
     current: Func | None = None
     name: str | None = None
     sp_off = 0
     max_off = 0
+    # Literal-pool loads and register stores of the function being parsed, in
+    # address order; resolved once its `.word` entries are all known.
+    pool_ops: list[tuple[int, str, str, int]] = []
 
     for line in disasm.splitlines():
         header = HEADER_RE.match(line)
         if header:
             if current is not None and name is not None:
                 current.frame = max_off
+                _resolve_pool_stores(current, pool_ops)
                 funcs[name] = current
             current = Func(addr=int(header.group(1), 16))
             name = header.group(2)
             sp_off = 0
             max_off = 0
+            pool_ops = []
             continue
 
         if current is None:
             continue
+
+        addr_match = INSTRUCTION_ADDRESS_RE.match(line)
+        inst_addr = int(addr_match.group(1), 16) if addr_match else current.addr
 
         push = PUSH_RE.search(line)
         if push:
@@ -276,27 +483,59 @@ def parse_functions(disasm: str) -> dict[str, Func]:
         if add:
             sp_off = max(0, sp_off - int(add.group(1), 0))
 
+        if _writes_sp(line):
+            current.sp_writes.append((inst_addr, line.strip()))
+
         word = WORD_RE.match(line)
         if word:
             current.literals.append(
                 (int(word.group(1), 16), int(word.group(2), 16))
             )
 
+        if UNDECODED_RE.search(line):
+            current.undecoded.append((inst_addr, line.strip()))
+
+        load = POOL_LOAD_RE.search(line)
+        if load:
+            pool_ops.append(
+                (inst_addr, "ldr", load.group(1), _pool_address(inst_addr, load))
+            )
+        else:
+            store = POOL_STORE_RE.search(line)
+            if store:
+                offset = int(store.group(4), 0) if store.group(4) else 0
+                pool_ops.append((inst_addr, store.group(1), store.group(3), offset))
+
         call = CALL_RE.search(line)
         if call:
-            current.calls.append((call.group(1), False))
+            target = call.group(2)
+            current.direct_sites.append(
+                (inst_addr, call.group(1), target, False, False)
+            )
+            if name is None or not _is_intra_function_target(target, name):
+                current.calls.append((target, False))
+            continue
+
+        conditional = COND_BRANCH_RE.search(line)
+        if conditional:
+            current.direct_sites.append(
+                (inst_addr, conditional.group(1), conditional.group(2), True, False)
+            )
             continue
 
         tail = TAIL_RE.search(line)
         if tail:
-            current.calls.append((tail.group(1), True))
+            target = tail.group(2)
+            current.direct_sites.append(
+                (inst_addr, tail.group(1), target, False, True)
+            )
+            if name is None or not _is_intra_function_target(target, name):
+                current.calls.append((target, True))
             continue
 
         indirect = INDIRECT_RE.search(line)
         if indirect:
             current.indirect = True
-            addr_match = INSTRUCTION_ADDRESS_RE.match(line)
-            inst_addr = int(addr_match.group(1), 16) if addr_match else current.addr
 
             mnemonic_match = re.search(r"\b(tjex|bx|blx)\b", line, re.IGNORECASE)
             mnemonic = mnemonic_match.group(1).lower() if mnemonic_match else "indirect"
@@ -310,6 +549,7 @@ def parse_functions(disasm: str) -> dict[str, Func]:
 
     if current is not None and name is not None:
         current.frame = max_off
+        _resolve_pool_stores(current, pool_ops)
         funcs[name] = current
 
     return funcs
@@ -523,6 +763,98 @@ def validate_strict_indirect_branches(
     return allowed
 
 
+class StackModelError(Exception):
+    """A direct edge, sp write or undecoded word breaks the stack model."""
+
+
+# The only function allowed to install a mode stack: the reset stub writes
+# `mov sp, r0` for the IRQ and SVC stacks before any Rust code runs.
+RESET_ENTRY = "__reset"
+# The three assembly stubs whose undecoded halfwords the model accepts: the
+# vector table, the reset stub's `mcsr`, and `__irq`'s `mrss`/`mssr`.
+UNDECODED_ALLOWED = frozenset({"__start", "__reset", "__irq"})
+
+
+def validate_direct_edges(funcs: dict[str, Func]) -> None:
+    """Fail closed on every direct branch the stack model cannot resolve.
+
+    A direct branch is sound only when it targets a parsed function header or
+    an intra-function ``<caller+0xNN>`` label (already inside the frame the
+    caller is charged for). A conditional branch additionally must not leave
+    its function: the model charges no return address for it, so a conditional
+    tail call would be a missing edge. Each failure prints the caller, the
+    instruction address and the target.
+    """
+    failures: list[str] = []
+    for caller in sorted(funcs):
+        for site in funcs[caller].direct_sites:
+            addr, mnemonic, target, is_conditional, _is_tail = site
+            where = (
+                f"function {caller!r} instruction 0x{addr:08x} "
+                f"{mnemonic} -> {target!r}"
+            )
+            if target.count("<") != target.count(">"):
+                failures.append(f"{where}: unbalanced '<'/'>' in target")
+                continue
+            if target in funcs:
+                if is_conditional and target != caller:
+                    failures.append(
+                        f"{where}: conditional branch leaves its function"
+                    )
+                continue
+            base = _offset_target_base(target)
+            if base == caller:
+                continue
+            if is_conditional:
+                failures.append(f"{where}: conditional branch leaves its function")
+            elif base is not None:
+                failures.append(
+                    f"{where}: '+0x' target is not inside the calling function"
+                )
+            else:
+                failures.append(f"{where}: target is not a parsed function")
+    if failures:
+        raise StackModelError("\n".join(f"FAIL: {failure}" for failure in failures))
+
+
+def validate_sp_writes(funcs: dict[str, Func]) -> None:
+    """Fail closed on a dynamic ``sp`` write outside ``__reset``.
+
+    ``push``/``pop`` and ``add``/``sub sp, #imm`` are the only adjustments the
+    frame model charges; a computed ``sp`` (``mov sp, rN``, ``add sp, rN``)
+    makes every frame below it unknowable.
+    """
+    failures: list[str] = []
+    for caller in sorted(funcs):
+        if caller == RESET_ENTRY:
+            continue
+        for addr, text in funcs[caller].sp_writes:
+            failures.append(
+                f"function {caller!r} instruction 0x{addr:08x} writes sp: {text}"
+            )
+    if failures:
+        raise StackModelError("\n".join(f"FAIL: {failure}" for failure in failures))
+
+
+def validate_decoded_words(funcs: dict[str, Func]) -> None:
+    """Fail closed on an undecoded word outside the assembly entry stubs.
+
+    The ``sp`` check can only see decoded instructions, so a ``.short``/``.inst``
+    /``<unknown>`` word inside Rust code would hide an instruction from the
+    model. Only ``__start``, ``__reset`` and ``__irq`` may contain one.
+    """
+    failures: list[str] = []
+    for caller in sorted(funcs):
+        if caller in UNDECODED_ALLOWED:
+            continue
+        for addr, text in funcs[caller].undecoded:
+            failures.append(
+                f"function {caller!r} instruction 0x{addr:08x} is not decoded: {text}"
+            )
+    if failures:
+        raise StackModelError("\n".join(f"FAIL: {failure}" for failure in failures))
+
+
 def longest_path(
     funcs: dict[str, Func],
     root: str,
@@ -658,20 +990,143 @@ def all_roots(funcs: dict[str, Func]) -> list[str]:
 
 
 def executor_overhead(funcs: dict[str, Func]) -> int:
-    """Frames of main_entrypoint -> Executor::run -> Executor::poll.
+    """Frames of main_entrypoint -> ``<Executor>::run::<...>``.
 
     These sit above every task poll body, which is reached indirectly. Chains
     rooted at ``main_entrypoint`` already include them; task roots do not.
+    ``executor::Executor::poll`` is inlined into ``run`` in the linked images,
+    so the real shapes are ``main_entrypoint`` and the monomorphised
+    ``<tlsr8266_hal::runtime::executor::Executor>::run::<...>``. Fails closed
+    when neither matches: a rename would otherwise silently drop the executor
+    frames from every task-poll root.
     """
-    total = 0
-    for name, f in funcs.items():
-        if (
-            name == "main_entrypoint"
-            or "Executor::run" in name
-            or "Executor::poll" in name
-        ):
-            total += f.frame
-    return total
+    matched = {
+        name
+        for name in funcs
+        if any(re.search(pattern, name) for pattern in EXECUTOR_ENTRY_PATTERNS)
+    }
+    if not matched:
+        raise StackModelError(
+            "executor overhead: neither main_entrypoint nor "
+            "'<' + Executor>::run:: matches a parsed function; the executor "
+            "frames above every task poll would be scored as 0 B"
+        )
+    return sum(funcs[name].frame for name in matched)
+
+
+def reachable_from(funcs: dict[str, Func], root: str) -> set[str]:
+    """Every function reachable from ``root`` through the parsed call graph.
+
+    The graph must already carry its indirect edges: the IRQ soundness checks
+    walk the same graph the depth model does. A root that is not a parsed
+    function reaches only itself, which the depth gate rejects separately.
+    """
+    reachable: set[str] = set()
+    pending = [root]
+    while pending:
+        name = pending.pop()
+        if name in reachable:
+            continue
+        reachable.add(name)
+        node = funcs.get(name)
+        if node is None:
+            continue
+        pending.extend(
+            callee for callee, _is_tail in node.calls if callee not in reachable
+        )
+    return reachable
+
+
+def collect_irq_soundness(
+    funcs: dict[str, Func], root: str = "irq_handler"
+) -> tuple[list[str], list[str]]:
+    """Return (failures, report) for the no-nesting gate checks (a)-(c).
+
+    Each check runs over the set reachable from ``root`` in the final call
+    graph, and each also has to prove itself live in the image: a pattern that
+    matches nothing is a failure, never a vacuous pass. ``report`` always
+    carries the per-pattern match count and the reachable count so a change in
+    either is visible in the gate output.
+    """
+    reachable = reachable_from(funcs, root)
+    failures: list[str] = []
+    report = [f"IRQ soundness over {len(reachable)} functions reachable from {root}:"]
+
+    # (a) No main-context code. These functions only ever run in thread mode.
+    matched_counts: list[int] = []
+    main_context_hits: list[str] = []
+    for pattern in MAIN_CONTEXT_PATTERNS:
+        matched = sorted(name for name in funcs if re.search(pattern, name))
+        matched_counts.append(len(matched))
+        if not matched:
+            failures.append(
+                f"IRQ soundness (a): main-context pattern {pattern!r} matches no "
+                "function, so the check would pass without checking anything"
+            )
+        main_context_hits.extend(name for name in matched if name in reachable)
+    for name in main_context_hits:
+        failures.append(
+            f"IRQ soundness (a): main-context function {name!r} is reachable "
+            f"from {root}"
+        )
+
+    # (b) No reg_irq_mask store. Resolved through the literal pool: an address
+    # the model cannot resolve is not evidence of a write, so the gate also
+    # requires at least one store that does resolve into the mask range.
+    stores = [
+        (name, addr, mnemonic, effective)
+        for name, func in sorted(funcs.items())
+        for addr, mnemonic, effective in func.resolved_stores
+    ]
+    mask_sites = [
+        site
+        for site in stores
+        if IRQ_MASK_START < site[3] + STORE_WIDTH[site[2]]
+        and site[3] <= IRQ_MASK_END
+    ]
+    if not mask_sites:
+        failures.append(
+            "IRQ soundness (b): no str/strh store resolves into "
+            f"0x{IRQ_MASK_START:x}..0x{IRQ_MASK_END:x}, so the literal-pool "
+            "resolver proved nothing and the check would pass vacuously"
+        )
+    mask_hits = [site for site in mask_sites if site[0] in reachable]
+    for name, addr, mnemonic, effective in mask_hits:
+        failures.append(
+            f"IRQ soundness (b): {mnemonic} at 0x{addr:08x} in {name!r} writes "
+            f"reg_irq_mask (0x{effective:08x}) and is reachable from {root}"
+        )
+
+    # (c) No irq_enable. Only a real symbol is checkable: an inlined copy has no
+    # name, so irq_enable must stay `#[inline(never)]` for this to hold.
+    irq_enable = sorted(name for name in funcs if IRQ_ENABLE_RE.search(name))
+    if not irq_enable:
+        failures.append(
+            "IRQ soundness (c): symbol "
+            "'tlsr8266_hal::mcu::irq_i::irq_enable' is absent from the image, "
+            "so an inlined copy could enable interrupts unnoticed "
+            "(irq_enable must be #[inline(never)])"
+        )
+    irq_enable_hits = [name for name in irq_enable if name in reachable]
+    for name in irq_enable_hits:
+        failures.append(
+            f"IRQ soundness (c): {name!r} is reachable from {root}"
+        )
+
+    report.append(
+        "  (a) main-context code: matches "
+        + "/".join(str(count) for count in matched_counts)
+        + f", reachable {len(main_context_hits)}"
+    )
+    report.append(
+        f"  (b) reg_irq_mask stores: resolved {len(mask_sites)} of "
+        f"{len(stores)} literal-pool stores, reachable {len(mask_hits)}"
+    )
+    report.append(
+        f"  (c) irq_enable: matches {len(irq_enable)}, "
+        f"reachable {len(irq_enable_hits)}"
+    )
+    return failures, report
 
 
 def max_over_roots(
@@ -1365,6 +1820,101 @@ def compare_baseline(current: dict, baseline_path: str) -> bool:
     return True
 
 
+def round_up(value: int, quantum: int = IRQ_STACK_QUANTUM) -> int:
+    """Round ``value`` up to the next multiple of ``quantum``."""
+    return (value + quantum - 1) // quantum * quantum
+
+
+def baseline_image_name(path: str) -> str:
+    """Image label for a baseline file: ``stack-baseline-rtt.json`` -> ``rtt``."""
+    name = os.path.basename(path)
+    if name.endswith(".json"):
+        name = name[: -len(".json")]
+    prefix = "stack-baseline-"
+    if name.startswith(prefix):
+        name = name[len(prefix):]
+    return name
+
+
+def irq_size_check(paths: list[str]) -> int:
+    """Cross-image IRQ stack check over one or more baseline JSON files.
+
+    Each baseline's ``IRQ_STK_SIZE`` is derived as ``irq_max + irq_margin``, so
+    the schema does not grow a size key. The gate passes only when every
+    baseline carries the same size *and* that size is
+    ``round_up(max(irq_max), 0x100)``: one exact equality that catches both an
+    overflowing stack (too small) and a wasteful one (too large). On failure it
+    prints the value the rule requires and the image that sets it.
+
+    A non-positive ``irq_max`` or a derived size ``<= 0`` fails outright: the
+    equality alone would accept ``0x0`` from an empty or truncated baseline.
+    The check is meant to see every gated image (default, RTT, fixture); with a
+    single baseline it only tests the rounding equality, since there is no
+    second image for the sizes to disagree with.
+    """
+    print(f"IRQ SIZE CHECK ({len(paths)} baselines)")
+    sized: list[tuple[str, int, int]] = []  # (image, irq_max, derived size)
+    for path in paths:
+        image = baseline_image_name(path)
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                baseline = json.load(handle)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            print(f"FAIL: cannot read baseline {path}: {exc}")
+            return 1
+        if not isinstance(baseline, dict):
+            print(f"FAIL: baseline {path} is not a JSON object")
+            return 1
+        values: dict[str, int] = {}
+        for key in ("irq_max", "irq_margin"):
+            value = baseline.get(key)
+            if isinstance(value, bool) or not isinstance(value, int):
+                print(f"FAIL: baseline {path} has no integer {key}")
+                return 1
+            values[key] = value
+        if values["irq_max"] <= 0:
+            print(
+                f"FAIL: baseline {path} has irq_max "
+                f"{values['irq_max']} B (must be positive)"
+            )
+            return 1
+        size = values["irq_max"] + values["irq_margin"]
+        if size <= 0:
+            print(
+                f"FAIL: baseline {path} derives IRQ_STK_SIZE {size} B "
+                f"(irq_max {values['irq_max']} B + margin "
+                f"{values['irq_margin']} B)"
+            )
+            return 1
+        sized.append((image, values["irq_max"], size))
+        print(
+            f"  {image}: irq_max {values['irq_max']} B + margin "
+            f"{values['irq_margin']} B = IRQ_STK_SIZE 0x{size:x} ({size} B)"
+        )
+
+    worst_image, worst_max = max(
+        ((image, irq_max) for image, irq_max, _size in sized),
+        key=lambda item: item[1],
+    )
+    required = round_up(worst_max)
+    ok = True
+    for image, irq_max, size in sized:
+        if size != required:
+            print(
+                f"  FAIL: {image}: IRQ_STK_SIZE 0x{size:x} ({size} B) is not the "
+                f"rounded worst case (irq_max {irq_max} B -> 0x{required:x})"
+            )
+            ok = False
+    if ok:
+        print(f"  PASS: IRQ_STK_SIZE 0x{required:x} ({required} B)")
+        return 0
+    print(
+        f"IRQ_STK_SIZE must be 0x{required:x} "
+        f"(worst case {worst_max} B in {worst_image})"
+    )
+    return 1
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--elf", default="_build/lightblemesh")
@@ -1378,12 +1928,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     ap.add_argument("--top", type=int, default=15)
-    ap.add_argument(
-        "--min-margin",
-        type=int,
-        default=400,
-        help="required free bytes per stack (>= largest observed frame)",
-    )
     ap.add_argument(
         "--exclude-panic",
         action="store_true",
@@ -1419,6 +1963,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="PATH",
         default=None,
         help="print an informational structured delta against a baseline JSON; never fails the gate",
+    )
+    ap.add_argument(
+        "--irq-size-check",
+        dest="irq_size_check",
+        nargs="+",
+        metavar="BASELINE",
+        default=None,
+        help=(
+            "cross-image mode: fail unless every baseline's irq_max + irq_margin "
+            "is the same value and equals round_up(max irq_max, 0x100); pass "
+            "every gated image (default, rtt, fixture) so the sizes are compared "
+            "across images, not just rounded; needs no ELF"
+        ),
     )
     args = ap.parse_args(argv)
     if args.legacy:
@@ -1459,6 +2016,9 @@ def profile_mismatch(symbols: dict[str, int], profile: str) -> str | None:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
 
+    if args.irq_size_check is not None:
+        return irq_size_check(args.irq_size_check)
+
     funcs = parse_functions(objdump(args.elf))
     if not funcs:
         sys.exit("no functions parsed; is the ELF built?")
@@ -1466,6 +2026,29 @@ def main(argv: list[str] | None = None) -> int:
     print(f"parsed {len(funcs)} functions from {args.elf}")
     indirect = sum(1 for f in funcs.values() if f.indirect)
     print(f"functions with indirect (bx/blx/tjex) branches: {indirect}")
+
+    # The direct-edge, sp and decoded-word checks run before any depth number is
+    # reported: a silently dropped edge or hidden instruction would understate
+    # the stack this gate exists to bound.
+    try:
+        validate_direct_edges(funcs)
+        validate_sp_writes(funcs)
+        validate_decoded_words(funcs)
+    except StackModelError as exc:
+        print(f"\nFAIL: {exc}")
+        return 1
+    direct_sites = sum(len(func.direct_sites) for func in funcs.values())
+    sp_writes = sum(len(func.sp_writes) for func in funcs.values())
+    allowed_sp = len(funcs[RESET_ENTRY].sp_writes) if RESET_ENTRY in funcs else 0
+    undecoded = sum(len(func.undecoded) for func in funcs.values())
+    allowed_undecoded = sum(
+        len(funcs[name].undecoded) for name in UNDECODED_ALLOWED if name in funcs
+    )
+    print(
+        f"stack-model checks: {direct_sites} direct branch sites resolved, "
+        f"{sp_writes} sp writes ({allowed_sp} allowed in {RESET_ENTRY}), "
+        f"{undecoded} undecoded words ({allowed_undecoded} allowed in entry stubs)"
+    )
 
     legacy_edges: list[tuple[str, str]] = []
     gatt_edges: list[tuple[str, str]] = []
@@ -1506,6 +2089,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"indirect dispatch edges ({len(legacy_edges)}):")
         for caller, callee in legacy_edges:
             print(f"  {caller} -> {callee}")
+
+    # Checks (a)-(c) walk the graph the depth model walks, so they run after the
+    # indirect edges are applied: a main-context or mask-writing function reached
+    # only through a dispatcher must still be caught.
+    try:
+        overhead = executor_overhead(funcs)
+        soundness_failures, soundness_report = collect_irq_soundness(funcs)
+    except StackModelError as exc:
+        print(f"\nFAIL: {exc}")
+        return 1
+    print(f"executor overhead (main_entrypoint + Executor::run): {overhead} B")
+    for line in soundness_report:
+        print(line)
+    if soundness_failures:
+        print()
+        for failure in soundness_failures:
+            print(f"FAIL: {failure}")
+        return 1
 
     sections = read_elf_sections(args.elf)
     classify_function_sections(funcs, sections)
@@ -1603,17 +2204,23 @@ def main(argv: list[str] | None = None) -> int:
     print("\nRAM GATE")
     print(f"  main: free {free_main} B - max {main_max} B = margin {main_margin} B")
     print(f"  irq:  size {irq_budget} B - max {irq_max} B = margin {irq_margin} B")
-    print(f"  required margin: {args.min_margin} B")
 
     ok = True
     if cycles:
         print(f"  FAIL: recursion detected via {sorted(set(cycles))}")
         ok = False
-    if main_margin < args.min_margin:
-        print("  FAIL: main stack margin below minimum")
+    if main_max > free_main:
+        print(
+            f"  FAIL: main stack needs {main_max} B but only {free_main} B is free "
+            "above _end_bss_"
+        )
         ok = False
-    if irq_margin < args.min_margin:
-        print("  FAIL: IRQ stack margin below minimum")
+    if irq_max > irq_budget:
+        print(
+            f"  FAIL: IRQ stack overflow: worst case {irq_max} B exceeds "
+            f"IRQ_STK_SIZE {irq_budget} B (raise IRQ_STK_SIZE to "
+            f"0x{round_up(irq_max):x})"
+        )
         ok = False
 
     print("  PASS" if ok else "  FAIL")

@@ -345,6 +345,11 @@ jobs:
         env:
           GITHUB_WORKSPACE: ${{ github.workspace }}
 
+      - name: Check IRQ stack size across the three images
+        # Reads only the three baseline JSON files written by the default, RTT
+        # and fixture gates: no LLVM tools and no rebuild.
+        run: make stack-size-check
+
       - name: Rebuild default firmware
         run: |
           make \

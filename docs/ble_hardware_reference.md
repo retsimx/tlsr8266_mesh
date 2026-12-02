@@ -933,7 +933,7 @@ LLVM fork).
 - `irq_handler` must be a plain C function with external linkage and the symbol name `irq_handler` (no name-mangling). Do **not** mark it with any ISR attribute — all register save/restore is performed by `__irq`.
 - The C function sees a normal calling environment on entry.
 - The function **must reside in RAM** (`.ram_code` section) because the flash instruction cache may be disabled during RF operations.
-- The startup code allocates a dedicated IRQ stack of **0x700 bytes (1792)** (`IRQ_STK_SIZE`) and sets `r13` to the top-of-stack in IRQ mode (`mode = 0x12`). No stack setup is required in `irq_handler` itself. The size is validated against the deepest IRQ call chain by `sdk/stack_analysis.py` (`make stack-check`).
+- The startup code allocates a dedicated IRQ stack sized to the exact rounded worst case across the gated images: **0x700 bytes (1792 B)** (`IRQ_STK_SIZE`), and sets `r13` to the top-of-stack in IRQ mode (`mode = 0x12`). No stack setup is required in `irq_handler` itself. `make stack-check` fails if the measured IRQ maximum exceeds `IRQ_STK_SIZE`; `make stack-size-check` fails unless the constant equals `round_up(max IRQ max, 0x100)`.
 
 ### 6.4 IRQ Dispatch Flow (`irq_handler`)
 

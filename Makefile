@@ -69,15 +69,24 @@ FEATURE_BIN = $(FEATURE_ELF).bin
 BUILD_HINT = make$(if $(strip $(FEATURES)), FEATURES=$(FEATURES),)
 
 .PHONY: stack-check
-# Static stack/RAM gate: reads the linked ELF's symbols and fails on call cycles
-# or a main/IRQ margin below the analyzer's 400 B minimum. It also retains a
-# separate baseline JSON for default and RTT feature selections. Does not rebuild.
+# Static stack/RAM gate: reads the linked ELF and fails on call cycles,
+# unresolved or invalid direct call edges, IRQ soundness violations, a main
+# stack that does not fit free SRAM, or an IRQ maximum above IRQ_STK_SIZE. It
+# also retains a separate baseline JSON per feature selection. Does not rebuild.
 stack-check:
 	@if [ ! -f $(FEATURE_ELF) ]; then \
 		echo "stack-check: $(FEATURE_ELF) not found for profile '$(FEATURE_PROFILE)'; run '$(BUILD_HINT)' first" >&2; \
 		exit 2; \
 	fi
 	python3 sdk/stack_analysis.py --strict --elf $(FEATURE_ELF) --profile $(FEATURE_PROFILE) --baseline-json $(STACK_BASELINE)
+
+.PHONY: stack-size-check
+# Cross-image IRQ stack check: fails unless every gated baseline carries the same
+# IRQ_STK_SIZE and that size equals round_up(worst irq_max, 0x100), so the stack
+# neither overflows nor wastes SRAM. Needs the default, RTT and fixture
+# baselines; CI runs it after the fixture build. Does not rebuild.
+stack-size-check:
+	python3 sdk/stack_analysis.py --irq-size-check $(BUILD_DIR)/stack-baseline-default.json $(BUILD_DIR)/stack-baseline-rtt.json $(BUILD_DIR)/stack-baseline-fixture.json
 
 # Every feature selection retains the 128 KiB (131072 B) application-slot ceiling.
 IMAGE_SIZE_LIMIT = 131072

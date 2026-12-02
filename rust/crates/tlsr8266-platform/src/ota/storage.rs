@@ -6,7 +6,6 @@
 
 use mesh_protocol::mesh_types::OtaState;
 use mesh_protocol::platform::START_UP_FLAG;
-use tlsr8266_hal::common::bit::ONES_32;
 use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_read_page, flash_write_page};
 
 use super::engine;
@@ -104,8 +103,8 @@ impl Default for OtaFlashConfig {
 /// Erase the whole staging area.
 ///
 /// Sectors are erased last-to-first, matching the deployed order: a failure
-/// leaves a non-erased sector behind, so [`is_ota_area_valid`] rejects the area
-/// and the next boot erases again.
+/// leaves a non-erased sector behind, and the next unarmed boot's blank-scan
+/// ([`erase_dirty_staging_sectors`]) finds and erases it again.
 pub fn erase_staging_area() {
     let config = OtaFlashConfig::compatibility();
     let sectors = config.sector_count();
@@ -114,41 +113,88 @@ pub fn erase_staging_area() {
     }
 }
 
-/// Is the staging area in its erased state?
+/// Is the "staged and ready to copy" sentinel armed?
 ///
-/// `Ok(true)` — every probed word reads `0xFFFFFFFF`; `Ok(false)` — it holds
-/// staged data; `Err(())` — the bus failed.
+/// `Ok(true)` — the byte holds the ready value, so a staged image is pending
+/// copy-out; `Ok(false)` — anything else; `Err(())` — the bus failed, so armed
+/// cannot be ruled out.
 // The project convention for fallible hardware calls is `Result<_, ()>`: the
 // only failure is a bus timeout, so a bespoke error type would carry no
 // information.
 #[allow(clippy::result_unit_err)]
-pub fn is_ota_area_valid() -> Result<bool, ()> {
+pub fn is_ready_flag_armed() -> Result<bool, ()> {
     let config = OtaFlashConfig::compatibility();
-    let mut buf = [0u8; 4];
-    for i in 0..config.sector_count() {
-        flash_read_page(
-            config.staging_addr + i * config.sector_size,
-            4,
-            buf.as_mut_ptr(),
-        )?;
-        let word =
-            buf[0] as u32 | (buf[1] as u32) << 8 | (buf[2] as u32) << 16 | (buf[3] as u32) << 24;
-        if word != ONES_32 {
+    let mut flag = 0u8;
+    flash_read_page(config.ready_flag_addr, 1, core::ptr::addr_of_mut!(flag))?;
+    Ok(flag == config.ready_flag_value)
+}
+
+/// Bytes read per page while blank-checking a sector.
+///
+/// Small on purpose: the stack margin is gated, so the scan must not hold a
+/// sector-sized buffer.
+const SCAN_PAGE_BYTES: usize = 256;
+
+/// Is every byte of the sector at `addr` still erased (`0xFF`)?
+///
+/// Reads the whole sector, not just its first word: a program anywhere inside it
+/// leaves the sector dirty, and copying out or staging over it would corrupt the
+/// image. Exits at the first non-erased byte. `Err(())` — the bus failed.
+fn sector_is_blank(addr: u32, sector_size: u32) -> Result<bool, ()> {
+    let mut page = [0u8; SCAN_PAGE_BYTES];
+    let mut offset = 0u32;
+    while offset < sector_size {
+        let len = (sector_size - offset).min(SCAN_PAGE_BYTES as u32);
+        flash_read_page(addr + offset, len, page.as_mut_ptr())?;
+        if page[..len as usize].iter().any(|&byte| byte != 0xff) {
             return Ok(false);
         }
+        offset += len;
     }
-
     Ok(true)
+}
+
+/// Erase, one sector at a time, every sector `is_blank` does not prove blank.
+///
+/// A sector whose blank-check fails is treated as dirty: erasing it is safe and
+/// the alternative is staging over unknown content. Returns how many sectors
+/// were erased. Each erase is its own flash call, so interrupts are never masked
+/// for more than one sector and the watchdog is cleared between sectors.
+fn erase_dirty_sectors(
+    config: OtaFlashConfig,
+    mut is_blank: impl FnMut(u32) -> Result<bool, ()>,
+) -> u32 {
+    let mut erased = 0;
+    for i in 0..config.sector_count() {
+        let addr = config.staging_addr + i * config.sector_size;
+        if let Ok(true) = is_blank(addr) {
+            continue;
+        }
+        if flash_erase_sector(addr).is_ok() {
+            erased += 1;
+        }
+    }
+    erased
+}
+
+/// Blank-scan the whole staging area and erase only the dirty sectors.
+///
+/// Returns how many sectors were erased. Only call this when the ready flag is
+/// unarmed: an armed flag means the staged image is still waiting to be copied.
+pub fn erase_dirty_staging_sectors() -> u32 {
+    let config = OtaFlashConfig::compatibility();
+    erase_dirty_sectors(config, |addr| sector_is_blank(addr, config.sector_size))
 }
 
 /// Program one verified chunk at the write cursor.
 ///
 /// Writes `data` at the cursor, reads it straight back and only advances the
 /// cursor when the read-back matches. A failed verification returns
-/// [`OtaState::Error`] and leaves the cursor where it was, which is what makes a
-/// retransmitted packet rewrite the same address. Every call costs one write
-/// plus one read of `data.len()` bytes in the staging area and contributes to
-/// flash wear.
+/// [`OtaState::Error`] and leaves the cursor where it was, so the next call
+/// rewrites the same address; the retransmit is the engine's own bounded retry
+/// (`engine::write_chunk_with_retry`, up to `MAX_WRITE_ATTEMPTS` calls). Every
+/// call costs one write plus one read of `data.len()` bytes in the staging area
+/// and contributes to flash wear.
 pub fn save_chunk_verified(data: &[u8]) -> OtaState {
     if data.len() > MAX_CHUNK_BYTES {
         // No transport carries this much; refuse instead of overrunning the
@@ -180,7 +226,7 @@ pub fn save_chunk_verified(data: &[u8]) -> OtaState {
 }
 
 /// Read the staged image's advertised size from its header.
-// See `is_ota_area_valid`: the only failure is a bus timeout.
+// See `is_ready_flag_armed`: the only failure is a bus timeout.
 #[allow(clippy::result_unit_err)]
 pub fn read_staged_bin_size() -> Result<u32, ()> {
     let config = OtaFlashConfig::compatibility();
@@ -248,15 +294,100 @@ mod tests {
         engine::reset_for_test();
     }
 
+    const LAST_SECTOR: u32 = STAGING_ADDR + (flash_layout::ERASE_SECTORS_FOR_OTA - 1) * SECTOR_SIZE;
+
     #[test]
-    fn staging_area_validates_writes_and_erase() {
+    fn blank_scan_erases_nothing_when_clean() {
         reset_fakes();
 
-        assert_eq!(is_ota_area_valid(), Ok(true));
-        FakeFlash::write_slice(STAGING_ADDR, &[0x00]);
-        assert_eq!(is_ota_area_valid(), Ok(false));
-        erase_staging_area();
-        assert_eq!(is_ota_area_valid(), Ok(true));
+        assert_eq!(erase_dirty_staging_sectors(), 0);
+        assert!(FakeFlash::erase_history().is_empty());
+
+        reset_fakes();
+    }
+
+    #[test]
+    fn blank_scan_finds_a_byte_beyond_the_first_word() {
+        reset_fakes();
+        FakeFlash::write_slice(STAGING_ADDR + 4, &[0x00]);
+
+        assert_eq!(erase_dirty_staging_sectors(), 1);
+        assert_eq!(FakeFlash::erase_history(), [STAGING_ADDR]);
+        let mut byte = [0u8; 1];
+        FakeFlash::read_slice(STAGING_ADDR + 4, &mut byte);
+        assert_eq!(byte[0], 0xff);
+
+        reset_fakes();
+    }
+
+    #[test]
+    fn blank_scan_finds_the_last_byte_of_the_last_sector() {
+        reset_fakes();
+        FakeFlash::write_slice(STAGING_ADDR + SECTOR_SIZE - 1, &[0x7f]);
+        FakeFlash::write_slice(LAST_SECTOR + SECTOR_SIZE - 1, &[0xfe]);
+
+        assert_eq!(erase_dirty_staging_sectors(), 2);
+        assert_eq!(
+            FakeFlash::erase_history(),
+            [STAGING_ADDR, LAST_SECTOR],
+            "a dirty final byte of a sector and the final sector are both found"
+        );
+
+        reset_fakes();
+    }
+
+    #[test]
+    fn blank_scan_leaves_neighbouring_regions_alone() {
+        reset_fakes();
+        FakeFlash::write_slice(STAGING_ADDR - 1, &[0x00]);
+        FakeFlash::write_slice(LAST_SECTOR + SECTOR_SIZE, &[0x00]);
+
+        assert_eq!(erase_dirty_staging_sectors(), 0);
+
+        reset_fakes();
+    }
+
+    #[test]
+    fn sector_read_failure_counts_as_dirty() {
+        reset_fakes();
+        let config = OtaFlashConfig::compatibility();
+        let failing = STAGING_ADDR + 3 * SECTOR_SIZE;
+
+        let erased = erase_dirty_sectors(
+            config,
+            |addr| {
+                if addr == failing {
+                    Err(())
+                } else {
+                    Ok(true)
+                }
+            },
+        );
+
+        assert_eq!(erased, 1);
+        assert_eq!(FakeFlash::erase_history(), [failing]);
+
+        reset_fakes();
+    }
+
+    #[test]
+    fn ready_flag_reads_armed_only_for_the_sentinel_value() {
+        reset_fakes();
+        assert_eq!(is_ready_flag_armed(), Ok(false));
+
+        FakeFlash::write_slice(
+            flash_layout::FLASH_ADR_OTA_READY_FLAG,
+            &[flash_layout::FLASH_OTA_READY_FLAG],
+        );
+        assert_eq!(is_ready_flag_armed(), Ok(true));
+
+        FakeFlash::erase_sector(flash_layout::FLASH_ADR_OTA_READY_FLAG);
+        FakeFlash::write_slice(flash_layout::FLASH_ADR_OTA_READY_FLAG, &[0x00]);
+        assert_eq!(
+            is_ready_flag_armed(),
+            Ok(false),
+            "a disarmed 0x00 is not armed"
+        );
 
         reset_fakes();
     }

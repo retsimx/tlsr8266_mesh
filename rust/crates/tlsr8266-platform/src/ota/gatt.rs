@@ -3,6 +3,12 @@
 //! The radio hands over an ATT write's L2CAP length plus its payload; it owns no
 //! OTA policy. Bounds and CRC are validated here, exactly where the deployed
 //! save loop validated them, and everything else is the shared engine.
+//!
+//! Index cursors: this adapter publishes **no** accepted index. The *engine
+//! accepted index* (`ota_rcv_last_idx`) is written only by the engine, after a
+//! chunk's verified write succeeded, and the *mesh monotonicity cursor*
+//! (`LAST_INDEX`) belongs to the mesh adapter. [`engine::begin_gatt_session`]
+//! puts both, and the write cursor, back to their boot values at session start.
 
 use mesh_protocol::crc::crc16;
 use mesh_protocol::mesh_types::OtaState;

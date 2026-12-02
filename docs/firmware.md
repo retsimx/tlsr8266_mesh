@@ -189,7 +189,7 @@ it is needed.
 |---|---|---|
 | `FakeMmio` | `tlsr8266_pac::fake_mmio::FakeMmio` | The register bank: seed with `set_reg8/16/32`, script read sequences with `on_read8/16/32`, inspect with `reg8/16/32`, and assert on the ordered `writes()` log after driving the real accessors. |
 | `FakeAnalog` | `tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog` | The 256-address analog register plane behind the `0xb8`/`0xb9`/`0xba` bus: an in-memory bank plus scripted read queues (PWM, PGA, ADC settings). |
-| `FakeFlash` | `tlsr8266_hal::drivers::flash::fake_flash::FakeFlash` | A 512 KiB in-memory NOR device that the real `flash_read_page`/`flash_write_page`/`flash_erase_sector` entry points drive: `read_slice`, `write_slice`, `erase_count`, and `fail_verify_next_write` for failure paths. |
+| `FakeFlash` | `tlsr8266_hal::drivers::flash::fake_flash::FakeFlash` | A 512 KiB in-memory NOR device that the real `flash_read_page`/`flash_write_page`/`flash_erase_sector` entry points drive: `read_slice`, `write_slice`, `erase_count`, `fail_verify_next_write` for failure paths, and `drop_next_writes` (a write that does not land, for transient-fault recovery tests). |
 | `fake_clock` | `tlsr8266_hal::mcu::clock::fake_clock` | `reg_system_tick` and `sleep_us`: `set_ticks`, `advance_ticks` (including 32-bit wraparound), `set_xtal_16mhz`, `sleeps()`. |
 | `fake_crypto` | `tlsr8266_hal::mcu::crypto::fake_crypto` | AES transport: `FakeAesMode::SoftwareAes` (default; real FIPS-197 in pure Rust) or `MmioRegisters` for tests whose subject is the `0x540`/`0x548`/`0x550` write-poll-read sequence. |
 

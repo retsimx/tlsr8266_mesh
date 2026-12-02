@@ -10,8 +10,9 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use mesh_protocol::mesh_types::{OtaState, PAIR_OP_EXCHANGE_RANDOM};
+use mesh_protocol::mesh_types::OtaState;
 use mesh_protocol::packet_types::{Packet, PacketAttRawValue, PacketL2capHead};
+use mesh_protocol::platform::PAIR_OP_EXCHANGE_RANDOM;
 use mesh_protocol::service::{
     TELINK_SPP_DATA_CLIENT2SERVER, TELINK_SPP_DATA_OTA, TELINK_SPP_DATA_PAIR,
 };
@@ -246,6 +247,10 @@ fn seeded_identity_serves_the_fixture_bytes() {
         firmware_version: 0,
         ..crate::config::FirmwareIdentity::default()
     };
+    // Production installs the board configuration before the radio starts and
+    // the profile is seeded from it; a host test must inject the same fixture
+    // rather than rely on a shipped default.
+    tlsr8266_radio::reset_radio_state_for_test();
     let cfg = tlsr8266_radio::radio_config();
     super::seed_identity(&identity, &cfg);
 

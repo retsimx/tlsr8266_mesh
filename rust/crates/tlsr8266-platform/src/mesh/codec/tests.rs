@@ -38,7 +38,8 @@ fn reset_codec_state() {
 /// Every repeated wire value still equals the protocol constant it copies.
 #[test]
 fn test_legacy_constants_are_pinned_to_the_wire_protocol() {
-    use mesh_protocol::mesh_types as wire;
+    use mesh_protocol::legacy::light as wire_light;
+    use mesh_protocol::legacy::platform as wire;
 
     assert_eq!(legacy::CMD_MESH_PAIR, wire::LGT_CMD_MESH_PAIR);
     assert_eq!(legacy::CMD_CONFIG_GROUP, wire::LGT_CMD_LIGHT_CONFIG_GRP);
@@ -53,18 +54,21 @@ fn test_legacy_constants_are_pinned_to_the_wire_protocol() {
     assert_eq!(legacy::CMD_END_OTA_REQ, wire::LGT_CMD_END_OTA_REQ);
     assert_eq!(legacy::RSP_END_OTA, wire::LGT_CMD_END_OTA_RSP);
 
-    assert_eq!(legacy::CMD_READ_STATUS, wire::LGT_CMD_LIGHT_READ_STATUS);
-    assert_eq!(legacy::RSP_STATUS, wire::LGT_CMD_LIGHT_STATUS);
-    assert_eq!(legacy::CMD_GROUP_REQ, wire::LGT_CMD_LIGHT_GRP_REQ);
+    assert_eq!(
+        legacy::CMD_READ_STATUS,
+        wire_light::LGT_CMD_LIGHT_READ_STATUS
+    );
+    assert_eq!(legacy::RSP_STATUS, wire_light::LGT_CMD_LIGHT_STATUS);
+    assert_eq!(legacy::CMD_GROUP_REQ, wire_light::LGT_CMD_LIGHT_GRP_REQ);
     assert_eq!(legacy::CMD_USER_NOTIFY_REQ, wire::LGT_CMD_USER_NOTIFY_REQ);
     assert_eq!(legacy::RSP_USER_NOTIFY, wire::LGT_CMD_USER_NOTIFY_RSP);
 
-    assert_eq!(legacy::RSP_GROUP1, wire::LGT_CMD_LIGHT_GRP_RSP1);
-    assert_eq!(legacy::RSP_GROUP2, wire::LGT_CMD_LIGHT_GRP_RSP2);
-    assert_eq!(legacy::RSP_GROUP3, wire::LGT_CMD_LIGHT_GRP_RSP3);
+    assert_eq!(legacy::RSP_GROUP1, wire_light::LGT_CMD_LIGHT_GRP_RSP1);
+    assert_eq!(legacy::RSP_GROUP2, wire_light::LGT_CMD_LIGHT_GRP_RSP2);
+    assert_eq!(legacy::RSP_GROUP3, wire_light::LGT_CMD_LIGHT_GRP_RSP3);
     assert_eq!(legacy::RSP_DEV_ADDR, wire::LGT_CMD_DEV_ADDR_RSP);
 
-    assert_eq!(legacy::CMD_ACK, wire::LGT_CMD_LIGHT_ACK);
+    assert_eq!(legacy::CMD_ACK, wire_light::LGT_CMD_LIGHT_ACK);
     assert_eq!(legacy::CMD_POWER_ON, wire::LGT_POWER_ON);
     assert_eq!(legacy::CMD_PANIC, wire::LGT_PANIC_MSG);
 

@@ -34,8 +34,12 @@ PAC_ROOT = REPO_ROOT / "rust" / "crates" / "tlsr8266-pac" / "src"
 HAL_ROOT = REPO_ROOT / "rust" / "crates" / "tlsr8266-hal" / "src"
 RADIO_ROOT = REPO_ROOT / "rust" / "crates" / "tlsr8266-radio" / "src"
 PLATFORM_ROOT = REPO_ROOT / "rust" / "crates" / "tlsr8266-platform" / "src"
+FIXTURE_ROOT = REPO_ROOT / "rust" / "crates" / "fixture-product" / "src"
 
-# The six shipping roots and the Cargo package each one belongs to.
+# The shipping roots and the Cargo package each one belongs to.  The
+# non-shipping fixture product is deliberately *not* here: it is audited by
+# every universal and purity rule, but it is never charged to the shipping
+# `unsafe` ratchet, so it has its own table below.
 SHIPPING_ROOTS = {
     SRC_ROOT: "tlsr8266_mesh",
     CRATE_ROOT: "mesh-protocol",
@@ -44,6 +48,9 @@ SHIPPING_ROOTS = {
     RADIO_ROOT: "tlsr8266-radio",
     PLATFORM_ROOT: "tlsr8266-platform",
 }
+# F-14 (#125): the second product that proves `Platform` composes more than the
+# lamp.  Audited like every other root, never budgeted like a shipping one.
+NON_SHIPPING_ROOTS = {FIXTURE_ROOT: "fixture-product"}
 
 
 def _write(path: Path, content: str) -> Path:
@@ -54,6 +61,58 @@ def _write(path: Path, content: str) -> Path:
 
 def _lines(*lines: str) -> str:
     return "\n".join(lines) + "\n"
+
+
+# The build surface the non-shipping rule reads: a Makefile shaped like the
+# repository's (product variables, a variable-named target, `all:`, `check:`, a
+# non-shipping `fixture` target off the default surface) and a workflow whose
+# only artifact upload names the shipping image.
+_MAKEFILE_CLEAN = _lines(
+    "TARGET        ?= lightblemesh",
+    "PACKAGE       ?= tlsr8266_mesh",
+    "BUILD_DIR  = _build",
+    "",
+    ".PHONY: all $(BUILD_DIR)/$(TARGET) $(BUILD_DIR)/$(TARGET).bin",
+    "all: $(BUILD_DIR)/$(TARGET).bin",
+    "$(BUILD_DIR)/$(TARGET):",
+    "\tpython3 sdk/build_firmware.py --package \"$(PACKAGE)\" --image-name \"$(TARGET)\"",
+    "$(BUILD_DIR)/$(TARGET).bin: $(BUILD_DIR)/$(TARGET)",
+    "\t@:",
+    "",
+    ".PHONY: check",
+    "check: stack-check image-size-check",
+    "",
+    ".PHONY: stack-check",
+    "stack-check:",
+    "\tpython3 sdk/stack_analysis.py --strict --elf $(BUILD_DIR)/$(TARGET)",
+    "",
+    ".PHONY: image-size-check",
+    "image-size-check:",
+    "\t@wc -c < $(BUILD_DIR)/$(TARGET).bin",
+    "",
+    "# Non-shipping fixture product: a gate, never a release artifact.",
+    "FIXTURE_PACKAGE      = fixture-product",
+    "FIXTURE_TARGET       = fixture_switch",
+    "",
+    ".PHONY: fixture",
+    "fixture:",
+    "\t$(MAKE) PACKAGE=$(FIXTURE_PACKAGE) TARGET=$(FIXTURE_TARGET) \\",
+    "\t\t$(BUILD_DIR)/$(FIXTURE_TARGET).bin",
+)
+
+_CI_CLEAN = _lines(
+    "jobs:",
+    "  firmware:",
+    "    steps:",
+    "      - uses: actions/checkout@v4",
+    "      - name: Build fixture",
+    "        run: make fixture",
+    "      - name: Upload firmware artifact",
+    "        uses: actions/upload-artifact@v4",
+    "        with:",
+    "          name: lightblemesh.bin",
+    "          path: _build/lightblemesh.bin",
+)
 
 
 def _cargo_dependency(name: str, kind: str | None = None) -> dict:
@@ -128,6 +187,20 @@ def _shipping_metadata() -> dict:
                     _cargo_dependency("static_cell"),
                 ],
             ),
+            # F-14 (#125): the non-shipping second product.  Its dependency list
+            # is the shipping composition surface it composes minus the ones it
+            # does not use, plus the two embassy crates its own task set needs.
+            _cargo_package(
+                "fixture-product",
+                [
+                    _cargo_dependency("tlsr8266-platform"),
+                    _cargo_dependency("tlsr8266-hal"),
+                    _cargo_dependency("tlsr8266-radio"),
+                    _cargo_dependency("mesh-protocol"),
+                    _cargo_dependency("embassy-executor"),
+                    _cargo_dependency("embassy-time"),
+                ],
+            ),
         ],
         "workspace_members": [
             f"path+file:///repo/rust#{name}@0.1.0"
@@ -178,8 +251,9 @@ class TestRealTrees(unittest.TestCase):
         )
 
     def test_default_crate_roots_cover_every_workspace_crate(self) -> None:
-        # C-4 added the HAL, C-10 (#72) the radio crate, and F-5 the platform
-        # crate: the no-argument run audits the composition root plus these five.
+        # C-4 added the HAL, C-10 (#72) the radio crate, F-5 the platform crate
+        # and F-14 (#125) the non-shipping fixture product: the no-argument run
+        # audits the composition root plus these six.
         roots = [Path(item).resolve() for item in check_layering.DEFAULT_CRATE_ROOTS]
         self.assertEqual(
             roots,
@@ -189,30 +263,36 @@ class TestRealTrees(unittest.TestCase):
                 HAL_ROOT.resolve(),
                 RADIO_ROOT.resolve(),
                 PLATFORM_ROOT.resolve(),
+                FIXTURE_ROOT.resolve(),
             ],
         )
 
     def test_real_trees_are_clean(self) -> None:
         # The no-argument run is what CI executes: the Cargo DAG, the
-        # composition root and all five workspace crates, zero violations.
+        # non-shipping classification, the composition root and all six
+        # workspace crates, zero violations.
         self.assertEqual(self.exit_code, 0, self.stdout + self.stderr)
-        self.assertEqual(self.stdout.count("0 violations"), 7)
+        self.assertEqual(self.stdout.count("0 violations"), 9)
         self.assertEqual(self.stderr, "")
         # Every tree is named in the summary, relative to the repo, so a root
         # silently dropped from the default list fails here.
-        for root in SHIPPING_ROOTS:
+        for root in list(SHIPPING_ROOTS) + list(NON_SHIPPING_ROOTS):
             self.assertIn(str(root.relative_to(REPO_ROOT)), self.stdout)
 
     def test_real_tree_reports_every_pass(self) -> None:
         lines = self.stdout.splitlines()
-        self.assertEqual(len(lines), 7)
+        self.assertEqual(len(lines), 9)
         self.assertTrue(lines[0].startswith("cargo dag OK"), lines[0])
-        self.assertIn("rust src audit OK", lines[1])
+        self.assertTrue(
+            lines[1].startswith("non-shipping fixtures OK"), lines[1]
+        )
+        self.assertIn("rust src audit OK", lines[2])
         self.assertIn("mesh-protocol audit OK", self.stdout)
         self.assertIn("tlsr8266-pac audit OK", self.stdout)
         self.assertIn("tlsr8266-hal audit OK", self.stdout)
         self.assertIn("tlsr8266-radio audit OK", self.stdout)
         self.assertIn("tlsr8266-platform audit OK", self.stdout)
+        self.assertIn("fixture-product audit OK", self.stdout)
 
     def test_every_real_tree_passes_the_universal_rules(self) -> None:
         # Direct audit of each tree, independent of the CLI summary.
@@ -223,6 +303,7 @@ class TestRealTrees(unittest.TestCase):
             HAL_ROOT: 20,
             RADIO_ROOT: 20,
             PLATFORM_ROOT: 5,
+            FIXTURE_ROOT: 5,
         }
         for root, floor in floors.items():
             with self.subTest(root=str(root.relative_to(REPO_ROOT))):
@@ -339,10 +420,39 @@ class TestRealTrees(unittest.TestCase):
                 continue
             text = Path(path).read_text(encoding="utf-8")
             self.assertEqual(
-                check_layering.audit_platform_purity_source(text, path),
+                check_layering.audit_crate_purity_source(
+                    text, path, "tlsr8266-platform"
+                ),
                 [],
                 f"{path} contains a forbidden platform term",
             )
+        # The other two crate rows are live rules too: the radio may not name
+        # legacy wire semantics and the fixture may not name the lamp.
+        for root, crate in (
+            (RADIO_ROOT, "tlsr8266-radio"),
+            (FIXTURE_ROOT, "fixture-product"),
+        ):
+            for path in check_layering.rust_files(str(root)):
+                text = Path(path).read_text(encoding="utf-8")
+                self.assertEqual(
+                    check_layering.audit_crate_purity_source(text, path, crate),
+                    [],
+                    f"{path} contains a forbidden {crate} term",
+                )
+        # The shipping product roots may not name the non-shipping fixture.
+        for module in check_layering.PRODUCT_AUDIT_ROOTS:
+            root = SRC_ROOT / module
+            paths = [str(root)] if root.is_file() else check_layering.rust_files(str(root))
+            for path in paths:
+                text = Path(path).read_text(encoding="utf-8")
+                for rule, terms in check_layering.PRODUCT_PURITY_TERMS:
+                    self.assertEqual(
+                        check_layering.audit_purity_terms_source(
+                            text, path, rule, terms
+                        ),
+                        [],
+                        f"{path} names the non-shipping fixture",
+                    )
         for subsystem in check_layering.LOGGING_MACRO_FORBIDDEN_SUBSYSTEMS:
             root = SRC_ROOT / subsystem
             paths = (
@@ -1134,6 +1244,151 @@ class TestCargoDag(unittest.TestCase):
         self.assertEqual(check_layering.audit_cargo_dag(metadata), [])
 
 
+class TestNonShippingFixture(unittest.TestCase):
+    """R4b: the fixture product is a gate, never a shipping artifact.
+
+    It has a `CARGO_DAG` row like any member, but no member may depend on it and
+    its image stem may not reach the default/`check` Makefile surface or a CI
+    artifact upload.
+    """
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.makefile = _write(self.root / "Makefile", _MAKEFILE_CLEAN)
+        self.workflow = _write(
+            self.root / ".github" / "workflows" / "ci.yml", _CI_CLEAN
+        )
+
+    def _audit(self) -> list:
+        return check_layering.audit_non_shipping_fixture(str(self.root))
+
+    def test_the_clean_surface_passes(self) -> None:
+        self.assertEqual(self._audit(), [])
+
+    def test_the_live_surface_is_clean(self) -> None:
+        self.assertEqual(check_layering.audit_non_shipping_fixture(str(REPO_ROOT)), [])
+
+    def test_the_fixture_is_the_only_non_shipping_crate(self) -> None:
+        self.assertEqual(set(check_layering.NON_SHIPPING_CRATES), {"fixture-product"})
+        self.assertEqual(
+            check_layering.NON_SHIPPING_CRATES["fixture-product"], "fixture_switch"
+        )
+        self.assertIn("fixture-product", check_layering.CARGO_DAG)
+        self.assertNotIn("fixture-product", check_layering.MAX_PRODUCTION_UNSAFE_BY_CRATE)
+
+    def test_a_shipping_crate_depending_on_the_fixture_fails(self) -> None:
+        for package in ("tlsr8266_mesh", "tlsr8266-platform", "tlsr8266-pac"):
+            with self.subTest(package=package):
+                violations = check_layering.audit_cargo_dag(
+                    _metadata_with(
+                        package, _cargo_dependency("fixture-product")
+                    )
+                )
+                self.assertTrue(
+                    any(
+                        "non-shipping crate" in item.violation
+                        for item in violations
+                    ),
+                    [item.violation for item in violations],
+                )
+
+    def test_a_dev_dependency_on_the_fixture_also_fails(self) -> None:
+        violations = check_layering.audit_cargo_dag(
+            _metadata_with(
+                "tlsr8266-hal", _cargo_dependency("fixture-product", "dev")
+            )
+        )
+        self.assertTrue(
+            any("non-shipping crate" in item.violation for item in violations),
+            [item.violation for item in violations],
+        )
+
+    def test_the_fixture_row_allows_only_its_composition_surface(self) -> None:
+        metadata = _metadata_with(
+            "fixture-product", _cargo_dependency("tlsr8266-pac")
+        )
+        violations = check_layering.audit_cargo_dag(metadata)
+        self.assertTrue(
+            any("workspace edge" in item.violation for item in violations),
+            [item.violation for item in violations],
+        )
+
+    def test_the_default_target_selecting_the_fixture_fails(self) -> None:
+        _write(
+            self.makefile,
+            _MAKEFILE_CLEAN.replace(
+                "TARGET        ?= lightblemesh", "TARGET        ?= fixture_switch"
+            ),
+        )
+        messages = [item.violation for item in self._audit()]
+        self.assertTrue(
+            any("default `TARGET`" in item for item in messages), messages
+        )
+
+    def test_the_check_target_reaching_the_fixture_fails(self) -> None:
+        # The stem itself is caught in the prerequisite list...
+        _write(
+            self.makefile,
+            _MAKEFILE_CLEAN.replace(
+                "check: stack-check image-size-check",
+                "check: stack-check image-size-check fixture_switch.bin",
+            ),
+        )
+        self.assertTrue(
+            any("reaches the non-shipping" in item.violation for item in self._audit())
+        )
+        # ...and so is the fixture's own target, followed into its recipe where
+        # the stem is spelled through `$(FIXTURE_TARGET)`.
+        _write(
+            self.makefile,
+            _MAKEFILE_CLEAN.replace(
+                "check: stack-check image-size-check",
+                "check: stack-check image-size-check fixture",
+            ),
+        )
+        self.assertTrue(
+            any("reaches the non-shipping" in item.violation for item in self._audit())
+        )
+
+    def test_a_ci_artifact_upload_naming_the_stem_fails(self) -> None:
+        _write(
+            self.workflow,
+            _CI_CLEAN.replace(
+                "          path: _build/lightblemesh.bin",
+                "          path: _build/lightblemesh.bin\n"
+                "          # also _build/fixture_switch.bin",
+            ),
+        )
+        violations = self._audit()
+        self.assertEqual([item.rule for item in violations], ["fixture-non-shipping"])
+        self.assertEqual(violations[0].path, check_layering.CI_WORKFLOW_LABEL)
+        self.assertGreater(violations[0].line, 0)
+
+    def test_a_ci_build_step_may_name_the_fixture(self) -> None:
+        # Only the upload surface is forbidden: the workflow must be able to
+        # build and gate the fixture image.
+        _write(
+            self.workflow,
+            _CI_CLEAN.replace(
+                "      - name: Build fixture\n        run: make fixture",
+                "      - name: Build fixture\n"
+                "        run: make fixture && ls _build/fixture_switch",
+            ),
+        )
+        self.assertEqual(self._audit(), [])
+
+    def test_a_missing_surface_is_a_gate_error(self) -> None:
+        os.remove(self.makefile)
+        with self.assertRaises(check_layering.GateError):
+            self._audit()
+        _write(self.makefile, _MAKEFILE_CLEAN)
+        os.remove(self.workflow)
+        with self.assertRaises(check_layering.GateError):
+            self._audit()
+
+
 class TestPlatformPurityRule(unittest.TestCase):
     """The platform crate stays product-neutral and platform-only."""
 
@@ -1144,7 +1399,9 @@ class TestPlatformPurityRule(unittest.TestCase):
             "pub struct LightProduct;",
             "pub const LGT_CMD_SET_LIGHT: u8 = 1;",
         )
-        violations = check_layering.audit_platform_purity_source(text, "rust/crates/tlsr8266-platform/src/lib.rs")
+        violations = check_layering.audit_crate_purity_source(
+            text, "rust/crates/tlsr8266-platform/src/lib.rs", "tlsr8266-platform"
+        )
         self.assertTrue(violations)
         self.assertTrue(all(item.rule == "platform-purity" for item in violations))
 
@@ -1153,7 +1410,9 @@ class TestPlatformPurityRule(unittest.TestCase):
             "pub trait Product: 'static {}",
             "pub struct Platform<P>(core::marker::PhantomData<P>);",
         )
-        violations = check_layering.audit_platform_purity_source(text, "rust/crates/tlsr8266-platform/src/api.rs")
+        violations = check_layering.audit_crate_purity_source(
+            text, "rust/crates/tlsr8266-platform/src/api.rs", "tlsr8266-platform"
+        )
         self.assertEqual(violations, [])
 
     def test_cfg_test_module_body_is_not_production(self) -> None:
@@ -1245,6 +1504,460 @@ class TestPlatformPurityRule(unittest.TestCase):
             paths, str(root), crate_name="tlsr8266-platform"
         )
         self.assertEqual([item.rule for item in violations], ["platform-purity"])
+
+
+class TestProductAuditSeparation(unittest.TestCase):
+    """The platform, the shipping product and the fixture are audited apart.
+
+    F-14 (#125) replaced the two literal ``name == "tlsr8266-platform"`` tests
+    with ``PLATFORM_AUDIT_CRATES``/``PRODUCT_AUDIT_ROOTS`` and gave each domain
+    its own term list: the platform may name neither product, and neither
+    product may name the other.
+    """
+
+    def _crate_audit(self, crate: str, text: str) -> list:
+        return check_layering.audit_crate_purity_source(text, "f.rs", crate)
+
+    def test_platform_naming_the_fixture_is_rejected(self) -> None:
+        violations = self._crate_audit(
+            "tlsr8266-platform",
+            _lines(
+                "pub struct FixtureProduct;",
+                "pub fn f() { let _ = SWITCH_ON; }",
+            ),
+        )
+        self.assertEqual({item.rule for item in violations}, {"platform-purity"})
+        terms = " ".join(item.violation for item in violations)
+        self.assertIn("FixtureProduct", terms)
+        self.assertIn("SWITCH_ON", terms)
+
+    def test_platform_mesh_switch_vocabulary_is_not_the_fixture(self) -> None:
+        # `switch_to_default_mesh_credentials` / `SwitchToDefaultMesh` are the
+        # platform's own mesh semantics; a bare `switch` prefix would reject
+        # them, which is why the fixture term is the SCREAMING_CASE family.
+        text = _lines(
+            "pub fn switch_to_default_mesh_credentials() {}",
+            "pub enum MeshPairAction { SwitchToDefaultMesh }",
+        )
+        self.assertEqual(self._crate_audit("tlsr8266-platform", text), [])
+
+    def test_fixture_naming_the_lamp_is_rejected(self) -> None:
+        violations = self._crate_audit(
+            "fixture-product",
+            _lines(
+                "use tlsr8266_mesh::light::Lamp;",
+                "pub struct LightProduct;",
+            ),
+        )
+        self.assertEqual({item.rule for item in violations}, {"fixture-purity"})
+
+    def test_fixture_may_name_its_own_product_module(self) -> None:
+        # The fixture owns a `crate::product` module; only the lamp *package*,
+        # its opcode families and its composition types are banned here.
+        text = _lines(
+            "use crate::product::{FixturePlatform, FixtureProduct};",
+            "pub fn version() -> u32 { crate::version::BUILD_VERSION }",
+        )
+        self.assertEqual(self._crate_audit("fixture-product", text), [])
+
+    def test_fixture_may_call_the_radio_crystal_helper(self) -> None:
+        # `light_check_tick_per_us` is radio-owned and every image carries it;
+        # only the lamp *product* is banned, not the word `light` anywhere.
+        text = _lines(
+            "use tlsr8266_radio::ble::connection::light_check_tick_per_us;",
+            "pub fn f() { light_check_tick_per_us(1); }",
+        )
+        self.assertEqual(self._crate_audit("fixture-product", text), [])
+
+    def test_shipping_product_root_naming_the_fixture_is_rejected(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "src"
+        _write(root / "app.rs", _lines("pub fn a() {}"))
+        _write(
+            root / "light" / "mod.rs",
+            _lines("pub fn f() { let _ = crate::x::FixtureProduct; }"),
+        )
+        _write(root / "lib.rs", _lines("pub mod app;", "pub mod light;"))
+        paths = check_layering.rust_files(str(root))
+        violations, _ = check_layering.audit_universal(
+            paths, str(root), enforce_budget=False
+        )
+        self.assertEqual(
+            [item.rule for item in violations], ["product-purity"], violations
+        )
+
+    def test_a_non_product_module_is_out_of_scope(self) -> None:
+        # Only `light`/`product` are the shipping product.  The rule is not a
+        # second crate-wide term ban, so a sibling module keeps its own terms.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "src"
+        _write(root / "app.rs", _lines("pub fn a() {}"))
+        _write(
+            root / "ota" / "mod.rs",
+            _lines("pub const NAME: &str = \"FixtureProduct\";"),
+        )
+        _write(root / "lib.rs", _lines("pub mod app;", "pub mod ota;"))
+        paths = check_layering.rust_files(str(root))
+        violations, _ = check_layering.audit_universal(
+            paths, str(root), enforce_budget=False
+        )
+        self.assertEqual(violations, [])
+
+    def test_platform_test_module_body_may_name_the_fixture(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "tlsr8266-platform" / "src"
+        parent = _write(
+            root / "api.rs",
+            _lines("pub fn f() {}", "#[cfg(test)]", "mod tests;"),
+        )
+        body = _write(
+            root / "api" / "tests.rs",
+            _lines("pub fn t() { let _ = FixtureProduct; }"),
+        )
+        paths = [str(parent), str(body)]
+        violations, _ = check_layering.audit_universal(
+            paths, str(root), crate_name="tlsr8266-platform"
+        )
+        self.assertEqual(violations, [])
+
+
+class TestPlatformLegacySplit(unittest.TestCase):
+    """R2: the platform may use `legacy::platform`, never `legacy::light`.
+
+    `mesh_protocol::platform` is the platform's own contract and
+    `mesh_protocol::legacy::platform` the deployed opcodes it answers; the
+    lamp-only module is the half F-14 (#125) exists to keep out of it.
+    """
+
+    def _audit(self, text: str) -> list:
+        return check_layering.audit_crate_purity_source(
+            text, "p.rs", "tlsr8266-platform"
+        )
+
+    def test_legacy_light_reference_fails_with_a_named_rule(self) -> None:
+        violations = self._audit(
+            _lines("use mesh_protocol::legacy::light::LGT_CMD_LIGHT_ONOFF;")
+        )
+        named = [item for item in violations if item.rule == "platform-legacy-split"]
+        self.assertEqual(len(named), 1, violations)
+        self.assertIn("mesh_protocol::legacy::light", named[0].violation)
+
+    def test_a_qualified_legacy_light_call_is_the_same_violation(self) -> None:
+        # Not an import: the path is banned wherever production code spells it.
+        violations = self._audit(_lines(
+            "pub fn f() -> u8 { mesh_protocol::legacy::light::LGT_CMD_SET_LIGHT }"
+        ))
+        self.assertIn(
+            "platform-legacy-split", {item.rule for item in violations}
+        )
+
+    def test_platform_and_legacy_platform_are_allowed(self) -> None:
+        text = _lines(
+            "use mesh_protocol::platform::MESH_NODE_ST_VAL_LEN;",
+            "use mesh_protocol::legacy::platform::CMD_NOTIFY_MESH_PAIR_END;",
+        )
+        self.assertEqual(self._audit(text), [])
+
+    def test_a_renaming_protocol_import_is_rejected(self) -> None:
+        # The split is a path rule, so `use mesh_protocol as mp;` would let
+        # `mp::legacy::light::…` past it.  The alias is the violation even
+        # though this crate may import `legacy::platform` legitimately.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "tlsr8266-platform" / "src"
+        path = _write(root / "legacy.rs", _lines("use mesh_protocol as mp;"))
+        violations, _ = check_layering.audit_universal(
+            [path], str(root), crate_name="tlsr8266-platform"
+        )
+        self.assertEqual(
+            [(item.rule, item.violation) for item in violations],
+            [("protocol-alias", "renaming import of mesh_protocol as mp")],
+        )
+
+    def test_legacy_light_in_a_resolved_test_module_is_exempt(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "tlsr8266-platform" / "src"
+        parent = _write(
+            root / "legacy" / "mod.rs",
+            _lines("pub fn decode() {}", "#[cfg(test)]", "mod tests;"),
+        )
+        body = _write(
+            root / "legacy" / "tests.rs",
+            _lines("use mesh_protocol::legacy::light::LGT_CMD_LIGHT_ONOFF;"),
+        )
+        paths = [str(parent), str(body)]
+        violations, _ = check_layering.audit_universal(
+            paths, str(root), crate_name="tlsr8266-platform"
+        )
+        self.assertEqual(violations, [])
+
+        # Without the declaration the same body is production and the rule
+        # fires, so the exemption is the attribute, not the file name.
+        _write(root / "legacy" / "mod.rs", _lines("pub fn decode() {}", "mod tests;"))
+        violations, _ = check_layering.audit_universal(
+            paths, str(root), crate_name="tlsr8266-platform"
+        )
+        self.assertIn(
+            "platform-legacy-split", {item.rule for item in violations}, violations
+        )
+
+
+class TestRadioPurity(unittest.TestCase):
+    """R3: the radio carries frames, not wire or platform semantics."""
+
+    def _audit(self, text: str) -> list:
+        return check_layering.audit_crate_purity_source(
+            text, "r.rs", "tlsr8266-radio"
+        )
+
+    def test_legacy_and_platform_paths_fail(self) -> None:
+        for line in (
+            "use mesh_protocol::legacy::platform::CMD_NOTIFY_MESH_PAIR_END;",
+            "use mesh_protocol::platform::MESH_STATUS_VALUE_LEN;",
+        ):
+            with self.subTest(line=line):
+                violations = self._audit(_lines(line))
+                self.assertIn(
+                    "radio-legacy-purity",
+                    {item.rule for item in violations},
+                    violations,
+                )
+
+    def test_legacy_wire_and_status_identifiers_fail(self) -> None:
+        for term in (
+            "MESH_NODE_ST_VAL_LEN",
+            "MESH_STATUS_VALUE_LEN",
+            "LGT_CMD_LIGHT_ONOFF",
+            "CMD_END_OTA",
+            "StatusRecord",
+            "ONLINE_STATUS_TIMEOUT",
+        ):
+            with self.subTest(term=term):
+                violations = self._audit(_lines(f"pub const X: u8 = {term};"))
+                self.assertEqual(
+                    [item.rule for item in violations],
+                    ["radio-legacy-purity"],
+                    term,
+                )
+
+    def test_the_moved_status_and_timeout_constants_fail(self) -> None:
+        # These were the last three platform/status facts the radio still
+        # defined and exported.  F-14 (#125) moved them into
+        # `mesh_protocol::platform`; naming any of them here is now the same
+        # violation as the rest of the moved family.
+        for term in (
+            "SEND_MESH_STATUS_INTERVAL_MS",
+            "ONLINE_STATUS_COMP",
+            "SLAVE_READ_STATUS_BUSY_TIMEOUT",
+        ):
+            with self.subTest(term=term):
+                violations = self._audit(_lines(f"pub const {term}: u32 = 1;"))
+                self.assertEqual(
+                    [item.rule for item in violations],
+                    ["radio-legacy-purity"],
+                    term,
+                )
+
+    def test_packet_types_and_the_coexistence_seam_are_allowed(self) -> None:
+        # The radio owns the frame layouts and the live `RadioCoexistence`
+        # link/security methods; the rule targets legacy *wire* semantics.
+        text = _lines(
+            "use mesh_protocol::packet_types::Packet;",
+            "impl RadioCoexistence for Radio {",
+            "    fn on_link_event(event: LinkEvent) {}",
+            "}",
+        )
+        self.assertEqual(self._audit(text), [])
+
+    def test_a_renaming_protocol_import_is_rejected(self) -> None:
+        # The purity terms read the path the source spells, so an alias is the
+        # one way left to reach `legacy::*` / `platform` invisibly.  The alias
+        # itself is the violation, whether or not this file uses it.
+        for statement in (
+            "use mesh_protocol as mp;",
+            "use ::mesh_protocol as mp;",
+        ):
+            with self.subTest(statement=statement):
+                tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp.cleanup)
+                root = Path(tmp.name) / "tlsr8266-radio" / "src"
+                path = _write(root / "ble.rs", _lines(statement))
+                violations, _ = check_layering.audit_universal(
+                    [path], str(root), crate_name="tlsr8266-radio"
+                )
+                self.assertEqual(
+                    [(item.rule, item.violation) for item in violations],
+                    [("protocol-alias", "renaming import of mesh_protocol as mp")],
+                )
+
+    def test_a_non_renaming_protocol_import_is_allowed(self) -> None:
+        # Control for the rule above: the ordinary item import names no banned
+        # path and does not rename the crate.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "tlsr8266-radio" / "src"
+        path = _write(
+            root / "ble.rs", _lines("use mesh_protocol::packet_types::Packet;")
+        )
+        violations, _ = check_layering.audit_universal(
+            [path], str(root), crate_name="tlsr8266-radio"
+        )
+        self.assertEqual(violations, [])
+
+    def test_an_inline_test_module_is_exempt(self) -> None:
+        text = _lines(
+            "#[cfg(test)]",
+            "mod tests {",
+            "    const X: u8 = LGT_CMD_LIGHT_ONOFF;",
+            "}",
+        )
+        self.assertEqual(self._audit(text), [])
+
+    def test_a_resolved_test_module_body_is_exempt(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "tlsr8266-radio" / "src"
+        parent = _write(
+            root / "irq" / "mod.rs",
+            _lines("pub fn f() {}", "#[cfg(test)]", "mod tests;"),
+        )
+        body = _write(
+            root / "irq" / "tests.rs",
+            _lines("use mesh_protocol::legacy::light::LGT_CMD_LIGHT_ONOFF;"),
+        )
+        paths = [str(parent), str(body)]
+        violations, _ = check_layering.audit_universal(
+            paths, str(root), crate_name="tlsr8266-radio"
+        )
+        self.assertEqual(violations, [])
+
+
+class TestHookFieldRule(unittest.TestCase):
+    """R4: no project-owned `fn(...)` hook field in the gated roots."""
+
+    def _audit(self, *lines: str) -> list:
+        return check_layering.audit_hook_field_source(_lines(*lines), "f.rs")
+
+    def test_a_struct_field_fails(self) -> None:
+        self.assertEqual(
+            [item.rule for item in self._audit("pub struct Hooks { pub cb: fn(u8) }")],
+            ["hook-field"],
+        )
+
+    def test_a_static_and_an_associated_const_fail(self) -> None:
+        for lines in (
+            ("pub static CB: fn(u8) = f;",),
+            ("impl X { pub const CB: fn(u8) = f; }",),
+            ("pub trait T { const CB: fn(u8); }",),
+            ("pub type Hook = fn(&[u8]);",),
+        ):
+            with self.subTest(lines=lines):
+                self.assertEqual(
+                    [item.rule for item in self._audit(*lines)], ["hook-field"]
+                )
+
+    def test_tuple_struct_and_enum_variant_fields_fail(self) -> None:
+        for text in ("pub struct S(pub fn(u8));", "pub enum E { V(fn(u8)) }"):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    [item.rule for item in self._audit(text)], ["hook-field"]
+                )
+
+    def test_the_boot_entry_parameter_is_allowed(self) -> None:
+        # The exact shape of `runtime::boot`: a one-shot entry handed in by the
+        # product is a parameter, not a stored callback.
+        text = _lines(
+            "pub fn boot(ota_boot: OtaBootConfig, spawn_main: fn(&Spawner)) -> ! {",
+            "    loop {}",
+            "}",
+        )
+        self.assertEqual(self._audit(*text.splitlines()), [])
+
+    def test_a_generic_nested_parameter_is_allowed(self) -> None:
+        self.assertEqual(
+            self._audit("pub fn run(cb: Option<fn(u8)>, tail: (fn(u8), u8)) {}"), []
+        )
+
+    def test_impl_fn_bounds_and_arguments_are_allowed(self) -> None:
+        self.assertEqual(self._audit("pub fn each<F: Fn(u8)>(f: F) {}"), [])
+        self.assertEqual(self._audit("pub fn each(f: impl FnOnce() -> u8) {}"), [])
+        self.assertEqual(self._audit("pub fn each(f: impl FnMut(u8)) {}"), [])
+
+    def test_from_fn_is_a_call_not_a_type(self) -> None:
+        self.assertEqual(
+            self._audit("pub fn f() -> [u8; 4] { core::array::from_fn(|i| i as u8) }"),
+            [],
+        )
+
+    def test_a_comment_or_string_cannot_trip_the_rule(self) -> None:
+        text = _lines(
+            "// the deleted hook was `Option<fn(&[u8])>`",
+            'pub const NOTE: &str = "cb: fn(u8)";',
+            "pub fn f() {}",
+        )
+        self.assertEqual(self._audit(*text.splitlines()), [])
+
+    def test_cfg_test_field_is_exempt(self) -> None:
+        text = _lines(
+            "#[cfg(test)]",
+            "mod tests {",
+            "    pub struct T { cb: fn(u8) }",
+            "}",
+        )
+        self.assertEqual(self._audit(*text.splitlines()), [])
+
+    def test_the_scope_is_the_radio_the_platform_and_the_product_roots(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        radio = Path(tmp.name) / "radio" / "src"
+        radio_path = _write(radio / "coex.rs", _lines("pub struct H { cb: fn(u8) }"))
+        violations, _ = check_layering.audit_universal(
+            [str(radio_path)], str(radio), crate_name="tlsr8266-radio"
+        )
+        self.assertEqual([item.rule for item in violations], ["hook-field"])
+
+        src = Path(tmp.name) / "src"
+        _write(src / "app.rs", _lines("pub struct H { cb: fn(u8) }"))
+        _write(src / "lib.rs", _lines("pub mod app;", "pub mod ota;"))
+        _write(src / "ota" / "mod.rs", _lines("pub struct H { cb: fn(u8) }"))
+        violations, _ = check_layering.audit_universal(
+            check_layering.rust_files(str(src)), str(src), enforce_budget=False
+        )
+        # `app` is gated, `ota` is not: the rule is a root set, not a whole-tree
+        # ban, so the OTA module keeps the module it owns.
+        self.assertEqual(
+            [(item.rule, os.path.basename(item.path)) for item in violations],
+            [("hook-field", "app.rs")],
+        )
+
+    def test_the_shipped_gated_roots_carry_only_the_boot_parameter(self) -> None:
+        # The tree-wide claim the PR makes: the only `fn(...)` type left is
+        # `runtime::boot`'s parameter.  `test_real_trees_are_clean` proves the
+        # gate agrees; this asserts the property per root so a regression names
+        # the file.
+        for root, crate in (
+            (RADIO_ROOT, "tlsr8266-radio"),
+            (PLATFORM_ROOT, "tlsr8266-platform"),
+        ):
+            for path in check_layering.rust_files(str(root)):
+                text = Path(path).read_text(encoding="utf-8")
+                self.assertEqual(
+                    check_layering.audit_hook_field_source(text, path), [], path
+                )
+        for module in check_layering.HOOK_FIELD_GATED_ROOTS:
+            root = SRC_ROOT / module
+            paths = (
+                [str(root)] if root.is_file() else check_layering.rust_files(str(root))
+            )
+            for path in paths:
+                text = Path(path).read_text(encoding="utf-8")
+                self.assertEqual(
+                    check_layering.audit_hook_field_source(text, path), [], path
+                )
 
 
 class TestPlatformLoggingRule(unittest.TestCase):

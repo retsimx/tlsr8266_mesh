@@ -17,23 +17,26 @@ macro_rules! const_assert {
 }
 
 pub mod crc;
+pub mod legacy;
 pub mod mesh_types;
 pub mod packet_types;
+pub mod platform;
 pub mod service;
 pub mod uart;
 
 #[cfg(test)]
 mod fixture_tests {
     use crate::crc::crc16;
-    use crate::mesh_types::{
-        PairState, PAIR_OP_DELETE_PAIRING, PAIR_OP_EXCHANGE_RANDOM, PAIR_OP_GET_MESH_LTK,
-        PAIR_OP_RESET_MESH, PAIR_OP_SET_MESH_LTK, PAIR_OP_SET_MESH_NAME, PAIR_OP_SET_MESH_PASSWORD,
-        PAIR_OP_VERIFY_CREDENTIALS,
-    };
+    use crate::mesh_types::PairState;
     use crate::packet_types::{
         AppCmdValue, MeshPkt, Packet, PacketAttCmd, PacketAttData, PacketAttReadRsp,
         PacketAttValue, PacketL2capData, PacketL2capHead, PacketLlApp, PacketLlData, PacketLlInit,
         RfPacketAdvIndModuleT, PKT_CMD_LEN,
+    };
+    use crate::platform::{
+        PAIR_OP_DELETE_PAIRING, PAIR_OP_EXCHANGE_RANDOM, PAIR_OP_GET_MESH_LTK, PAIR_OP_RESET_MESH,
+        PAIR_OP_SET_MESH_LTK, PAIR_OP_SET_MESH_NAME, PAIR_OP_SET_MESH_PASSWORD,
+        PAIR_OP_VERIFY_CREDENTIALS,
     };
     use crate::service::{
         TELINK_SPP_DATA_CLIENT2SERVER, TELINK_SPP_DATA_OTA, TELINK_SPP_DATA_PAIR,
@@ -540,13 +543,17 @@ mod fixture_tests {
 
     #[test]
     fn compatibility_fixture_pins_mesh_uart_ota_and_status_geometry() {
-        use crate::mesh_types::{
-            LGT_CMD_DEV_ADDR_RSP, LGT_CMD_LIGHT_GRP_REQ, LGT_CMD_LIGHT_GRP_RSP1,
-            LGT_CMD_LIGHT_GRP_RSP2, LGT_CMD_LIGHT_GRP_RSP3, LGT_CMD_LIGHT_ONOFF,
-            LGT_CMD_LIGHT_STATUS, LGT_CMD_MESH_CMD_NOTIFY, LGT_CMD_MESH_PAIR, LGT_CMD_NOTIFY_MESH,
-            LGT_CMD_SET_LIGHT, MESH_NODE_MAX_NUM, MESH_NODE_ST_PAR_LEN, MESH_NODE_ST_VAL_LEN,
-            MESH_STATUS_RECORDS_PER_PACKET, MESH_STATUS_VALUE_LEN,
-            RF_SLAVE_OTA_TIMEOUT_DEFAULT_SECONDS, START_UP_FLAG,
+        use crate::legacy::light::{
+            LGT_CMD_LIGHT_GRP_REQ, LGT_CMD_LIGHT_GRP_RSP1, LGT_CMD_LIGHT_GRP_RSP2,
+            LGT_CMD_LIGHT_GRP_RSP3, LGT_CMD_LIGHT_ONOFF, LGT_CMD_LIGHT_STATUS, LGT_CMD_SET_LIGHT,
+        };
+        use crate::legacy::platform::{
+            LGT_CMD_DEV_ADDR_RSP, LGT_CMD_MESH_CMD_NOTIFY, LGT_CMD_MESH_PAIR, LGT_CMD_NOTIFY_MESH,
+            RF_SLAVE_OTA_TIMEOUT_DEFAULT_SECONDS,
+        };
+        use crate::platform::{
+            MESH_NODE_MAX_NUM, MESH_NODE_ST_PAR_LEN, MESH_NODE_ST_VAL_LEN,
+            MESH_STATUS_RECORDS_PER_PACKET, MESH_STATUS_VALUE_LEN, START_UP_FLAG,
         };
 
         let mesh = include_str!(concat!(

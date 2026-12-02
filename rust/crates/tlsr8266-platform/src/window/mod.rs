@@ -3,12 +3,22 @@
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
-use mesh_protocol::mesh_types::MESH_NODE_MAX_NUM;
 use mesh_protocol::packet_types::{Packet, PacketAttData, PacketL2capHead};
+use mesh_protocol::platform::MESH_NODE_MAX_NUM;
 use tlsr8266_hal::common::sync::{CriticalSectionMutex, SimplifyLS};
-use tlsr8266_radio::StatusEnqueueOutcome;
 
 pub const PACKET_WINDOW_SLOTS: usize = 16;
+
+/// Outcome of adding a packet to the shared status response window.
+///
+/// The platform owns the window, so it owns the verdict too: the radio only
+/// transports the packets and names none of these status semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusEnqueueOutcome {
+    Added,
+    Duplicate,
+    Rejected,
+}
 
 /// Bytes of ATT payload a staged OTA frame can carry.
 ///

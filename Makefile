@@ -5,7 +5,17 @@
 # all live in sdk/build_firmware.py. This Makefile stays a thin wrapper so there
 # is exactly one source of truth for the build.
 
-TARGET = lightblemesh
+# Product inputs. The defaults are the shipping light product; every value is
+# forwarded to sdk/build_firmware.py so the driver has no product literals of
+# its own. Override on the command line, e.g.
+#   make PACKAGE=fixture-product TARGET=fixture_switch \
+#        VERSION_FILE=rust/crates/fixture-product/src/version.rs
+# or use `make fixture`, which selects the non-shipping fixture product and its
+# own gates without affecting the default/`check` surface.
+TARGET        ?= lightblemesh
+PACKAGE       ?= tlsr8266_mesh
+VERSION_FILE  ?= rust/src/version.rs
+LINKER_SCRIPT ?= sdk/boot.link
 
 BUILD_DIR  = _build
 
@@ -40,7 +50,7 @@ endif
 .PHONY: all $(BUILD_DIR)/$(TARGET) $(BUILD_DIR)/$(TARGET).bin bump-version
 all: $(BUILD_DIR)/$(TARGET).bin
 $(BUILD_DIR)/$(TARGET):
-	python3 sdk/build_firmware.py $(if $(FEATURES),--features "$(FEATURES)",) $(if $(LLC),--llc "$(LLC)",) $(if $(LLVM_LINK),--llvm-link "$(LLVM_LINK)",) $(if $(OPT),--opt "$(OPT)",) $(if $(filter-out default undefined,$(origin LD)),--ld "$(LD)",) $(if $(OBJCOPY),--objcopy "$(OBJCOPY)",)
+	python3 sdk/build_firmware.py --package "$(PACKAGE)" --image-name "$(TARGET)" --version-file "$(VERSION_FILE)" --linker-script "$(LINKER_SCRIPT)" $(if $(FEATURES),--features "$(FEATURES)",) $(if $(LLC),--llc "$(LLC)",) $(if $(LLVM_LINK),--llvm-link "$(LLVM_LINK)",) $(if $(OPT),--opt "$(OPT)",) $(if $(filter-out default undefined,$(origin LD)),--ld "$(LD)",) $(if $(OBJCOPY),--objcopy "$(OBJCOPY)",)
 $(BUILD_DIR)/$(TARGET).bin: $(BUILD_DIR)/$(TARGET)
 	@:
 bump-version:
@@ -89,6 +99,28 @@ image-size-check:
 .PHONY: check
 # All non-rebuilding static gates.
 check: stack-check image-size-check
+
+# Non-shipping fixture product (rust/crates/fixture-product). It exists to prove
+# a second `Product` links through the same TC32 pipeline, so it is a gate, never
+# a release artifact: no default goal, `all`, `check`, `stack-check` or
+# `image-size-check` invocation reaches it, and CI never uploads its image.
+FIXTURE_PACKAGE        = fixture-product
+FIXTURE_TARGET         = fixture_switch
+FIXTURE_VERSION_FILE   = rust/crates/fixture-product/src/version.rs
+FIXTURE_STACK_BASELINE = $(BUILD_DIR)/stack-baseline-fixture.json
+
+.PHONY: fixture
+# Build $(BUILD_DIR)/$(FIXTURE_TARGET)[.bin] and gate it against its own stack
+# baseline and the same 128 KiB application-slot ceiling. Recursing with the
+# fixture selection reuses the one build recipe and the same two gate targets,
+# so the product inputs and tool overrides stay a single source of truth.
+fixture:
+	$(MAKE) --no-print-directory \
+		PACKAGE=$(FIXTURE_PACKAGE) \
+		TARGET=$(FIXTURE_TARGET) \
+		VERSION_FILE=$(FIXTURE_VERSION_FILE) \
+		STACK_BASELINE=$(FIXTURE_STACK_BASELINE) \
+		$(BUILD_DIR)/$(FIXTURE_TARGET).bin stack-check image-size-check
 
 .PHONY: clean
 clean:

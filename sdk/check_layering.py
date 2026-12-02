@@ -3,10 +3,10 @@
 and the per-crate ``unsafe`` ratchet.
 
 ``python3 sdk/check_layering.py`` — the no-argument form CI runs — executes
-three independent passes over the shipping tree.
+four independent passes over the shipping tree.
 
 **Pass 1 — Cargo DAG.**  ``cargo metadata --manifest-path rust/Cargo.toml
---no-deps --format-version 1`` is validated against ``CARGO_DAG``: the five
+--no-deps --format-version 1`` is validated against ``CARGO_DAG``: the
 workspace members, the workspace edges each crate may have, the external crates
 each may depend on, the global ``mry`` ban (normal, dev *and* build), and
 acyclicity.  The validator, ``audit_cargo_dag``, is a pure function over the
@@ -14,6 +14,17 @@ parsed JSON so the tests feed synthetic metadata and never invoke cargo;
 ``load_cargo_metadata`` is the only part that runs the tool.  A missing cargo,
 a non-zero exit or unparseable JSON is **exit 2**: the gate fails closed rather
 than reporting a DAG it never checked.
+
+**Pass 1b — non-shipping classification.**  ``NON_SHIPPING_CRATES`` names the
+crates that exist only to prove the product boundary (F-14, #125) and must
+never ship.  No other workspace member may depend on one — ``cargo-dag`` — and
+a non-shipping crate is never charged to the shipping ``unsafe`` ratchet.
+``audit_non_shipping_fixture`` enforces the other half over the build surface
+it cannot see in Cargo metadata: the ``_build`` image stem may not appear in the
+``Makefile``'s default/``check`` prerequisite surface, and it may not appear in
+a CI ``actions/upload-artifact`` step.  Both files are read, never written.
+A missing file is **exit 2**; a rule that cannot read its input must not report
+OK.
 
 **Pass 2 — universal rules** over the composition root (``rust/src``) and every
 ``rust/crates/*/src`` tree.  One permanent rule per line of defence won by R-9
@@ -111,10 +122,59 @@ matched as *references* over production code, exactly like ``app-pac``, so a
 qualified ``tlsr8266_pac::write_reg8(..)`` call and ``use ::tlsr8266_pac::…``
 are caught too, not only a canonical ``use``.
 
+**Pass 2 also carries the crate purity tables.**  ``CRATE_PURITY_TERMS`` audits
+a workspace crate's production code with that crate's own term lists — the
+generic half of ``platform-purity`` that used to be two literal
+``name == "tlsr8266-platform"`` tests.  ``PRODUCT_AUDIT_ROOTS`` names the two
+firmware modules that are the *shipping product*, so the product is audited as
+product code with its own terms.  F-14 (#125) split the domains apart:
+
+* ``platform-purity`` — ``tlsr8266-platform`` may not name lamp/PWM/product
+  vocabulary (the original list, unchanged) *or* the non-shipping fixture's
+  vocabulary (``fixture*``, the ``SWITCH_*`` constant family), so neither
+  product can grow a reverse edge into the platform.
+* ``product-purity`` — ``rust/src/{light,product}``, the shipping lamp, may not
+  name the fixture either.
+* ``fixture-purity`` — ``fixture-product`` may not name lamp vocabulary.  This
+  list is deliberately narrower than the platform's: the fixture calls the
+  radio's own ``light_check_tick_per_us`` crystal helper, which every image
+  carries, so a bare ``light*`` term would reject a legal call.
+* ``platform-legacy-split`` — ``tlsr8266-platform/src/**`` production code may
+  use ``mesh_protocol::platform`` and ``mesh_protocol::legacy::platform`` but
+  never ``mesh_protocol::legacy::light``: the lamp-only opcodes are exactly the
+  half the platform must be physically unable to name.
+* ``radio-legacy-purity`` — ``tlsr8266-radio/src/**`` production code may carry
+  the frame layouts in ``mesh_protocol::packet_types`` but not
+  ``mesh_protocol::legacy::*`` or ``mesh_protocol::platform``, and not the
+  legacy wire/status identifiers the split moved out of it.  The live
+  ``RadioCoexistence`` link/security methods are *not* banned — they are the
+  sanctioned seam, and the rule targets legacy wire semantics, not the trait.
+* ``protocol-alias`` — the alias form of either path rule above.  Both read the
+  path the source *spells*, so a renaming import would slip past them: ``use
+  mesh_protocol as mp;`` then ``mp::legacy::light::LGT_CMD_SET_LIGHT`` is the
+  banned module to the compiler, but no term matches ``mp``.  The renaming form
+  (also ``use ::mesh_protocol as mp;`` and ``use mesh_protocol::{self as mp};``)
+  is rejected in exactly the crates whose path rules it defeats
+  (``PROTOCOL_ALIAS_GATED_CRATES``); a non-renaming import such as ``use
+  mesh_protocol::packet_types::Packet;`` is untouched.
+* ``hook-field`` — a ``fn(...)`` function-pointer *type* in the radio, the
+  platform or the firmware's ``{app,irq,light,product}`` modules is a
+  project-owned hook seam.  Only a function definition's own parameter list is
+  exempt (``runtime::boot``'s ``fn(&Spawner)``); ``impl Fn`` / ``FnOnce`` /
+  ``FnMut`` never match because they are statically dispatched and carry no
+  ``fn(`` spelling.
+
+Every one of these reads ``production_code()`` and resolves
+``#[cfg(test)] mod name;`` body files through ``test_only_module_files``, so a
+rejection test may name what it rejects while production code may not.
+
 **Pass 3 — per-crate ``unsafe`` ratchet.**  ``MAX_PRODUCTION_UNSAFE_BY_CRATE``
-holds one ceiling per workspace member, and the budget is enforced for **all
-five** default roots, not just the firmware: a crate can no longer acquire
-``unsafe`` freely.  The tool reports ``unsafe-budget`` only when a root
+holds one ceiling per shipping workspace member, and the budget is enforced for
+**all six** shipping roots, not just the firmware: a crate can no longer
+acquire ``unsafe`` freely.  The non-shipping fixture product is audited by every
+other rule but is deliberately absent from the map: it never reaches an image,
+so it must not be charged to a shipping ceiling (and it must not inflate the
+workspace total either).  The tool reports ``unsafe-budget`` only when a root
 *exceeds* its ceiling, so removing ``unsafe`` never fails the tool; the
 one-way half is a test that asserts ``measured == ceiling`` for every shipping
 root, which is what forces the map down when sites disappear.  Code gated by
@@ -153,15 +213,16 @@ Usage::
 
 ``--crate-root`` is repeatable.  When omitted, every workspace crate root is
 audited; when given, exactly the named paths are.  Any explicit
-``--src-root``/``--crate-root`` marks the run as hermetic: the Cargo DAG pass
-and the per-crate ratchet are skipped, because a fixture tree has no
-``Cargo.toml`` and must not be charged to a shipping ceiling.  A
-``--crate-root`` without ``--src-root`` also drops the firmware subsystem pass,
-because ``--crate-root`` then names exactly the trees to audit.  A hermetic run
-names every pass it skipped on one stdout line
+``--src-root``/``--crate-root`` marks the run as hermetic: the Cargo DAG pass,
+the non-shipping classification and the per-crate ratchet are skipped, because
+a fixture tree has no ``Cargo.toml`` and must not be charged to a shipping
+ceiling.  A ``--crate-root`` without ``--src-root`` also drops the firmware
+subsystem pass, because ``--crate-root`` then names exactly the trees to audit.
+A hermetic run names every pass it skipped on one stdout line
 (``hermetic mode: ... skipped``), so a copy-pasted invocation cannot be
 mistaken for the full gate.  The no-argument form audits the DAG, the
-composition root and all four library crates.
+non-shipping classification, the composition root and all five library crates,
+including the non-shipping fixture product.
 
 Exit codes: ``0`` clean, ``1`` one or more violations in any pass, ``2``
 usage/IO error, a root that was explicitly named but cannot be used, or a Cargo
@@ -203,6 +264,11 @@ DEFAULT_CRATE_ROOTS = (
     # C-10 then deleted.
     os.path.join(REPO_ROOT, "rust", "crates", "tlsr8266-radio", "src"),
     os.path.join(REPO_ROOT, "rust", "crates", "tlsr8266-platform", "src"),
+    # F-14 (#125): the non-shipping fixture product, the second `Product` that
+    # proves the platform composes more than the lamp.  It is audited with every
+    # universal rule and its own purity terms, but never charged to the
+    # shipping `unsafe` ratchet (see `NON_SHIPPING_CRATES`).
+    os.path.join(REPO_ROOT, "rust", "crates", "fixture-product", "src"),
 )
 
 # The firmware Cargo package.  Its source root is `rust/src`, so the package
@@ -237,6 +303,10 @@ ROOT_CRATE_NAMES = {os.path.normpath(DEFAULT_SRC_ROOT): FIRMWARE_CRATE}
 #   dependency could arrive unnoticed.
 # * `tlsr8266_mesh` is the composition root: it may depend on every workspace
 #   crate, and nothing may depend on it.
+# * `fixture-product` (F-14, #125) is the non-shipping second product: it
+#   composes the platform the same way the lamp does, so it names the same
+#   workspace crates and only the two embassy crates its own task set needs.  It
+#   is a leaf: nothing may depend on it (see `NON_SHIPPING_CRATES`).
 CARGO_DAG = {
     "mesh-protocol": (frozenset(), frozenset({"bytemuck"}), frozenset()),
     "tlsr8266-pac": (frozenset(), frozenset({"bitflags", "paste"}), frozenset()),
@@ -270,7 +340,29 @@ CARGO_DAG = {
         None,
         None,
     ),
+    "fixture-product": (
+        frozenset({
+            "tlsr8266-platform",
+            "tlsr8266-hal",
+            "tlsr8266-radio",
+            "mesh-protocol",
+        }),
+        frozenset({"embassy-executor", "embassy-time"}),
+        frozenset(),
+    ),
 }
+# Crates that exist to prove the product boundary and must never ship: package
+# name -> the `_build` image stem its build produces.  Three rules follow from
+# the entry, all of them enforced below:
+#
+#   * no other workspace member may depend on it (`cargo-dag`);
+#   * it is never charged to the shipping `unsafe` ratchet (`audit_universal`);
+#   * its image stem never reaches the default/`check` build surface or a CI
+#     artifact upload (`audit_non_shipping_fixture`).
+#
+# Adding a second fixture is a table edit plus a `CARGO_DAG` row; the shipping
+# trees are untouched.
+NON_SHIPPING_CRATES = {"fixture-product": "fixture_switch"}
 # `mry` was the vendored mocking crate C-10 (#72) retired.  It is banned in
 # every crate and every dependency kind, so it cannot come back by dev-dep.
 WORKSPACE_FORBIDDEN_EXTERNAL = frozenset({"mry"})
@@ -458,9 +550,15 @@ RESERVED_HAL_OWNERS = frozenset({"light", "product", "app", "irq", "config"})
 # there) and then `diagnostics`/`logging` into the platform: `tlsr8266_mesh` goes
 # 8 -> 0 (the RTT ring and the three log sinks were its last `unsafe` sites) and
 # `tlsr8266-platform` 18 -> 26. The workspace total stays 100.
+# F-14 (#125) split `mesh-protocol` into `platform` and `legacy::{platform,light}`
+# and deleted the last runtime seams; both are moves and deletions, so the
+# re-measured tree is unchanged at 0 + 6 + 20 + 3 + 26 + 45 = 100, the same
+# total as the baseline.  Every ceiling already equals its measured count, so
+# there was nothing to lower; the non-shipping fixture product has no ceiling
+# and is not part of this total.
 #
-# `sdk/tests` asserts `measured == ceiling` for all five roots.  The tool only
-# fails on an *excess*, so an improvement never blocks a developer; that
+# `sdk/tests` asserts `measured == ceiling` for all six shipping roots.  The tool
+# only fails on an *excess*, so an improvement never blocks a developer; that
 # equality assertion is what forces the map down with the code.
 MAX_PRODUCTION_UNSAFE_BY_CRATE = {
     "tlsr8266_mesh": 0,
@@ -488,6 +586,124 @@ _PLATFORM_PURITY_TERMS = (
     re.compile(r"\b(?:LightProduct|LightPlatform(?:Gatt|Radio)?)\b"),
     re.compile(r"(?:crate|tlsr8266_mesh)\s*::\s*product\b"),
 )
+
+# The non-shipping fixture product's vocabulary.  The fixture is a second
+# `Product`, so neither the platform (which it composes) nor the shipping lamp
+# may name it: a reverse edge into either would make the non-shipping proof part
+# of a shipped image.  `SWITCH_ON` is the fixture's one piece of state; the
+# platform owns mesh-level `switch_to_default_mesh_credentials` /
+# `SwitchToDefaultMesh` vocabulary, so the `switch` term is the SCREAMING_CASE
+# constant family rather than a bare prefix that would reject those.
+_FIXTURE_PURITY_TERMS = (
+    re.compile(r"\bfixture[a-z0-9_]*\b", re.IGNORECASE),
+    re.compile(r"\bSWITCH_[A-Z0-9_]+\b"),
+)
+
+# Lamp semantics the fixture may not name.  Deliberately narrower than
+# `_PLATFORM_PURITY_TERMS`: the fixture calls the radio's own
+# `light_check_tick_per_us` crystal helper, which every image carries, so a bare
+# `light*` term would reject a legal call.  What is banned is the lamp
+# *product*: the firmware package, the PWM/lamp opcode families, the
+# `LightProduct`/`LightPlatform*` composition types and the lamp-only wire
+# module.  `crate::product` is *not* banned here — the fixture has its own
+# `crate::product` module and names it legitimately.
+_FIXTURE_LAMP_TERMS = (
+    re.compile(r"\btlsr8266_mesh\b"),
+    re.compile(
+        r"\b(?:lgt_[a-z0-9_]+|pmw_[a-z0-9_]+|pwm_[a-z0-9_]+)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:LightProduct|LightPlatform(?:Gatt|Radio)?)\b"),
+    re.compile(r"\bmesh_protocol\s*::\s*legacy\s*::\s*light\b"),
+)
+
+# The lamp-only half of the protocol split.  `mesh_protocol::platform` and
+# `mesh_protocol::legacy::platform` are the platform's own contract; `light` is
+# the one module F-14 (#125) exists to keep out of it.
+_PLATFORM_LEGACY_LIGHT_TERMS = (
+    re.compile(r"\bmesh_protocol\s*::\s*legacy\s*::\s*light\b"),
+)
+
+# Radio purity: the radio owns the link layer, not the wire contract or the
+# platform's envelope facts.  It may carry the frame layouts in
+# `mesh_protocol::packet_types` (they are its own DMA structures), but not the
+# legacy opcode modules, not `mesh_protocol::platform`, and not the
+# legacy wire/status identifiers the protocol split moved out of it.  The live
+# `RadioCoexistence` link/security methods are deliberately absent: they are the
+# sanctioned seam, and the rule targets legacy wire semantics.
+#
+# F-14 (#125) moved the last three platform/status facts the radio still defined
+# and exported — `SEND_MESH_STATUS_INTERVAL_MS`, `ONLINE_STATUS_COMP` and
+# `SLAVE_READ_STATUS_BUSY_TIMEOUT` — into `mesh_protocol::platform`, so the radio
+# owns no node-status cadence or response-timeout budget to name.
+_RADIO_PURITY_TERMS = (
+    re.compile(r"\bmesh_protocol\s*::\s*legacy\b"),
+    re.compile(r"\bmesh_protocol\s*::\s*platform\b"),
+    re.compile(r"\bMESH_NODE_ST[A-Z0-9_]*\b"),
+    re.compile(r"\bMESH_STATUS_[A-Z0-9_]+\b"),
+    re.compile(r"\bSEND_MESH_STATUS_INTERVAL_MS\b"),
+    re.compile(r"\bONLINE_STATUS_COMP\b"),
+    re.compile(r"\bSLAVE_READ_STATUS_BUSY_TIMEOUT\b"),
+    re.compile(r"\bLGT_[A-Z0-9_]+\b"),
+    re.compile(r"\bCMD_[A-Z0-9_]*OTA[A-Z0-9_]*\b"),
+    re.compile(r"\bStatusRecord\b"),
+    re.compile(r"\bONLINE_STATUS_TIMEOUT\b"),
+)
+
+# Crate name -> the `(rule, terms)` audits its production code receives.  A
+# crate absent from this table gets no term audit; the universal rules still
+# apply to it.  Several rows may share one rule name (the platform's lamp and
+# fixture lists are both `platform-purity`).
+CRATE_PURITY_TERMS = {
+    "tlsr8266-platform": (
+        ("platform-purity", _PLATFORM_PURITY_TERMS),
+        ("platform-purity", _FIXTURE_PURITY_TERMS),
+        ("platform-legacy-split", _PLATFORM_LEGACY_LIGHT_TERMS),
+    ),
+    "tlsr8266-radio": (("radio-legacy-purity", _RADIO_PURITY_TERMS),),
+    "fixture-product": (("fixture-purity", _FIXTURE_LAMP_TERMS),),
+}
+
+# The crates audited as a separate domain from the products.  F-14 (#125)
+# replaced the two literal `name == "tlsr8266-platform"` tests with this set:
+# the platform's purity terms live in `CRATE_PURITY_TERMS`, and this membership
+# also selects the platform logging-macro rule.  It is a set rather than a name
+# comparison so a second platform-shaped crate is a table edit, and so nothing
+# else can silently acquire the platform's exemptions.
+PLATFORM_AUDIT_CRATES = frozenset({"tlsr8266-platform"})
+
+# Firmware module roots audited as *product* code.  The shipping lamp is a
+# product the same way the fixture is; these roots may not name the fixture's
+# vocabulary either.  Selected inside the audited tree that holds the
+# composition root (`product_tree`), so a hermetic `--src-root` fixture gets the
+# same rules as `rust/src`, and keyed by top-level module name so both the
+# directory form (`light/mod.rs`) and the module-file form (`app.rs`) match.
+PRODUCT_AUDIT_ROOTS = frozenset({"light", "product"})
+PRODUCT_PURITY_TERMS = (("product-purity", _FIXTURE_PURITY_TERMS),)
+
+# Crates whose *whole* production tree is hook-field-gated: the two layers that
+# must not grow a callback registry.  Selected by crate name, like every other
+# crate-level purity rule.
+HOOK_FIELD_GATED_CRATES = frozenset({"tlsr8266-radio", "tlsr8266-platform"})
+# The product modules and the composition root of the tree that holds
+# `app.rs`/`irq.rs`: the layers that used to install hooks into the platform
+# (the deleted `light::set_status_update_hook` registered there).  A
+# `fn(&Spawner)` parameter and `impl Fn` bounds are allowed by the matcher, not
+# by an exemption here.
+HOOK_FIELD_GATED_ROOTS = frozenset({"app", "irq", "light", "product"})
+
+# Crates whose `mesh_protocol` path terms a renaming import would defeat.  Both
+# halves of the split are path rules — the platform must not name
+# `legacy::light`, the radio must not name `legacy::*` or `platform` — and
+# `use mesh_protocol as mp;` would reach the same modules under a name no term
+# matches, so the renaming form is gated in exactly the crates those rules
+# guard.
+PROTOCOL_ALIAS_GATED_CRATES = frozenset({"tlsr8266-platform", "tlsr8266-radio"})
+
+# The build surface the non-shipping audit reads: the Makefile's default goal
+# and every target `make check` runs, plus the workflow that uploads artifacts.
+MAKEFILE_DEFAULT_TARGETS = ("all", "check", "stack-check", "image-size-check")
+CI_WORKFLOW_LABEL = os.path.join(".github", "workflows", "ci.yml")
 
 
 # Root-module file names: the only files for which "directly under the root"
@@ -532,6 +748,17 @@ _IMPORT_RE = re.compile(
 # match: only the `self as` form is a crate-root rename.
 _EXTERN_CRATE_SELF_RE = re.compile(
     r"(?<![A-Za-z0-9_])extern\s+crate\s+self\s+as\s+(?P<alias>[A-Za-z_][A-Za-z0-9_]*)"
+)
+# `use mesh_protocol as mp;` renames the protocol crate, which defeats the
+# textual `mesh_protocol::legacy` / `mesh_protocol::platform` path terms the
+# same way `use crate as k;` defeats the `crate::` rules: the compiler resolves
+# `mp::legacy::light::X` to the banned path, but the source never spells it.
+# Only a *renaming* import is banned; `use mesh_protocol::packet_types::Packet;`
+# is every consumer's normal spelling.  `use ::mesh_protocol as mp;` is the
+# same import, and `use mesh_protocol::{self as mp};` is the group form of it.
+_PROTOCOL_CRATE_ALIAS_RE = re.compile(
+    r"(?<![A-Za-z0-9_])use\s+(?:::\s*)?mesh_protocol\s*"
+    r"(?:::\s*\{\s*self\s+as\s+|as\s+)(?P<alias>[A-Za-z_][A-Za-z0-9_]*)"
 )
 # One or more `super::` hops, e.g. `super::super::app`.  `\s*` is allowed so a
 # chain that wraps across lines is still counted once.
@@ -601,6 +828,12 @@ _STATE_REF_RE = re.compile(r"crate\s*::\s*state")
 # `static` is the `'` of the lifetime, which the lookbehind rejects.
 _STATIC_MUT_RE = re.compile(r"(?<![&'\w])static\s+mut\s+[A-Za-z_]\w*")
 _UNSAFE_RE = re.compile(r"\bunsafe\b")
+# A `fn(...)` function-pointer *type*: `fn` immediately followed by `(`, as
+# opposed to `fn name(...)` (a definition).  The lookbehind rejects the
+# `from_fn(` / `array::from_fn(` call forms and any other identifier ending in
+# `fn`; the capitalised `Fn` / `FnOnce` / `FnMut` bounds never match at all, so
+# statically dispatched closures need no exemption.
+_FN_TYPE_RE = re.compile(r"(?<![A-Za-z0-9_])fn\s*\(")
 
 
 class GateError(RuntimeError):
@@ -689,10 +922,11 @@ def audit_cargo_dag(metadata: dict) -> list[Violation]:
 
     Rules: the workspace members are exactly the [`CARGO_DAG`] keys; a
     dependency whose name is a member must be on that crate's allowed workspace
-    list (and the firmware crate may never be one of them); every other
-    dependency must be on the external/dev allowlist, or is a violation when the
-    row has a ceiling; ``mry`` is a violation in every crate and every kind; and
-    the workspace edge graph is acyclic.
+    list (and the firmware crate and every [`NON_SHIPPING_CRATES`] entry may
+    never be one of them); every other dependency must be on the external/dev
+    allowlist, or is a violation when the row has a ceiling; ``mry`` is a
+    violation in every crate and every kind; and the workspace edge graph is
+    acyclic.
     """
     violations: list[Violation] = []
     reported: set[str] = set()
@@ -733,6 +967,12 @@ def audit_cargo_dag(metadata: dict) -> list[Violation]:
                     report(
                         f"`{name}` may not depend on the firmware crate "
                         f"`{FIRMWARE_CRATE}`"
+                    )
+                elif dependency_name in NON_SHIPPING_CRATES:
+                    report(
+                        f"`{name}` may not depend on the non-shipping crate "
+                        f"`{dependency_name}`: it exists to prove the product "
+                        "boundary, never to ship"
                     )
                 elif dependency_name not in allowed_workspace:
                     report(
@@ -1739,6 +1979,23 @@ def _crate_name(root: str) -> str:
     return os.path.basename(os.path.dirname(normalized))
 
 
+def _in_hook_scope(
+    crate_name: str, module: tuple[str, ...], product_tree: bool
+) -> bool:
+    """Whether a file is inside a hook-field-gated scope.
+
+    A gated crate covers its whole tree; the product roots cover the tree that
+    holds the composition root, so ``app.rs`` (``("app",)``) and
+    ``light/fsm.rs`` (``("light", "fsm")``) both match while ``ota/mod.rs``
+    does not.
+    """
+    if crate_name in HOOK_FIELD_GATED_CRATES:
+        return True
+    return (
+        product_tree and bool(module) and module[0] in HOOK_FIELD_GATED_ROOTS
+    )
+
+
 def audit_universal(
     paths: list[str],
     root: str,
@@ -1757,34 +2014,50 @@ def audit_universal(
     defaults to the package that owns ``root``; ``enforce_budget`` reports
     ``unsafe-budget`` only when the total *exceeds* that ceiling, so removing
     ``unsafe`` never fails the tool.  An unknown crate name with
-    ``enforce_budget`` is a [`GateError`]: a root without a ceiling must not be
-    silently unbudgeted.  Explicit ``--src-root``/``--crate-root`` runs pass
-    ``False``, which is what keeps hermetic fixtures from being charged to a
-    shipping ceiling.
+    ``enforce_budget`` is a [`GateError`], unless the crate is declared in
+    [`NON_SHIPPING_CRATES`]: a shipping root without a ceiling must not be
+    silently unbudgeted, and a non-shipping one must not be charged to a
+    shipping ceiling.  Explicit ``--src-root``/``--crate-root`` runs pass
+    ``False``, which is what keeps hermetic fixtures from being charged at all.
 
     ``purity_roots`` maps a [`SUBSYSTEM_PURITY`] row name to the directory — or,
     for a single-file subsystem such as ``logging``, the exact file — that row
     covers; every file it owns also gets that subsystem's rules.  ``None``
     disables them, which is what the workspace crate trees want (they have no
     subsystems).
+
+    Every file also gets its crate's [`CRATE_PURITY_TERMS`] rules, the firmware
+    product roots get [`PRODUCT_PURITY_TERMS`], and a [`HOOK_FIELD_GATED_ROOTS`]
+    file gets ``hook-field``.  ``#[cfg(test)] mod name;`` bodies resolved by
+    [`test_only_module_files`] are exempt from the crate purity and logging
+    rules, but never from the universal ones: only production code is what the
+    purity rule is about, and a rejected site is still real Rust.
     """
     name = crate_name if crate_name is not None else _crate_name(root)
     ceiling = MAX_PRODUCTION_UNSAFE_BY_CRATE.get(name)
-    if enforce_budget and ceiling is None:
+    if enforce_budget and ceiling is None and name not in NON_SHIPPING_CRATES:
         raise GateError(
             f"no `unsafe` ceiling for crate `{name}`: "
             "add it to MAX_PRODUCTION_UNSAFE_BY_CRATE"
         )
+    # A non-shipping crate never reaches an image, so it is never charged to a
+    # shipping ceiling; it is still audited by every universal and purity rule.
+    ratcheted = enforce_budget and name not in NON_SHIPPING_CRATES
 
     violations: list[Violation] = []
     unsafe_total = 0
     roots = dict(purity_roots or {})
-    test_modules = (
-        test_only_module_files(paths) if name == "tlsr8266-platform" else set()
-    )
+    # Resolving `#[cfg(test)] mod name;` bodies is what keeps a rejection test in
+    # its own file exempt from the crate purity rules.  It is a per-tree read, so
+    # it is done once for every audited root rather than only for the platform.
+    test_modules = test_only_module_files(paths)
     # The product tree is the one audited root that holds the composition root:
-    # only its subsystems are held to the peripheral-claim rule.
+    # only its subsystems are held to the peripheral-claim rule.  The
+    # *shipping*-product audits need one more condition: the fixture product
+    # also owns an `app.rs`/`irq.rs`, and its `product` module is its own, so it
+    # must not be judged as the lamp.
     product_tree = any(_is_composition_root(path, root) for path in paths)
+    shipping_product = product_tree and name not in NON_SHIPPING_CRATES
     for path in paths:
         with open(path, "r", encoding="utf-8") as handle:
             text = handle.read()
@@ -1798,17 +2071,30 @@ def audit_universal(
             product_owner=_product_owner(module) if product_tree else None,
         )
         violations.extend(found)
-        if name == "tlsr8266-platform" and os.path.normpath(path) not in test_modules:
+        if os.path.normpath(path) not in test_modules:
             violations.extend(
-                audit_platform_purity_source(text, _display_path(path))
+                audit_crate_purity_source(text, _display_path(path), name)
             )
-            if module and module[0] in PLATFORM_LOGGING_MACRO_FORBIDDEN_MODULES:
+            if name in PROTOCOL_ALIAS_GATED_CRATES:
+                violations.extend(
+                    audit_protocol_alias_source(text, _display_path(path))
+                )
+            if name in PLATFORM_AUDIT_CRATES and (
+                module and module[0] in PLATFORM_LOGGING_MACRO_FORBIDDEN_MODULES
+            ):
                 violations.extend(
                     audit_logging_macro_source(text, _display_path(path))
                 )
+        if shipping_product and module and module[0] in PRODUCT_AUDIT_ROOTS:
+            for rule, terms in PRODUCT_PURITY_TERMS:
+                violations.extend(
+                    audit_purity_terms_source(text, _display_path(path), rule, terms)
+                )
+        if _in_hook_scope(name, module, shipping_product):
+            violations.extend(audit_hook_field_source(text, _display_path(path)))
         unsafe_total += count
 
-    if enforce_budget and ceiling is not None and unsafe_total > ceiling:
+    if ratcheted and ceiling is not None and unsafe_total > ceiling:
         violations.append(
             Violation(
                 _display_path(root),
@@ -1832,12 +2118,24 @@ def _display_path(path: str) -> str:
     return path if relative.startswith(os.pardir) else relative
 
 
-def audit_platform_purity_source(text: str, path: str) -> list[Violation]:
-    """Reject concrete product/light implementation terms from the platform crate."""
+def audit_purity_terms_source(
+    text: str, path: str, rule: str, terms: tuple[re.Pattern, ...]
+) -> list[Violation]:
+    """Reject one term table from a file's production code.
+
+    ``rule`` names the audited domain (``platform-purity``,
+    ``radio-legacy-purity``, ``platform-legacy-split``, ...), so the violation
+    says which side of the product boundary was crossed rather than only which
+    word was found.  Runs on [`production_code`]: comments and string literals
+    are masked by the lexer, so prose and fixtures may name a term, and
+    ``#[cfg(test)]`` code is stripped, so a rejection test may name what it
+    rejects.  ``(line, term)`` de-duplicates a term that two patterns in the
+    same table both match.
+    """
     code = production_code(text)
     found: list[Violation] = []
     reported: set[tuple[int, str]] = set()
-    for pattern in _PLATFORM_PURITY_TERMS:
+    for pattern in terms:
         for match in pattern.finditer(code):
             line = code.count("\n", 0, match.start()) + 1
             term = match.group(0)
@@ -1846,13 +2144,331 @@ def audit_platform_purity_source(text: str, path: str) -> list[Violation]:
                 continue
             reported.add(key)
             found.append(
-                Violation(
-                    path,
-                    line,
-                    "platform-purity",
-                    f"forbidden platform source term `{term}`",
-                )
+                Violation(path, line, rule, f"forbidden source term `{term}`")
             )
+    return found
+
+
+def audit_crate_purity_source(text: str, path: str, crate_name: str) -> list[Violation]:
+    """Apply every [`CRATE_PURITY_TERMS`] row for one crate to one file.
+
+    A crate without a row gets no term audit; its universal rules still apply.
+    The caller decides whether the file is exempt as a resolved
+    ``#[cfg(test)] mod name;`` body — this function audits what it is given.
+    """
+    found: list[Violation] = []
+    for rule, terms in CRATE_PURITY_TERMS.get(crate_name, ()):
+        found.extend(audit_purity_terms_source(text, path, rule, terms))
+    found.sort(key=lambda item: (item.line, item.rule, item.violation))
+    return found
+
+
+def audit_protocol_alias_source(text: str, path: str) -> list[Violation]:
+    """Reject a renaming import of ``mesh_protocol`` in one file.
+
+    The crate's purity terms match the *spelled* path, so a crate alias is the
+    one way left to reach the same module: ``use mesh_protocol as mp;`` then
+    ``mp::legacy::light::LGT_CMD_SET_LIGHT`` compiles to the banned path while
+    the source shows nothing a term matches.  Only the renaming form is
+    banned; ``use mesh_protocol::packet_types::Packet;`` stays legal.  The
+    caller selects the crates ([`PROTOCOL_ALIAS_GATED_CRATES`]) and decides
+    whether the file is an exempt test-module body.
+    """
+    code = production_code(text)
+    found: list[Violation] = []
+    for match in _PROTOCOL_CRATE_ALIAS_RE.finditer(code):
+        found.append(
+            Violation(
+                path,
+                code.count("\n", 0, match.start()) + 1,
+                "protocol-alias",
+                f"renaming import of mesh_protocol as {match.group('alias')}",
+            )
+        )
+    return found
+
+
+def _enclosing_parameter_list(code: str, index: int) -> bool:
+    """Whether ``index`` sits inside a function definition's parameter list.
+
+    The brackets enclosing ``index`` are walked outward:
+
+    * a ``(`` is skipped **only** when it cannot be a parameter list; when it is
+      one (``fn boot(...``), the ``fn(...)`` inside it is a function *parameter*
+      and is legal.  Skipping the others is what lets
+      ``handler: Option<fn(u8)>`` — a parameter whose pointer type is nested in
+      a generic argument — stay legal;
+    * a ``{`` or ``[`` ends the walk with ``False``: a function body, a struct
+      body, an array/slice type and a ``where`` clause are all outside any
+      parameter list, so a ``fn(...)`` type there is a stored hook.
+    """
+    depth = 0
+    cursor = index - 1
+    while cursor >= 0:
+        char = code[cursor]
+        if char in ")]}":
+            depth += 1
+        elif char in "([{":
+            if depth:
+                depth -= 1
+            elif char == "(":
+                if _paren_opens_parameter_list(code, cursor):
+                    return True
+            else:
+                return False
+        cursor -= 1
+    return False
+
+
+def _paren_opens_parameter_list(code: str, index: int) -> bool:
+    """Whether the ``(`` at ``index`` opens a ``fn name(...)`` parameter list."""
+    cursor = index - 1
+    while cursor >= 0 and code[cursor].isspace():
+        cursor -= 1
+    end = cursor + 1
+    while cursor >= 0 and _is_ident_continue(code[cursor]):
+        cursor -= 1
+    name = code[cursor + 1 : end]
+    if not name or not _is_ident_start(name[0]):
+        return False
+    while cursor >= 0 and code[cursor].isspace():
+        cursor -= 1
+    end = cursor + 1
+    while cursor >= 0 and _is_ident_continue(code[cursor]):
+        cursor -= 1
+    return code[cursor + 1 : end] == "fn"
+
+
+def audit_hook_field_source(text: str, path: str) -> list[Violation]:
+    """Reject a project-owned ``fn(...)`` hook type outside a parameter list.
+
+    ``fn(...)`` is a function *pointer*: dynamic dispatch to something the
+    platform does not own, which is exactly the ``set_status_update_hook`` seam
+    F-14 (#125) deleted.  A function definition's own parameter — ``runtime::
+    boot``'s ``fn(&Spawner)`` — is a one-shot entry point handed in by the
+    product, not a stored callback, and ``impl Fn``/``FnOnce``/``FnMut`` bounds
+    are statically dispatched; neither is a violation.  Everything else (a
+    struct field, a static, an associated const, a type alias, a local binding,
+    a ``-> fn(...)`` return) is.
+    """
+    code = production_code(text)
+    found: list[Violation] = []
+    for match in _FN_TYPE_RE.finditer(code):
+        if _enclosing_parameter_list(code, match.start()):
+            continue
+        found.append(
+            Violation(
+                path,
+                code.count("\n", 0, match.start()) + 1,
+                "hook-field",
+                "`fn(...)` function-pointer type outside a function parameter "
+                "list: a stored hook is a project-owned seam",
+            )
+        )
+    return found
+
+
+# --- non-shipping build surface -------------------------------------------
+# The Makefile subset this repository uses: single-line `NAME = value` /
+# `NAME ?= value` / `NAME := value` assignments, `target: prerequisites` lines
+# and tab-indented recipe lines.  Nothing here evaluates make: it reads the
+# spelled graph, expands only `$(NAME)`-style variables, and reports what the
+# default/`check` surface reaches.  A variable defined *after* its first use
+# would not expand — the repository's Makefile defines every product variable
+# before the targets that use it, and a miss fails open (it can only miss a
+# violation, never invent one).
+_MAKE_ASSIGNMENT_RE = re.compile(
+    r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:\?|:|)?=\s*(.*)$"
+)
+_MAKE_TARGET_RE = re.compile(r"^([^\s:#=][^:=]*)\s*:(?!=)\s*(.*)$")
+_MAKE_VARIABLE_RE = re.compile(r"\$[({]([A-Za-z_][A-Za-z0-9_]*)[)}]")
+_MAKE_WORD_RE = re.compile(r"\S+")
+
+
+def _parse_makefile(text: str) -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
+    """``(variables, targets)`` for one Makefile.
+
+    ``variables`` maps a name to its unexpanded value; ``targets`` maps a
+    target's spelled name to ``(prerequisite text, recipe text)``.  Recipe lines
+    are joined with newlines so the surface scan reads them as one string.
+    """
+    variables: dict[str, str] = {}
+    targets: dict[str, tuple[str, list[str]]] = {}
+    current: str | None = None
+    for line in text.splitlines():
+        if line.startswith("\t"):
+            if current is not None:
+                targets[current][1].append(line[1:])
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        assignment = _MAKE_ASSIGNMENT_RE.match(stripped)
+        if assignment is not None:
+            variables[assignment.group(1)] = assignment.group(2).strip()
+            current = None
+            continue
+        target = _MAKE_TARGET_RE.match(stripped)
+        if target is not None:
+            current = target.group(1).strip()
+            targets[current] = (target.group(2).strip(), [])
+            continue
+        current = None
+    return variables, {
+        name: (prereqs, "\n".join(recipe))
+        for name, (prereqs, recipe) in targets.items()
+    }
+
+
+def _expand_make_variables(text: str, variables: dict[str, str], depth: int = 0) -> str:
+    """Expand ``$(NAME)`` / ``${NAME}`` from ``variables`` (bounded recursion).
+
+    An undefined name stays spelled.  The depth cap makes a self-referential or
+    mutually recursive assignment terminate instead of hanging the gate.
+    """
+    if depth >= 8:
+        return text
+
+    def replace(match: re.Match) -> str:
+        value = variables.get(match.group(1))
+        if value is None:
+            return match.group(0)
+        return _expand_make_variables(value, variables, depth + 1)
+
+    return _MAKE_VARIABLE_RE.sub(replace, text)
+
+
+def _makefile_default_surface(
+    variables: dict[str, str], targets: dict[str, tuple[str, str]]
+) -> str:
+    """Expanded name/prerequisite/recipe text of the default/``check`` closure.
+
+    Seeds are [`MAKEFILE_DEFAULT_TARGETS`]; a prerequisite that names another
+    target is followed, so ``check: fixture`` reaches the fixture's recipe (and
+    the variable contract it builds) instead of stopping at the target name.
+    """
+    chunks: list[str] = []
+    seen: set[str] = set()
+    pending = list(MAKEFILE_DEFAULT_TARGETS)
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        chunks.append(name)
+        entry = targets.get(name)
+        if entry is None:
+            continue
+        prereqs, recipe = entry
+        chunks.append(prereqs)
+        chunks.append(recipe)
+        pending.extend(_MAKE_WORD_RE.findall(prereqs))
+    return _expand_make_variables("\n".join(chunks), variables)
+
+
+def _upload_artifact_steps(text: str) -> list[tuple[int, str]]:
+    """``(first line number, body)`` of every ``upload-artifact`` workflow step.
+
+    A step is a ``- `` list item; the step ends at the next ``- `` item at the
+    same or a lower indentation, so a nested list inside a step does not split
+    it.  Only the step body is returned — a build step may legitimately name the
+    fixture, and only the upload surface is forbidden from it.
+    """
+    steps: list[tuple[int, list[str]]] = []
+    current: tuple[int, list[str]] | None = None
+    for number, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if stripped.startswith("- "):
+            if current is None or indent <= current[0]:
+                if current is not None:
+                    steps.append(current)
+                current = (indent, [line])
+                continue
+        if current is not None:
+            current[1].append(line)
+    if current is not None:
+        steps.append(current)
+    return [
+        (number, "\n".join(body))
+        for number, body in steps
+        if any("upload-artifact" in line for line in body)
+    ]
+
+
+def _read_gate_input(path: str) -> str:
+    """Read a file a non-shipping rule needs; a missing one is exit 2."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read()
+    except OSError as exc:
+        raise GateError(f"cannot read {path}: {exc}") from exc
+
+
+def audit_non_shipping_fixture(repo_root: str) -> list[Violation]:
+    """Reject a non-shipping product on the build or upload surface.
+
+    Every [`NON_SHIPPING_CRATES`] entry is checked twice:
+
+    * ``Makefile`` — the default goal, ``all``, ``check``, ``stack-check`` and
+      ``image-size-check`` (and everything they reach) may not name the package
+      or its image stem, and the ``TARGET``/``PACKAGE`` defaults may not select
+      it.  A build target of its own is fine: only the default surface is
+      forbidden;
+    * the CI workflow — an ``actions/upload-artifact`` step may not name the
+      image stem, so a fixture image can never become a downloadable artifact.
+
+    The violations are rule-level (``line = 0``) for the Makefile, because a
+    build-surface property belongs to no source line; the CI ones carry the line
+    of the offending key.  A file that cannot be read is a [`GateError`]: a rule
+    that cannot see its input must not report OK.
+    """
+    if not NON_SHIPPING_CRATES:
+        return []
+    makefile = _read_gate_input(os.path.join(repo_root, "Makefile"))
+    workflow = _read_gate_input(os.path.join(repo_root, CI_WORKFLOW_LABEL))
+    variables, targets = _parse_makefile(makefile)
+    surface = _makefile_default_surface(variables, targets)
+
+    found: list[Violation] = []
+    for package, stem in sorted(NON_SHIPPING_CRATES.items()):
+        for name in ("TARGET", "PACKAGE"):
+            value = _expand_make_variables(variables.get(name, ""), variables)
+            for token in (package, stem):
+                if token in value:
+                    found.append(
+                        Violation(
+                            "Makefile",
+                            0,
+                            "fixture-non-shipping",
+                            f"the default `{name}` selects the non-shipping "
+                            f"`{token}` (`{value}`)",
+                        )
+                    )
+        for token in (package, stem):
+            if token in surface:
+                found.append(
+                    Violation(
+                        "Makefile",
+                        0,
+                        "fixture-non-shipping",
+                        f"the default/`check` surface reaches the "
+                        f"non-shipping `{token}`",
+                    )
+                )
+        for number, body in _upload_artifact_steps(workflow):
+            for offset, line in enumerate(body.splitlines()):
+                if stem in line:
+                    found.append(
+                        Violation(
+                            CI_WORKFLOW_LABEL,
+                            number + offset,
+                            "fixture-non-shipping",
+                            f"a CI artifact upload names the non-shipping "
+                            f"image stem `{stem}`",
+                        )
+                    )
+    found.sort(key=lambda item: (item.path, item.line, item.rule, item.violation))
     return found
 
 
@@ -1885,9 +2501,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser = argparse.ArgumentParser(
         description=(
-            "Audit the Cargo workspace DAG, the firmware subsystem isolation and "
-            "the per-crate `unsafe` ratchet over rust/src/ plus every "
-            "rust/crates/*/src/ workspace crate."
+            "Audit the Cargo workspace DAG, the non-shipping crate "
+            "classification, the firmware subsystem isolation and the per-crate "
+            "`unsafe` ratchet over rust/src/ plus every rust/crates/*/src/ "
+            "workspace crate."
         )
     )
     parser.add_argument(
@@ -1896,7 +2513,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "firmware source root for the universal pass "
             f"(default: {os.path.relpath(DEFAULT_SRC_ROOT, REPO_ROOT)}); naming "
-            "it explicitly skips the Cargo DAG pass and the `unsafe` ratchet"
+            "it explicitly skips the Cargo DAG pass, the non-shipping "
+            "classification and the `unsafe` ratchet"
         ),
     )
     parser.add_argument(
@@ -1936,9 +2554,11 @@ def main(argv: list[str] | None = None) -> int:
     run_src = src_root_given or not crate_roots_given
 
     dag_violations: list[Violation] = []
+    fixture_violations: list[Violation] = []
     if not hermetic:
         try:
             dag_violations = audit_cargo_dag(load_cargo_metadata(REPO_ROOT))
+            fixture_violations = audit_non_shipping_fixture(REPO_ROOT)
         except GateError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -2006,11 +2626,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    if not dag_violations and not src_violations and not crate_violations:
+    if (
+        not dag_violations
+        and not fixture_violations
+        and not src_violations
+        and not crate_violations
+    ):
         if not hermetic:
             print(
                 f"cargo dag OK: {len(CARGO_DAG)} workspace crates checked, "
                 "0 violations"
+            )
+            print(
+                f"non-shipping fixtures OK: {len(NON_SHIPPING_CRATES)} crate(s) "
+                "kept off the default and CI-upload surfaces, 0 violations"
             )
         if run_src:
             print(
@@ -2025,7 +2654,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     for violation in sorted(
-        dag_violations + src_violations + crate_violations,
+        dag_violations + fixture_violations + src_violations + crate_violations,
         key=lambda item: (item.path, item.line, item.rule, item.violation),
     ):
         print(violation.render())
@@ -2033,6 +2662,12 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"cargo dag FAILED: {len(dag_violations)} violation(s) in "
             f"{len(CARGO_DAG)} workspace crates",
+            file=sys.stderr,
+        )
+    if fixture_violations:
+        print(
+            f"non-shipping fixtures FAILED: {len(fixture_violations)} "
+            "violation(s) on the build/upload surface",
             file=sys.stderr,
         )
     if src_violations:

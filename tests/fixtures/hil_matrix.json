@@ -21,6 +21,10 @@
       "description": "Temporary-worktree V+1 firmware image"
     }
   },
+  "build": {
+    "package": "tlsr8266_mesh",
+    "image": "lightblemesh"
+  },
   "bench": {
     "host": "root@10.0.0.150",
     "artifacts_dir": "/root/hil-accept/artifacts",

@@ -344,10 +344,10 @@ fn reserved_uart_opcode_reaches_a_real_product_through_the_bridge() {
 
 // --- product-owned mesh semantics -------------------------------------------------
 
-use mesh_protocol::mesh_types::{
-    LGT_CMD_CONFIG_DEV_ADDR, LGT_CMD_LIGHT_CONFIG_GRP, LGT_CMD_LIGHT_ONOFF, LGT_CMD_SET_LIGHT,
-    LIGHT_ADD_GRP_PARAM, LIGHT_DEL_GRP_PARAM,
+use mesh_protocol::legacy::light::{
+    LGT_CMD_LIGHT_ONOFF, LGT_CMD_SET_LIGHT, LIGHT_ADD_GRP_PARAM, LIGHT_DEL_GRP_PARAM,
 };
+use mesh_protocol::legacy::platform::{LGT_CMD_CONFIG_DEV_ADDR, LGT_CMD_LIGHT_CONFIG_GRP};
 use tlsr8266_platform::mesh::legacy::{decode_admin, AdminCommand};
 
 /// The platform codec owns the legacy administration set, with no product in
@@ -503,18 +503,6 @@ fn auxiliary_placeholder_has_no_shadow_queue() {
 
     assert!(PlatformRadio::<DummySwitch>::submit_aux_frame(frame).is_ok());
     assert!(PlatformRadio::<DummySensor>::submit_aux_frame(frame).is_ok());
-
-    assert!(matches!(
-        PlatformRadio::<DummySwitch>::on_aux_receive(
-            &frame,
-            tlsr8266_radio::RxContext {
-                rssi: 1,
-                channel: 39,
-                rx_tick: 100,
-            },
-        ),
-        tlsr8266_radio::RadioAction::Ignore,
-    ));
 }
 
 #[test]
@@ -584,7 +572,7 @@ fn task_macro_implements_the_platform_task_set() {
 use std::sync::Mutex;
 
 use mesh_protocol::crc::crc16;
-use mesh_protocol::mesh_types::START_UP_FLAG;
+use mesh_protocol::platform::START_UP_FLAG;
 use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
 use tlsr8266_hal::mcu::clock::fake_clock;
 use tlsr8266_platform::ota;

@@ -64,6 +64,7 @@ jobs:
           cargo test -p tlsr8266-pac   --target i686-unknown-linux-gnu -- --test-threads=1
           cargo test -p tlsr8266-hal   --target i686-unknown-linux-gnu -- --test-threads=1
           cargo test -p tlsr8266-radio --target i686-unknown-linux-gnu -- --test-threads=1
+          cargo test -p fixture-product --target i686-unknown-linux-gnu -- --test-threads=1
 
       - name: Check per-crate no_std builds (thumbv6m)
         working-directory: rust
@@ -77,6 +78,9 @@ jobs:
           cargo check -p tlsr8266-hal   --target thumbv6m-none-eabi
           cargo check -p tlsr8266_mesh  --target thumbv6m-none-eabi
           cargo check -p tlsr8266-radio --target thumbv6m-none-eabi
+          # The fixture product is its own package; it must keep building for
+          # thumbv6m even though only `make fixture` links it with TC32.
+          cargo check -p fixture-product --target thumbv6m-none-eabi
 
       - name: Run tests with coverage
         id: coverage
@@ -314,6 +318,30 @@ jobs:
 
       - name: Check RTT build image size (< 128 KiB)
         run: make image-size-check FEATURES=rtt
+        env:
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+
+      - name: Build and gate the non-shipping fixture product
+        # Proves a second Product links through the same TC32 pipeline as the
+        # lamp. This is a gate only: the step uploads nothing and no artifact
+        # path names the fixture image. It runs before the default rebuild so a
+        # package/version selection change must also recover the default cache.
+        run: |
+          set -euo pipefail
+          make fixture \
+            LLC="$GITHUB_WORKSPACE/llvm-bin/llc" \
+            LLVM_LINK="$GITHUB_WORKSPACE/llvm-bin/llvm-link" \
+            OPT="$GITHUB_WORKSPACE/llvm-bin/opt" \
+            LD="$GITHUB_WORKSPACE/llvm-bin/ld.lld" \
+            OBJCOPY="$GITHUB_WORKSPACE/llvm-bin/llvm-objcopy"
+
+          # Symbol gate: the fixture image must expose its own ABI entrypoints.
+          for symbol in main_entrypoint irq_handler; do
+            if ! llvm-bin/llvm-nm _build/fixture_switch | grep -Eq " [Tt] ${symbol}$"; then
+              echo "::error::fixture image is missing the ${symbol} symbol" >&2
+              exit 1
+            fi
+          done
         env:
           GITHUB_WORKSPACE: ${{ github.workspace }}
 

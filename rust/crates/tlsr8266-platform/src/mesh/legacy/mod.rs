@@ -20,7 +20,7 @@ pub use response::build_admin_response;
 ///
 /// `sdk/check_layering.py` keeps concrete product/opcode identifiers out of
 /// this crate, so the wire values are repeated here instead of naming the
-/// `mesh_protocol::mesh_types` constants. The unit tests pin every one of them
+/// `mesh_protocol::legacy` constants. The unit tests pin every one of them
 /// back to that module, so a protocol change fails the build rather than
 /// drifting silently.
 const CMD_MESH_PAIR: u8 = 0x09;

@@ -211,9 +211,7 @@ mod tests {
             );
         }
 
-        crate::light::set_status_update_hook(tlsr8266_platform::mesh::node::update_local_status);
         LightPlatform::on_event(PlatformEvent::AddressAssigned { addr: 0x1234 });
-
         {
             let table = tlsr8266_platform::mesh::node::MESH_NODE_ST.lock();
             assert_eq!(
@@ -222,7 +220,6 @@ mod tests {
                 "an on lamp must advertise its live on/off byte"
             );
         }
-        crate::light::clear_status_update_hook();
     }
 
     /// The payload is dispatched verbatim: a non-zero `addr` and a non-default

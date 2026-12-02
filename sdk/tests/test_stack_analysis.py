@@ -93,19 +93,19 @@ SECTIONS = {
     ".ram_code": (0x1400, 0x400),
 }
 
-# A miniature version of the real F-11 (#122) call graph.
+# A miniature version of the real F-11 (#122) / F-14 (#125) call graph.
 #
-# The light subsystem still publishes through one function-pointer hook: a
-# direct ``bl`` into ``light::notify_status_update``, then ``bx rN`` to the
-# platform node table (``platform::mesh::node::update_local_status``). The node
-# table reaches the platform router directly, and the router dispatches its
-# channel waker through a ``bx rN``.
+# The lamp publishes its status with a direct `bl` into the platform node table
+# (`platform::mesh::node::update_local_status`): F-14 deleted the
+# `light::notify_status_update` fn-pointer dispatcher, so no indirect edge or
+# row remains on that path. The node table reaches the platform router directly,
+# and the router dispatches its channel waker through a `bx rN`.
 #
-# Thumb-1 has no ``blx reg``, so the ARM backend emits an indirect-call pad
-# (``bl .LtmpN`` -> ``.LtmpN: bx rN``) after the caller's body. That is why
-# ``submit_frame``, ``enqueue_mesh_tx`` and ``router::dispatch_local`` each carry
-# an ``indirect`` marker with no direct edge: the pad's target is the waker
-# vtable's ``wake`` slot, and the image links exactly one implementation.
+# Thumb-1 has no `blx reg`, so the ARM backend emits an indirect-call pad
+# (`bl .LtmpN` -> `.LtmpN: bx rN`) after the caller's body. That is why
+# `submit_frame`, `enqueue_mesh_tx` and `router::dispatch_local` each carry an
+# `indirect` marker with no direct edge: the pad's target is the waker vtable's
+# `wake` slot, and the image links exactly one implementation.
 #
 # F-11 deleted the radio ``BleAppHooks`` / ``MeshEventHooks`` seams
 # (``emit_light_event``, ``on_light_data``, ``on_light_response``,
@@ -149,10 +149,8 @@ FIRMWARE_SHAPED = _text(
     _fn(
         f"{MESH}::light::device_status_update",
         24,
-        ((f"{MESH}::light::notify_status_update", False),),
+        ((f"{PLATFORM}::node::update_local_status", False),),
     ),
-    # The light hook dispatcher; the table binds it to the platform publisher.
-    _fn(f"{MESH}::light::notify_status_update", 8, indirect=True),
     _fn(
         f"{PLATFORM}::node::update_local_status",
         40,
@@ -227,7 +225,7 @@ class TestParseFunctions(unittest.TestCase):
     def test_indirect_dispatch_produces_no_edge(self) -> None:
         """The whole reason INDIRECT_EDGES exists: `bx rN` is a dead end."""
         funcs = _parse()
-        dispatcher = funcs[f"{MESH}::light::notify_status_update"]
+        dispatcher = funcs[f"{PLATFORM}::queues::submit_frame"]
         self.assertTrue(dispatcher.indirect)
         self.assertEqual(dispatcher.calls, [])
 
@@ -296,8 +294,8 @@ class TestApplyIndirectEdges(unittest.TestCase):
         funcs = _parse()
         resolved = stack_analysis.apply_indirect_edges(funcs)
         self.assertIn(
-            (f"{PLATFORM}::node::update_local_status", False),
-            funcs[f"{MESH}::light::notify_status_update"].calls,
+            ("embassy_executor::raw::waker::wake", False),
+            funcs[f"{PLATFORM}::queues::submit_frame"].calls,
         )
         # An indirect dispatch pushes a return address: never a tail call.
         for caller, callee in resolved:
@@ -309,10 +307,6 @@ class TestApplyIndirectEdges(unittest.TestCase):
         self.assertEqual(
             resolved,
             [
-                (
-                    f"{MESH}::light::notify_status_update",
-                    f"{PLATFORM}::node::update_local_status",
-                ),
                 # F-11 inlined the embassy waker dispatch into three platform
                 # functions; each pad reaches the one linked waker.
                 (
@@ -397,7 +391,7 @@ class TestApplyIndirectEdges(unittest.TestCase):
         funcs = _parse()
         before = {name: list(f.calls) for name, f in funcs.items()}
         edges = {
-            "notify_status_update": (f"{PLATFORM}::node::update_local_status",),
+            "mesh::queues::submit_frame": ("waker::wake",),
             "dispatch_log_async": ("no_such_callback",),
         }
         with self.assertRaises(stack_analysis.IndirectEdgeError):
@@ -411,21 +405,23 @@ class TestApplyIndirectEdges(unittest.TestCase):
                 "mesh::queues::enqueue_mesh_tx",
                 "mesh::queues::submit_frame",
                 "mesh::router::dispatch_local",
-                "notify_status_update",
             ],
         )
-        self.assertEqual(len(stack_analysis.INDIRECT_EDGES), 4)
+        self.assertEqual(len(stack_analysis.INDIRECT_EDGES), 3)
         for caller, callees in stack_analysis.INDIRECT_EDGES.items():
             self.assertEqual(len(callees), 1, caller)
 
     def test_retired_seams_are_absent(self) -> None:
-        """F-7 (#118) deleted the OTA seam and F-12 (#123) the UART/log seams.
+        """F-7 (#118) deleted the OTA seam, F-12 (#123) the UART/log seams and
+        F-14 (#125) the light status hook.
 
         F-7 removed ``OtaHooks`` / ``OtaRadioOps``; F-12 moved the transport,
         bridge and log sink into ``tlsr8266-platform::uart``, so
-        ``UartTxOps``, the command handler and ``LogSinks`` are gone.  An entry
-        for a symbol that no longer links is a hard gate failure, so a
-        reintroduced row would fail every build rather than be ignored.
+        ``UartTxOps``, the command handler and ``LogSinks`` are gone; F-14 made
+        ``device_status_update`` call the platform publisher directly, so
+        ``notify_status_update`` no longer links.  An entry for a symbol that no
+        longer links is a hard gate failure, so a reintroduced row would fail
+        every build rather than be ignored.
         """
         retired = {
             # F-7 (#118): the OTA seam.
@@ -442,6 +438,8 @@ class TestApplyIndirectEdges(unittest.TestCase):
             "uart_tx_ops_push",
             "uart_tx_ops_dropped",
             "dispatch_log_async",
+            # F-14 (#125): the light status hook.
+            "notify_status_update",
         }
         self.assertEqual(retired & set(stack_analysis.INDIRECT_EDGES), set())
         callees = {
@@ -466,14 +464,13 @@ class TestApplyIndirectEdges(unittest.TestCase):
         Every caller and callee pattern is a substring searched over the whole
         symbol table: if one pattern were contained in another, whichever
         symbol matched both would resolve as ambiguous and the gate would fail
-        on a correct image.  `notify_status_update` is the pair to watch: the
-        plain name `device_status_update` is a substring of two symbols, so the
-        table must not carry it.
+        on a correct image.  The plain name `device_status_update` is a
+        substring of the lamp symbols, so no row may carry it either.
         """
         patterns = list(stack_analysis.INDIRECT_EDGES)
         for callees in stack_analysis.INDIRECT_EDGES.values():
             patterns.extend(callees)
-        self.assertEqual(len(patterns), 8)
+        self.assertEqual(len(patterns), 6)
         # Caller patterns name distinct dispatchers, so they must be unique; a
         # *callee* pattern may legitimately be shared by two call sites, and the
         # pair test below is over the distinct set.
@@ -491,33 +488,11 @@ class TestApplyIndirectEdges(unittest.TestCase):
                     f"{pattern!r} is a substring of {other!r}: _resolve_one "
                     "would be ambiguous",
                 )
-        # The plain name would be ambiguous (see the next test), so the table
-        # must not carry it.
+        # The plain name is a substring of both lamp symbols, so the table must
+        # not carry it.
         self.assertNotIn("device_status_update", patterns)
-
-    def test_plain_device_status_update_now_resolves_to_the_light_publisher(self) -> None:
-        """F-11 deleted the radio node-table writer.
-
-        Before #122, plain `device_status_update` matched both the lamp's own
-        publisher and the radio crate's `mesh_ll::node_status` writer, so the
-        table had to carry a longer callee pattern. The platform function is now
-        `update_local_status`, so the old ambiguity is gone: the plain name
-        resolves to exactly one function and would be a safe (if imprecise)
-        pattern.
-        """
-        funcs = _parse()
-        resolved = stack_analysis.apply_indirect_edges(
-            funcs, {"notify_status_update": ("device_status_update",)}
-        )
-        self.assertEqual(
-            resolved,
-            [
-                (
-                    f"{MESH}::light::notify_status_update",
-                    f"{MESH}::light::device_status_update",
-                )
-            ],
-        )
+        # F-14 deleted the dispatcher; no row may name it again.
+        self.assertNotIn("notify_status_update", patterns)
 
 
 class TestStrictIndirectContract(unittest.TestCase):
@@ -643,7 +618,7 @@ class TestStrictIndirectContract(unittest.TestCase):
         )
         self.assertEqual(code, 0, out)
         self.assertIn("strict mode: no project GATT indirect-edge model", out)
-        self.assertIn("legacy indirect dispatch edges (4):", out)
+        self.assertIn("legacy indirect dispatch edges (3):", out)
         self.assertNotIn("strict GATT dispatch edges", out)
 
     def test_legacy_mode_does_not_add_gatt_edges(self) -> None:
@@ -652,7 +627,7 @@ class TestStrictIndirectContract(unittest.TestCase):
             ["--elf", "synthetic.elf", "--top", "3", "--legacy"],
         )
         self.assertEqual(code, 0, out)
-        self.assertIn("indirect dispatch edges (4):", out)
+        self.assertIn("indirect dispatch edges (3):", out)
         self.assertNotIn("strict GATT dispatch edges", out)
 
 
@@ -1215,13 +1190,13 @@ class TestBaselineJson(unittest.TestCase):
             self.assertEqual(baseline["bin_bytes"], 3)
             self.assertEqual(baseline["sections"][".text"], 0x1000)
             self.assertEqual(baseline["free_main_sram"], 4096)
-            self.assertEqual(baseline["main_max"], 440)
-            self.assertEqual(baseline["irq_max"], 468)
-            self.assertEqual(baseline["main_margin"], 3656)
-            self.assertEqual(baseline["irq_margin"], 1324)
+            self.assertEqual(baseline["main_max"], 432)
+            self.assertEqual(baseline["irq_max"], 460)
+            self.assertEqual(baseline["main_margin"], 3664)
+            self.assertEqual(baseline["irq_margin"], 1332)
             self.assertGreater(baseline["parsed_functions"], 0)
             self.assertGreater(baseline["indirect_functions"], 0)
-            self.assertEqual(baseline["allowed_indirect"], 4)
+            self.assertEqual(baseline["allowed_indirect"], 3)
             self.assertEqual(baseline["mode"], "legacy")
             self.assertFalse(baseline["strict"])
 
@@ -1252,7 +1227,7 @@ class TestBaselineJson(unittest.TestCase):
 
             self.assertEqual(baseline["mode"], "strict")
             self.assertTrue(baseline["strict"])
-            self.assertEqual(baseline["legacy_edges_resolved"], 4)
+            self.assertEqual(baseline["legacy_edges_resolved"], 3)
             self.assertEqual(baseline["gatt_edges_resolved"], 0)
 
     def test_compare_baseline_prints_structured_delta_without_failing(self) -> None:
@@ -1348,36 +1323,39 @@ class TestIndirectEdgesFeedDepth(unittest.TestCase):
         after, chain, cycles = stack_analysis.longest_path(
             funcs, "main_entrypoint"
         )
-        # Before the edges the chain stops at the dispatcher (40 + 24 + 8).
-        # After it continues through the platform node table and router
-        # (40 + 64 + 8), which used to be scored as 0 B.
-        self.assertEqual(after - before, 112)
+        # The publish path is direct now (F-14), so before the edges it already
+        # reaches the router (40 + 24 + 40 + 64) and stops at the router's
+        # indirect pad. After the edges the waker frame is charged too (+8).
+        self.assertEqual(after - before, 8)
         self.assertEqual(cycles, [])
         self.assertIn(f"{PLATFORM}::node::update_local_status", chain)
         self.assertIn(f"{PLATFORM}::router::dispatch_local", chain)
+        self.assertIn("embassy_executor::raw::waker::wake", chain)
 
-    def test_irq_chain_reaches_through_the_dispatcher(self) -> None:
+    def test_irq_chain_reaches_through_the_status_publisher(self) -> None:
         funcs = _parse()
         stack_analysis.apply_indirect_edges(funcs)
         depth, chain, _ = stack_analysis.longest_path(funcs, "irq_handler")
         self.assertEqual(
             depth,
-            24 + 272 + 24 + 8 + 40 + 64 + 8,
+            24 + 272 + 24 + 40 + 64 + 8,
             "irq_handler -> isr -> device_status_update -> "
-            "notify_status_update -> update_local_status -> dispatch_local -> "
-            "waker::wake",
+            "update_local_status -> dispatch_local -> waker::wake",
         )
-        self.assertIn(f"{MESH}::light::notify_status_update", chain)
+        self.assertIn(f"{PLATFORM}::node::update_local_status", chain)
         self.assertIn("embassy_executor::raw::waker::wake", chain)
+        self.assertNotIn(f"{MESH}::light::notify_status_update", chain)
 
     def test_roots_no_longer_contain_indirect_only_callees(self) -> None:
         funcs = _parse()
         roots = set(stack_analysis.all_roots(funcs))
-        self.assertIn(f"{PLATFORM}::node::update_local_status", roots)
+        # The lamp's publisher is a direct callee now, so it is not a root; the
+        # waker has no `bl` edge at all until the table supplies one.
+        self.assertNotIn(f"{PLATFORM}::node::update_local_status", roots)
+        self.assertIn("embassy_executor::raw::waker::wake", roots)
         stack_analysis.apply_indirect_edges(funcs)
         roots = set(stack_analysis.all_roots(funcs))
-        self.assertNotIn(f"{PLATFORM}::node::update_local_status", roots)
-        self.assertNotIn(f"{PLATFORM}::router::dispatch_local", roots)
+        self.assertNotIn("embassy_executor::raw::waker::wake", roots)
         self.assertIn("main_entrypoint", roots)
 
     def test_introducing_a_cycle_fails_the_gate(self) -> None:
@@ -1406,12 +1384,7 @@ class TestMain(unittest.TestCase):
             ["--elf", "synthetic.elf", "--top", "3", "--legacy"],
         )
         self.assertEqual(code, 0, out)
-        self.assertIn("indirect dispatch edges (4):", out)
-        self.assertIn(
-            f"{MESH}::light::notify_status_update -> "
-            f"{PLATFORM}::node::update_local_status",
-            out,
-        )
+        self.assertIn("indirect dispatch edges (3):", out)
         self.assertIn(
             f"{PLATFORM}::queues::submit_frame -> "
             "embassy_executor::raw::waker::wake",
@@ -1436,14 +1409,16 @@ class TestMain(unittest.TestCase):
         self.assertNotIn("uart_tx_ops_push", out)
         self.assertNotIn("dispatch_log_async", out)
         self.assertNotIn("uart_command_hook", out)
-        self.assertIn("main: free 4096 B - max 440 B = margin 3656 B", out)
-        self.assertIn("irq:  size 1792 B - max 468 B = margin 1324 B", out)
+        # F-14 (#125) retired the light status hook: the publish call is direct.
+        self.assertNotIn("notify_status_update", out)
+        self.assertIn("main: free 4096 B - max 432 B = margin 3664 B", out)
+        self.assertIn("irq:  size 1792 B - max 460 B = margin 1332 B", out)
         self.assertIn("PASS", out)
 
     def test_stale_caller_table_fails_closed(self) -> None:
-        # Drop the light hook dispatcher: notify_status_update matches nothing.
-        dropped = f"{MESH}::light::notify_status_update"
-        block = _fn(dropped, 8, indirect=True)
+        # Drop a dispatcher the table still names: submit_frame matches nothing.
+        dropped = f"{PLATFORM}::queues::submit_frame"
+        block = _fn(dropped, 24, indirect=True)
         text = FIRMWARE_SHAPED.replace(block + "\n", "")
         self.assertNotIn(block, text)
         code, out = _run_main(
@@ -1451,31 +1426,27 @@ class TestMain(unittest.TestCase):
             ["--elf", "synthetic.elf", "--top", "3", "--legacy"],
         )
         self.assertEqual(code, 1, out)
-        self.assertIn("FAIL: INDIRECT_EDGES['notify_status_update']", out)
+        self.assertIn("FAIL: INDIRECT_EDGES['mesh::queues::submit_frame']", out)
         self.assertIn("matches no parsed function", out)
         # Fail closed before any depth number is reported as trustworthy.
         self.assertNotIn("RAM GATE", out)
 
     def test_missing_callee_fails_closed(self) -> None:
-        # A stale entry is the failure this table exists to catch: without
-        # update_local_status the status subtree would score as 0 B and the
-        # gate would under-report both margins instead of failing.
-        callee = f"{PLATFORM}::node::update_local_status"
-        block = _fn(
-            callee,
-            40,
-            ((f"{PLATFORM}::router::dispatch_local", False),),
-        )
+        # A stale entry is the failure this table exists to catch: without the
+        # waker symbol the three indirect pads would score as 0 B and the gate
+        # would under-report both margins instead of failing.
+        callee = "embassy_executor::raw::waker::wake"
+        block = _fn(callee, 8)
         text = FIRMWARE_SHAPED.replace(block + "\n", "")
-        self.assertNotIn(callee, text)
-        # The dispatcher survives; only its callee is gone.
-        self.assertIn(f"{MESH}::light::notify_status_update", text)
+        self.assertNotIn(block, text)
+        # The dispatchers survive; only their callee is gone.
+        self.assertIn(f"{PLATFORM}::queues::submit_frame", text)
         code, out = _run_main(
             text,
             ["--elf", "synthetic.elf", "--top", "3", "--legacy"],
         )
         self.assertEqual(code, 1, out)
-        self.assertIn("FAIL: INDIRECT_EDGES['notify_status_update']", out)
+        self.assertIn("FAIL: INDIRECT_EDGES['mesh::queues::submit_frame']", out)
         self.assertIn("matches no parsed function", out)
         self.assertNotIn("RAM GATE", out)
 

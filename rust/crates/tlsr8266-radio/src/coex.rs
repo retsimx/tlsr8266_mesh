@@ -2,6 +2,11 @@
 //!
 //! This module provides fixed-stack, Copy value types and a static ZST trait
 //! for auxiliary RF and BLE link scheduling. It does not own or create a queue.
+//!
+//! The status window, the GATT bulk-transfer paths and the pairing attribute
+//! handlers are not here: the platform calls its own `window`, `ota::gatt` and
+//! `mesh::pairing` modules directly, so the radio carries no forwarding copies
+//! of them.
 
 use mesh_protocol::packet_types::Packet;
 
@@ -15,13 +20,6 @@ pub struct LinkIdentity {
     pub adv_len: u8,
     pub scan_rsp_payload: [u8; 31],
     pub scan_rsp_len: u8,
-}
-
-/// Fixed auxiliary RF parameters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AuxiliaryRfPlan {
-    pub access_code: u32,
-    pub listen_channels: [u8; 4],
 }
 
 /// Source or ingress route for an auxiliary RF frame.
@@ -45,15 +43,7 @@ pub struct QueueFull {
     pub dropped_total: u32,
 }
 
-/// Receive context captured alongside an auxiliary RF frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RxContext {
-    pub rssi: u8,
-    pub channel: u8,
-    pub rx_tick: u32,
-}
-
-/// Action to take after an auxiliary receive or listen event.
+/// Action to take after an advertisement event.
 #[derive(Clone, Copy)]
 pub enum RadioAction {
     Ignore,
@@ -62,21 +52,13 @@ pub enum RadioAction {
     ScheduleListen { delay_us: u32 },
 }
 
-/// Outcome of adding a packet to the shared status response window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StatusEnqueueOutcome {
-    Added,
-    Duplicate,
-    Rejected,
-}
-
 /// Link-layer lifecycle event.
+///
+/// Only a lost link is ever reported; the radio emits it once per supervision
+/// timeout, and the platform decides whether that fails an OTA transfer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkEvent {
-    Connected,
     Disconnected,
-    Reset,
-    AuthWindowExpired,
 }
 
 /// Action to take after a link-layer lifecycle event.
@@ -118,13 +100,6 @@ pub enum ConnectionPlan {
     SkipToNextEvent,
 }
 
-/// Timing context for one auxiliary listen slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ListenSlot {
-    pub tick: u32,
-    pub cycle: u32,
-}
-
 /// Timing context for one advertisement slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdvertisementSlot {
@@ -158,17 +133,11 @@ pub enum FrameAuth {
 pub trait RadioCoexistence: 'static {
     fn link_identity() -> LinkIdentity;
 
-    fn auxiliary_rf() -> AuxiliaryRfPlan;
-
-    fn on_aux_receive(frame: &RadioFrame, context: RxContext) -> RadioAction;
-
     fn submit_aux_frame(frame: RadioFrame) -> Result<(), QueueFull>;
 
     fn on_link_event(event: LinkEvent) -> LinkAction;
 
     fn on_connection_slot(slot: ConnectionSlot) -> ConnectionPlan;
-
-    fn on_aux_listen_slot(slot: ListenSlot) -> RadioAction;
 
     fn on_post_advertisement(slot: AdvertisementSlot) -> RadioAction;
 
@@ -204,18 +173,6 @@ pub trait RadioCoexistence: 'static {
     /// the receiver open, and `None` means "use the normal window".
     fn receive_window_override_us() -> Option<u32>;
 
-    /// A bulk GATT write arrived on the writable attribute.
-    ///
-    /// The policy lives in the platform; the radio only hands over the ATT
-    /// payload.
-    fn on_bulk_gatt_write(l2cap_len: u16, payload: &[u8]);
-
-    /// A bulk GATT read was issued for the readable attribute.
-    ///
-    /// The policy lives in the platform; the radio only reports that the read
-    /// happened.
-    fn on_bulk_gatt_read();
-
     /// Dispatch one received ATT frame through the platform-owned composed
     /// profile.
     ///
@@ -242,26 +199,9 @@ pub trait RadioCoexistence: 'static {
     /// tick and never reads platform state. The default body is a no-op.
     fn service_status_timeout(_tick: u32) {}
 
-    fn start_status_window() -> bool;
-
-    fn stop_status_window();
-
-    fn enqueue_status_response(source_addr: u8, packet: &Packet) -> StatusEnqueueOutcome;
-
-    fn peek_status_response() -> Option<Packet>;
-
-    fn advance_status_response();
-
     /// Authenticate (and decrypt in place) a mesh frame received on the
     /// auxiliary RF path.
     fn auth_aux_frame(packet: &mut Packet) -> FrameAuth;
-
-    /// Authenticate (and decrypt in place) a GATT bridge write.
-    ///
-    /// Unlike [`Self::auth_aux_frame`], a link with security disabled has no
-    /// session key, so the implementation rejects instead of passing the frame
-    /// through; the radio only asks when security is enabled.
-    fn auth_gatt_frame(packet: &mut Packet) -> FrameAuth;
 
     /// Encrypt a packet the radio is about to put in the TX FIFO.
     ///
@@ -290,14 +230,6 @@ pub trait RadioCoexistence: 'static {
     /// issue commands.
     fn session_authenticated() -> bool;
 
-    /// The peer wrote the pairing attribute. The radio hands over the ATT
-    /// payload untouched; the protocol belongs to the platform.
-    fn on_pair_write(payload: &[u8]);
-
-    /// The peer read the pairing attribute. The reply is deferred: the radio
-    /// collects it later through [`Self::poll_deferred_att`].
-    fn on_pair_read();
-
     /// Periodic pairing service, called from the BLE slave loop: the platform
     /// advances its re-pair state machine and applies any due effect.
     fn service_pairing();
@@ -306,15 +238,9 @@ pub trait RadioCoexistence: 'static {
 #[cfg(test)]
 mod test_window {
     use super::*;
-    use crate::types::{StatusRecord, MESH_NODE_MAX_NUM};
     use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
-    use mesh_protocol::packet_types::{PacketAttData, PacketL2capHead};
     use tlsr8266_hal::common::sync::CriticalSectionMutex;
 
-    static TEST_STATUS_ACTIVE: AtomicBool = AtomicBool::new(false);
-    static TEST_STATUS_READ: AtomicUsize = AtomicUsize::new(0);
-    static TEST_STATUS_WRITE: AtomicUsize = AtomicUsize::new(0);
-    static TEST_STATUS_RECORD_INDEX: AtomicUsize = AtomicUsize::new(0);
     /// The plan `on_connection_slot` reports, encoded as 0 = Continue,
     /// 1 = `SkipToNextEvent`, 2 = `Disconnect`, 3 = `Reschedule`.
     static TEST_CONNECTION_PLAN: AtomicU8 = AtomicU8::new(0);
@@ -337,13 +263,11 @@ mod test_window {
     static TEST_STATUS_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
     /// What `receive_window_override_us` reports; `0` means "no override".
     static TEST_RECEIVE_WINDOW_OVERRIDE_US: AtomicUsize = AtomicUsize::new(0);
-    /// Verdicts the stub reports for `auth_aux_frame` / `auth_gatt_frame`,
-    /// encoded 0 = Accepted, 1 = Rejected, 2 = Deferred.
+    /// Verdict `auth_aux_frame` reports, encoded 0 = Accepted, 1 = Rejected,
+    /// 2 = Deferred.
     static TEST_AUTH_AUX: AtomicU8 = AtomicU8::new(0);
-    static TEST_AUTH_GATT: AtomicU8 = AtomicU8::new(0);
     /// Per-method call counters, indexed by [`TestSecurityCall`].
-    static TEST_SECURITY_CALLS: [AtomicUsize; 7] = [
-        AtomicUsize::new(0),
+    static TEST_SECURITY_CALLS: [AtomicUsize; 6] = [
         AtomicUsize::new(0),
         AtomicUsize::new(0),
         AtomicUsize::new(0),
@@ -369,41 +293,16 @@ mod test_window {
     /// The packet `poll_deferred_att` hands out once.
     static TEST_DEFERRED_ATT: CriticalSectionMutex<Option<Packet>> =
         CriticalSectionMutex::new(None);
-    static TEST_STATUS_PACKETS: CriticalSectionMutex<[Packet; 16]> = CriticalSectionMutex::new(
-        [Packet {
-            att_data: PacketAttData {
-                head: PacketL2capHead {
-                    dma_len: 0,
-                    _type: 0,
-                    rf_len: 0,
-                    l2cap_len: 0,
-                    chan_id: 0,
-                },
-                att: 0,
-                hl: 0,
-                hh: 0,
-                dat: [0; 23],
-            },
-        }; 16],
-    );
-    static TEST_STATUS_RECORDS: CriticalSectionMutex<[StatusRecord; MESH_NODE_MAX_NUM]> =
-        CriticalSectionMutex::new(
-            [StatusRecord {
-                adr: [0],
-                alarm_id: 0,
-            }; MESH_NODE_MAX_NUM],
-        );
 
     /// The security-facing coexistence methods the stub counts.
     #[derive(Clone, Copy)]
     pub(crate) enum TestSecurityCall {
         AuthAux = 0,
-        AuthGatt = 1,
-        Encrypt = 2,
-        ConnectionInit = 3,
-        ConnectionReset = 4,
-        Reload = 5,
-        ServicePairing = 6,
+        Encrypt = 1,
+        ConnectionInit = 2,
+        ConnectionReset = 3,
+        Reload = 4,
+        ServicePairing = 5,
     }
 
     fn record_test_security_call(call: TestSecurityCall) {
@@ -436,10 +335,6 @@ mod test_window {
 
         /// Restore every test hook to its default.
         pub(crate) fn reset() {
-            TEST_STATUS_ACTIVE.store(false, core::sync::atomic::Ordering::Relaxed);
-            TEST_STATUS_READ.store(0, core::sync::atomic::Ordering::Relaxed);
-            TEST_STATUS_WRITE.store(0, core::sync::atomic::Ordering::Relaxed);
-            TEST_STATUS_RECORD_INDEX.store(0, core::sync::atomic::Ordering::Relaxed);
             TEST_CONNECTION_PLAN.store(0, core::sync::atomic::Ordering::Relaxed);
             TEST_LINK_DISCONNECTS.store(0, core::sync::atomic::Ordering::Relaxed);
             TEST_ALLOW_AUX_RX.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -451,7 +346,6 @@ mod test_window {
             TEST_STATUS_TIMEOUTS.store(0, core::sync::atomic::Ordering::Relaxed);
             TEST_RECEIVE_WINDOW_OVERRIDE_US.store(0, core::sync::atomic::Ordering::Relaxed);
             TEST_AUTH_AUX.store(0, core::sync::atomic::Ordering::Relaxed);
-            TEST_AUTH_GATT.store(0, core::sync::atomic::Ordering::Relaxed);
             for calls in &TEST_SECURITY_CALLS {
                 calls.store(0, core::sync::atomic::Ordering::Relaxed);
             }
@@ -460,24 +354,6 @@ mod test_window {
             STUB_SECURITY_ON.store(false, core::sync::atomic::Ordering::Relaxed);
             STUB_PAIRING_UNSETTLED.store(false, core::sync::atomic::Ordering::Relaxed);
             *TEST_DEFERRED_ATT.lock() = None;
-            TEST_STATUS_PACKETS.lock().fill(Packet {
-                att_data: PacketAttData::default(),
-            });
-            TEST_STATUS_RECORDS.lock().fill(StatusRecord {
-                adr: [0],
-                alarm_id: 0,
-            });
-        }
-
-        /// Read pointers and record indices were asserted by the node-status
-        /// writer's tests; the platform owns that policy now, so only the two
-        /// setters the remaining radio tests drive are kept.
-        pub(crate) fn set_read_pointer(index: usize) {
-            TEST_STATUS_READ.store(index, core::sync::atomic::Ordering::Relaxed);
-        }
-
-        pub(crate) fn set_write_pointer(index: usize) {
-            TEST_STATUS_WRITE.store(index, core::sync::atomic::Ordering::Relaxed);
         }
 
         /// How many link-layer disconnects the radio reported.
@@ -564,17 +440,6 @@ mod test_window {
             }
         }
 
-        fn auxiliary_rf() -> AuxiliaryRfPlan {
-            AuxiliaryRfPlan {
-                access_code: 0,
-                listen_channels: [37, 38, 39, 40],
-            }
-        }
-
-        fn on_aux_receive(_frame: &RadioFrame, _context: RxContext) -> RadioAction {
-            RadioAction::Continue
-        }
-
         fn submit_aux_frame(frame: RadioFrame) -> Result<(), QueueFull> {
             if TEST_SUBMIT_FULL.load(core::sync::atomic::Ordering::Relaxed) {
                 return Err(QueueFull { dropped_total: 1 });
@@ -597,10 +462,6 @@ mod test_window {
                 2 => ConnectionPlan::Disconnect,
                 _ => ConnectionPlan::Continue,
             }
-        }
-
-        fn on_aux_listen_slot(_slot: ListenSlot) -> RadioAction {
-            RadioAction::Ignore
         }
 
         fn on_post_advertisement(_slot: AdvertisementSlot) -> RadioAction {
@@ -644,97 +505,15 @@ mod test_window {
             }
         }
 
-        fn on_bulk_gatt_write(_l2cap_len: u16, _payload: &[u8]) {}
-
-        fn on_bulk_gatt_read() {}
-
         fn handle_att(_packet: &Packet) -> Option<Packet> {
             // Radio unit tests exercise coexistence and codec mechanics, not
             // the platform profile: the radio owns no profile to dispatch.
             None
         }
 
-        fn start_status_window() -> bool {
-            TEST_STATUS_ACTIVE.store(true, core::sync::atomic::Ordering::Relaxed);
-            TEST_STATUS_READ.store(0, core::sync::atomic::Ordering::Relaxed);
-            TEST_STATUS_WRITE.store(0, core::sync::atomic::Ordering::Relaxed);
-            TEST_STATUS_RECORD_INDEX.store(0, core::sync::atomic::Ordering::Relaxed);
-            TEST_STATUS_PACKETS.lock().fill(Packet {
-                att_data: PacketAttData::default(),
-            });
-            TEST_STATUS_RECORDS.lock().fill(StatusRecord {
-                adr: [0],
-                alarm_id: 0,
-            });
-            true
-        }
-
-        fn stop_status_window() {
-            TEST_STATUS_ACTIVE.store(false, core::sync::atomic::Ordering::Relaxed);
-            TEST_STATUS_READ.store(0, core::sync::atomic::Ordering::Relaxed);
-            TEST_STATUS_WRITE.store(0, core::sync::atomic::Ordering::Relaxed);
-            TEST_STATUS_RECORD_INDEX.store(0, core::sync::atomic::Ordering::Relaxed);
-            TEST_STATUS_RECORDS.lock().fill(StatusRecord {
-                adr: [0],
-                alarm_id: 0,
-            });
-        }
-
-        fn enqueue_status_response(source_addr: u8, packet: &Packet) -> StatusEnqueueOutcome {
-            if !TEST_STATUS_ACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
-                return StatusEnqueueOutcome::Rejected;
-            }
-
-            let record_index = TEST_STATUS_RECORD_INDEX.load(core::sync::atomic::Ordering::Relaxed);
-            if record_index != 0
-                && TEST_STATUS_RECORDS
-                    .lock()
-                    .iter()
-                    .take(record_index)
-                    .any(|record| record.adr[0] == source_addr)
-            {
-                return StatusEnqueueOutcome::Duplicate;
-            }
-
-            let read = TEST_STATUS_READ.load(core::sync::atomic::Ordering::Relaxed);
-            let write = TEST_STATUS_WRITE.load(core::sync::atomic::Ordering::Relaxed);
-            if (write + 1) % 16 == read || record_index >= MESH_NODE_MAX_NUM {
-                return StatusEnqueueOutcome::Rejected;
-            }
-
-            TEST_STATUS_RECORDS.lock()[record_index].adr[0] = source_addr;
-            TEST_STATUS_RECORD_INDEX.store(record_index + 1, core::sync::atomic::Ordering::Relaxed);
-            TEST_STATUS_PACKETS.lock()[write] = *packet;
-            TEST_STATUS_WRITE.store((write + 1) % 16, core::sync::atomic::Ordering::Relaxed);
-            StatusEnqueueOutcome::Added
-        }
-
-        fn peek_status_response() -> Option<Packet> {
-            let read = TEST_STATUS_READ.load(core::sync::atomic::Ordering::Relaxed);
-            let write = TEST_STATUS_WRITE.load(core::sync::atomic::Ordering::Relaxed);
-            if read == write {
-                None
-            } else {
-                Some(TEST_STATUS_PACKETS.lock()[read])
-            }
-        }
-
-        fn advance_status_response() {
-            let read = TEST_STATUS_READ.load(core::sync::atomic::Ordering::Relaxed);
-            let write = TEST_STATUS_WRITE.load(core::sync::atomic::Ordering::Relaxed);
-            if read != write {
-                TEST_STATUS_READ.store((read + 1) % 16, core::sync::atomic::Ordering::Relaxed);
-            }
-        }
-
         fn auth_aux_frame(_packet: &mut Packet) -> FrameAuth {
             record_test_security_call(TestSecurityCall::AuthAux);
             frame_auth_from_test(TEST_AUTH_AUX.load(core::sync::atomic::Ordering::Relaxed))
-        }
-
-        fn auth_gatt_frame(_packet: &mut Packet) -> FrameAuth {
-            record_test_security_call(TestSecurityCall::AuthGatt);
-            frame_auth_from_test(TEST_AUTH_GATT.load(core::sync::atomic::Ordering::Relaxed))
         }
 
         fn encrypt_tx_packet(_packet: &mut Packet) {
@@ -770,10 +549,6 @@ mod test_window {
         fn session_authenticated() -> bool {
             STUB_LOGGED_IN.load(core::sync::atomic::Ordering::Relaxed)
         }
-
-        fn on_pair_write(_payload: &[u8]) {}
-
-        fn on_pair_read() {}
 
         fn service_pairing() {
             record_test_security_call(TestSecurityCall::ServicePairing);
@@ -814,12 +589,6 @@ mod tests {
         let identity_copy = identity;
         assert_eq!(identity_copy.mac, identity.mac);
 
-        let auxiliary_rf = AuxiliaryRfPlan {
-            access_code: 0x1234_5678,
-            listen_channels: [37, 38, 39, 40],
-        };
-        assert_eq!(auxiliary_rf.listen_channels, [37, 38, 39, 40]);
-
         let frame = RadioFrame {
             tag: FrameIngressTag::RfValidatedAux,
             rf_validated: true,
@@ -830,7 +599,6 @@ mod tests {
         assert!(frame_copy.rf_validated);
 
         assert_copy::<LinkIdentity>();
-        assert_copy::<AuxiliaryRfPlan>();
         assert_copy::<FrameIngressTag>();
         assert_copy::<RadioFrame>();
     }
@@ -838,11 +606,6 @@ mod tests {
     #[test]
     fn bounded_context_types_construct_and_remain_copy() {
         let queue_full = QueueFull { dropped_total: 3 };
-        let rx_context = RxContext {
-            rssi: 194,
-            channel: 39,
-            rx_tick: 1234,
-        };
         let connection_slot = ConnectionSlot {
             connected_tick: 100,
             next_connect_tick: 148,
@@ -850,32 +613,23 @@ mod tests {
             tx_ready: true,
             current_tick: 120,
         };
-        let listen_slot = ListenSlot {
-            tick: 200,
-            cycle: 2,
-        };
         let advertisement_slot = AdvertisementSlot {
             tick: 300,
             cycle: 3,
         };
 
         assert_copy::<QueueFull>();
-        assert_copy::<RxContext>();
         assert_copy::<ConnectionSlot>();
-        assert_copy::<ListenSlot>();
         assert_copy::<AdvertisementSlot>();
         assert_eq!(queue_full.dropped_total, 3);
-        assert_eq!(rx_context.channel, 39);
         assert!(connection_slot.tx_ready);
         assert_eq!(connection_slot.current_tick, 120);
-        assert_eq!(listen_slot.cycle, 2);
         assert_eq!(advertisement_slot.cycle, 3);
     }
 
     #[test]
     fn actions_plans_and_att_remain_copy() {
         assert_copy::<RadioAction>();
-        assert_copy::<StatusEnqueueOutcome>();
         assert_copy::<LinkEvent>();
         assert_copy::<LinkAction>();
         assert_copy::<ConnectionPlan>();
@@ -919,17 +673,6 @@ mod tests {
             }
         }
 
-        fn auxiliary_rf() -> AuxiliaryRfPlan {
-            AuxiliaryRfPlan {
-                access_code: 0,
-                listen_channels: [37, 38, 39, 0],
-            }
-        }
-
-        fn on_aux_receive(_frame: &RadioFrame, _context: RxContext) -> RadioAction {
-            RadioAction::Continue
-        }
-
         fn submit_aux_frame(_frame: RadioFrame) -> Result<(), QueueFull> {
             Ok(())
         }
@@ -937,16 +680,11 @@ mod tests {
         fn on_link_event(event: LinkEvent) -> LinkAction {
             match event {
                 LinkEvent::Disconnected => LinkAction::ResumeAdvertising,
-                _ => LinkAction::None,
             }
         }
 
         fn on_connection_slot(_slot: ConnectionSlot) -> ConnectionPlan {
             ConnectionPlan::Continue
-        }
-
-        fn on_aux_listen_slot(_slot: ListenSlot) -> RadioAction {
-            RadioAction::Ignore
         }
 
         fn on_post_advertisement(_slot: AdvertisementSlot) -> RadioAction {
@@ -965,36 +703,12 @@ mod tests {
             None
         }
 
-        fn on_bulk_gatt_write(_l2cap_len: u16, _payload: &[u8]) {}
-
-        fn on_bulk_gatt_read() {}
-
         fn handle_att(_packet: &Packet) -> Option<Packet> {
             None
         }
 
-        fn start_status_window() -> bool {
-            false
-        }
-
-        fn stop_status_window() {}
-
-        fn enqueue_status_response(_source_addr: u8, _packet: &Packet) -> StatusEnqueueOutcome {
-            StatusEnqueueOutcome::Rejected
-        }
-
-        fn peek_status_response() -> Option<Packet> {
-            None
-        }
-
-        fn advance_status_response() {}
-
         fn auth_aux_frame(_packet: &mut Packet) -> FrameAuth {
             FrameAuth::Accepted
-        }
-
-        fn auth_gatt_frame(_packet: &mut Packet) -> FrameAuth {
-            FrameAuth::Rejected
         }
 
         fn encrypt_tx_packet(_packet: &mut Packet) {}
@@ -1017,10 +731,6 @@ mod tests {
             true
         }
 
-        fn on_pair_write(_payload: &[u8]) {}
-
-        fn on_pair_read() {}
-
         fn service_pairing() {}
     }
 
@@ -1041,15 +751,6 @@ mod tests {
             rf_validated: false,
             packet: packet(),
         };
-        let context = RxContext {
-            rssi: 200,
-            channel: 37,
-            rx_tick: 999,
-        };
-        assert!(matches!(
-            CompatRadio::on_aux_receive(&frame, context),
-            RadioAction::Continue
-        ));
         assert!(CompatRadio::submit_aux_frame(frame).is_ok());
         assert_eq!(
             CompatRadio::on_link_event(LinkEvent::Disconnected),
@@ -1066,10 +767,6 @@ mod tests {
             ConnectionPlan::Continue
         ));
         assert!(matches!(
-            CompatRadio::on_aux_listen_slot(ListenSlot { tick: 1, cycle: 1 }),
-            RadioAction::Ignore
-        ));
-        assert!(matches!(
             CompatRadio::on_post_advertisement(AdvertisementSlot { tick: 1, cycle: 1 }),
             RadioAction::Continue
         ));
@@ -1083,24 +780,16 @@ mod tests {
             None,
             "the compatibility adapter keeps the normal receive window"
         );
-        CompatRadio::on_bulk_gatt_write(7, &[0; 7]);
-        CompatRadio::on_bulk_gatt_read();
 
         let mut frame_packet = packet();
         assert_eq!(
             CompatRadio::auth_aux_frame(&mut frame_packet),
             FrameAuth::Accepted
         );
-        assert_eq!(
-            CompatRadio::auth_gatt_frame(&mut frame_packet),
-            FrameAuth::Rejected
-        );
         CompatRadio::encrypt_tx_packet(&mut frame_packet);
         CompatRadio::on_connection_init();
         CompatRadio::on_connection_reset();
         CompatRadio::reload_security();
-        CompatRadio::on_pair_write(&[0; 4]);
-        CompatRadio::on_pair_read();
         assert_eq!(CompatRadio::access_code(), 0);
         assert!(!CompatRadio::security_enabled());
         assert!(CompatRadio::session_authenticated());

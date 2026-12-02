@@ -15,7 +15,8 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
-use mesh_protocol::mesh_types::{OtaState, RF_SLAVE_OTA_TIMEOUT_DEFAULT_SECONDS};
+use mesh_protocol::legacy::platform::RF_SLAVE_OTA_TIMEOUT_DEFAULT_SECONDS;
+use mesh_protocol::mesh_types::OtaState;
 use tlsr8266_hal::common::sync::{CriticalSectionMutex, SimplifyLS};
 use tlsr8266_hal::mcu::clock::{clock_time, clock_time64, clock_time_exceed, CLOCK_SYS_CLOCK_1S};
 use tlsr8266_hal::mcu::irq_i::irq_disable;
@@ -681,7 +682,7 @@ mod tests {
     use crate::ota::test_product::TestProduct;
     use crate::window::{self, OtaClaimant, StagedOtaSlot};
     use mesh_protocol::crc::crc16;
-    use mesh_protocol::mesh_types::START_UP_FLAG;
+    use mesh_protocol::platform::START_UP_FLAG;
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
     use tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog;
     use tlsr8266_hal::mcu::clock::fake_clock;

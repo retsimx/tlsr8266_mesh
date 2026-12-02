@@ -3,13 +3,15 @@
 use super::*;
 use crate::ota::test_product::{take_events, TestProduct};
 use crate::reset_radio_state_for_test;
-use mesh_protocol::mesh_types::DEV_ADDR_PAR_WITH_MAC;
-use mesh_protocol::mesh_types::{
-    CMD_END_OTA, CMD_OTA_DATA, CMD_START_OTA, GET_DEV_ADDR, GET_GROUP1, GET_GROUP2, GET_GROUP3,
-    LGT_CMD_DEV_ADDR_RSP, LGT_CMD_END_OTA_RSP, LGT_CMD_LIGHT_GRP_RSP1, LGT_CMD_LIGHT_GRP_RSP2,
-    LGT_CMD_LIGHT_GRP_RSP3, LGT_CMD_OTA_DATA_RSP, LGT_CMD_START_OTA_RSP, LGT_CMD_USER_NOTIFY_RSP,
-    LGT_PANIC_MSG, LGT_POWER_ON, MAX_GROUP_COUNT,
+use mesh_protocol::legacy::light::{
+    LGT_CMD_LIGHT_GRP_RSP1, LGT_CMD_LIGHT_GRP_RSP2, LGT_CMD_LIGHT_GRP_RSP3,
 };
+use mesh_protocol::legacy::platform::{
+    CMD_END_OTA, CMD_OTA_DATA, CMD_START_OTA, DEV_ADDR_PAR_WITH_MAC, GET_DEV_ADDR, GET_GROUP1,
+    GET_GROUP2, GET_GROUP3, LGT_CMD_DEV_ADDR_RSP, LGT_CMD_END_OTA_RSP, LGT_CMD_OTA_DATA_RSP,
+    LGT_CMD_START_OTA_RSP, LGT_CMD_USER_NOTIFY_RSP, LGT_PANIC_MSG, LGT_POWER_ON,
+};
+use mesh_protocol::platform::MAX_GROUP_COUNT;
 use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
 use tlsr8266_hal::mcu::clock::fake_clock;
 use tlsr8266_radio::host_mmio::{FakeMmio, REG_BASE_ADDR};
@@ -406,8 +408,8 @@ fn respond_answers_user_notify() {
     reset();
     addressing::set_device_address(0xABCD);
 
-    let req = request_with_indicator(mesh_protocol::mesh_types::GET_USER_NOTIFY);
-    let mut rsp = response_with_indicator(mesh_protocol::mesh_types::GET_USER_NOTIFY);
+    let req = request_with_indicator(mesh_protocol::legacy::platform::GET_USER_NOTIFY);
+    let mut rsp = response_with_indicator(mesh_protocol::legacy::platform::GET_USER_NOTIFY);
 
     assert!(respond_to_request::<TestProduct>(&req, &mut rsp).is_ok());
 

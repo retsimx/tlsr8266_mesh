@@ -17,6 +17,13 @@ sys.path.insert(0, str(REPO_ROOT / "sdk"))
 import hil_acceptance  # noqa: E402
 
 
+def _write(path: Path, content: bytes) -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(content)
+    return target
+
+
 class TestHilMatrix(unittest.TestCase):
     def test_matrix_is_secret_free_and_covers_profiles_and_stages(self) -> None:
         matrix = hil_acceptance.load_matrix()
@@ -30,6 +37,9 @@ class TestHilMatrix(unittest.TestCase):
             self.assertEqual(matrix["images"][name]["elf"], f"{name}.elf")
             self.assertEqual(matrix["images"][name]["bin"], f"{name}.bin")
 
+        self.assertEqual(matrix["build"]["image"], "lightblemesh")
+        self.assertEqual(matrix["build"]["package"], "tlsr8266_mesh")
+
         self.assertEqual(matrix["bench"]["host"], "root@10.0.0.150")
         self.assertEqual(matrix["bench"]["artifacts_dir"], "/root/hil-accept/artifacts")
         self.assertEqual(matrix["bench"]["runner"], "/root/hil-accept/run.sh")
@@ -42,6 +52,90 @@ class TestHilMatrix(unittest.TestCase):
         serialized = json.dumps(matrix)
         self.assertNotIn(".env", serialized)
         self.assertNotIn("AA:BB", serialized)
+
+    def test_build_section_is_required(self) -> None:
+        matrix = hil_acceptance.load_matrix()
+        del matrix["build"]
+        with self.assertRaises(hil_acceptance.HilError):
+            hil_acceptance.validate_matrix(matrix)
+
+    def test_matrix_cannot_pin_a_path_in_the_image_stem(self) -> None:
+        matrix = hil_acceptance.load_matrix()
+        matrix["build"]["image"] = "../lightblemesh"
+        with self.assertRaises(hil_acceptance.HilError):
+            hil_acceptance.validate_matrix(matrix)
+
+
+class TestHilBuildPaths(unittest.TestCase):
+    def test_default_profile_keeps_the_shared_build_directory(self) -> None:
+        self.assertEqual(
+            hil_acceptance.image_artifact_paths(Path("/worktree"), "lightblemesh", ""),
+            (
+                Path("/worktree/_build/lightblemesh"),
+                Path("/worktree/_build/lightblemesh.bin"),
+            ),
+        )
+
+    def test_feature_profile_reads_its_own_build_directory(self) -> None:
+        self.assertEqual(
+            hil_acceptance.image_artifact_paths(Path("/worktree"), "lightblemesh", "rtt"),
+            (
+                Path("/worktree/_build/rtt/lightblemesh"),
+                Path("/worktree/_build/rtt/lightblemesh.bin"),
+            ),
+        )
+
+    def test_build_image_stages_the_feature_profile_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worktree = root / "worktree"
+            staging = root / "staging"
+            staging.mkdir()
+            _write(worktree / "_build" / "rtt" / "lightblemesh", b"ELF")
+            _write(worktree / "_build" / "rtt" / "lightblemesh.bin", b"BIN")
+            # The shared default copy is present but must not be used.
+            _write(worktree / "_build" / "lightblemesh", b"STALE")
+
+            with mock.patch.object(hil_acceptance.subprocess, "run") as run:
+                staged = hil_acceptance.build_image(
+                    worktree,
+                    Path("/toolchain"),
+                    "rtt",
+                    staging,
+                    "rtt",
+                    "tlsr8266_mesh",
+                    "lightblemesh",
+                )
+
+            command = run.call_args.args[0]
+            self.assertIn("FEATURES=rtt", command)
+            self.assertIn("PACKAGE=tlsr8266_mesh", command)
+            self.assertIn("TARGET=lightblemesh", command)
+            self.assertEqual(run.call_args.kwargs["cwd"], str(worktree))
+            self.assertEqual(staged["elf"], staging / "rtt.elf")
+            self.assertEqual(staged["elf"].read_bytes(), b"ELF")
+            self.assertEqual(staged["bin"].read_bytes(), b"BIN")
+
+    def test_build_image_fails_instead_of_reading_the_shared_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worktree = root / "worktree"
+            staging = root / "staging"
+            staging.mkdir()
+            _write(worktree / "_build" / "lightblemesh", b"STALE")
+            _write(worktree / "_build" / "lightblemesh.bin", b"STALE")
+
+            with mock.patch.object(hil_acceptance.subprocess, "run"):
+                with self.assertRaises(hil_acceptance.HilError):
+                    hil_acceptance.build_image(
+                        worktree,
+                        Path("/toolchain"),
+                        "rtt",
+                        staging,
+                        "rtt",
+                        "tlsr8266_mesh",
+                        "lightblemesh",
+                    )
 
 
 class TestHilCli(unittest.TestCase):

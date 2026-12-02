@@ -191,9 +191,8 @@ fn test_on_status_timeout_stops_a_busy_window_after_the_timeout() {
     SLAVE_READ_STATUS_BUSY.set(RSP_STATUS);
     DEVICE_STATUS_READ_BUSY_TIMESTAMP.set(1000);
 
-    let timeout = tlsr8266_radio::types::SLAVE_READ_STATUS_BUSY_TIMEOUT
-        * tlsr8266_hal::mcu::clock::CLOCK_SYS_CLOCK_1US
-        * 1000;
+    let timeout =
+        SLAVE_READ_STATUS_BUSY_TIMEOUT * tlsr8266_hal::mcu::clock::CLOCK_SYS_CLOCK_1US * 1000;
 
     // The comparison is strict: the boundary tick is still inside.
     on_status_timeout(1000 + timeout);

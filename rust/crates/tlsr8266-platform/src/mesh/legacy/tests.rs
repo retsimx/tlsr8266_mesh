@@ -1,13 +1,16 @@
 use super::*;
-use mesh_protocol::mesh_types::{
+use mesh_protocol::legacy::light::{
+    LGT_CMD_LIGHT_GRP_RSP1, LGT_CMD_LIGHT_GRP_RSP2, LGT_CMD_LIGHT_GRP_RSP3, LGT_CMD_LIGHT_ONOFF,
+    LGT_CMD_SET_LIGHT, LIGHT_ADD_GRP_PARAM, LIGHT_DEL_GRP_PARAM,
+};
+use mesh_protocol::legacy::platform::{
     CMD_END_OTA, CMD_OTA_DATA, CMD_START_OTA, GET_DEV_ADDR, GET_GROUP1, GET_GROUP2, GET_GROUP3,
     GET_USER_NOTIFY, LGT_CMD_CONFIG_DEV_ADDR, LGT_CMD_DEV_ADDR_RSP, LGT_CMD_END_OTA_REQ,
-    LGT_CMD_KICK_OUT, LGT_CMD_LIGHT_CONFIG_GRP, LGT_CMD_LIGHT_GRP_RSP1, LGT_CMD_LIGHT_GRP_RSP2,
-    LGT_CMD_LIGHT_GRP_RSP3, LGT_CMD_LIGHT_ONOFF, LGT_CMD_MESH_PAIR, LGT_CMD_OTA_DATA_REQ,
-    LGT_CMD_SET_LIGHT, LGT_CMD_SET_MAC_ADDR, LGT_CMD_START_OTA_REQ, LGT_CMD_USER_NOTIFY_RSP,
-    LIGHT_ADD_GRP_PARAM, LIGHT_DEL_GRP_PARAM, MAX_GROUP_COUNT,
+    LGT_CMD_KICK_OUT, LGT_CMD_LIGHT_CONFIG_GRP, LGT_CMD_MESH_PAIR, LGT_CMD_OTA_DATA_REQ,
+    LGT_CMD_SET_MAC_ADDR, LGT_CMD_START_OTA_REQ, LGT_CMD_USER_NOTIFY_RSP,
 };
 use mesh_protocol::packet_types::PacketAttValue;
+use mesh_protocol::platform::MAX_GROUP_COUNT;
 
 /// A vendor id that is not this project's default, so a builder that ignored
 /// the argument and read a compile-time constant would fail the pin below.
@@ -384,7 +387,7 @@ fn test_build_admin_response_rejects_unknown_opcode_without_mutating() {
 
 #[test]
 fn test_build_admin_response_leaves_status_and_ota_opcodes_alone() {
-    use mesh_protocol::mesh_types::GET_STATUS;
+    use mesh_protocol::legacy::platform::GET_STATUS;
     // The status query belongs to the product and the three OTA opcodes to
     // the OTA seam: the builder must refuse them without touching the
     // response, or their arms cannot run.

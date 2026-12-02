@@ -513,9 +513,13 @@ normative — design 018 §5):
    `tlsr8266-platform`, so there are no seams left to wire around it.
 10. **Boot report** — `boot_init()` reports why the previous boot ended (clean,
     watchdog or panic) and prints `Booting FW version <n>, xtal: 12MHz|16MHz`.
-11. **Seam registration** — every remaining callback slot is filled *before*
-    `rf_drv_init(true)`: `light::set_status_update_hook()`. The OTA and mesh seams
-    are the platform's `RadioCoexistence` implementation, not a separate registry.
+11. **Callback seams** — there are none left to register. F-14 (#125) deleted the
+    last one (`light::set_status_update_hook`): the lamp publishes its on/off
+    state by calling the platform's node table directly
+    (`tlsr8266_platform::mesh::node::update_local_status`), and the OTA and mesh
+    edges are the platform's `RadioCoexistence` implementation rather than a
+    registry. The only injection before `rf_drv_init(true)` is the
+    `install_config` call in the next step.
 12. **Radio config and GATT identity** — `tlsr8266_platform::install_config(FIRMWARE_IDENTITY, RADIO_CONFIG)`
     installs the radio config, remembers the product's `FirmwareIdentity` and
     seeds the pairing credentials and the platform-owned GATT identity buffers,
@@ -1581,9 +1585,21 @@ deployed firmware. The notable platform bindings are:
 - `Platform(SppCommand)` writes go to the SPP bridge (`0x12`/`0x52`); an
   ordinary Read consumes (zeros) the buffer, while Read By Type does not.
 - `Platform(Ota)` plain reads return 16 × `0xe0` and then call
-  `on_bulk_gatt_read`; writes go to `on_bulk_gatt_write`.
-- `Platform(Pair)` plain reads call `on_pair_read` and return `Deferred`;
-  Read By Type returns 16 × `0xe0`; writes call `on_pair_write`.
+  `tlsr8266_platform::ota::gatt::on_read`; writes go to
+  `ota::gatt::on_write::<P>`, which bounds-checks them and stages them for the
+  shared OTA engine.
+- `Platform(Pair)` plain reads call `mesh::pairing::pair_read_arm` and return
+  `Deferred`; Read By Type returns 16 × `0xe0`; writes call
+  `mesh::pairing::pair_write_payload` and then deliver the product event.  The
+  radio supplies `RadioCoexistence::poll_deferred_att`, which drains the reply
+  `pair_proc` builds.
+
+F-14 (#125) deleted the `RadioCoexistence::on_bulk_gatt_read`,
+`on_bulk_gatt_write`, `on_pair_read` and `on_pair_write` methods these bindings
+used to call.  The GATT backend, `ota::gatt` and `mesh::pairing` are all
+platform code, so the round trip out to the radio trait and back had no reader;
+the trait keeps only the seams where the radio genuinely owns the caller
+(`handle_att`, `poll_deferred_att`).
 
 ### 12.3 Telink SPP Service UUIDs (128-bit)
 
@@ -2009,10 +2025,10 @@ All mesh nodes are peers. There is no designated coordinator, router, or gateway
 | `ONLINE_STATUS_INTERVAL2LISTEN_INTERVAL` | `8` | `rust/crates/tlsr8266-radio/src/types.rs` | Send online status every 8th cycle |
 | `MESH_LISTEN_INTERVAL_US` | `100_000` (100 ms) | `rust/crates/tlsr8266-radio/src/irq/mesh.rs` | Duration of one listen cycle |
 | `BRIDGE_MAX_CNT` | `8` | `rust/crates/tlsr8266-radio/src/types.rs` | Maximum relay hops per packet |
-| `ONLINE_STATUS_TIMEOUT` | `3000` ms | `rust/crates/mesh-protocol/src/mesh_types.rs` | **Floor** for the cadence-derived offline deadline; the deadline is `max(floor, ceil((M-1)/5) × 250 ms × 4)` (`mesh_status_timeout_ms`, e.g. 8 s at M=40, 13 s at M=64) |
+| `ONLINE_STATUS_TIMEOUT` | `3000` ms | `rust/crates/mesh-protocol/src/platform.rs` | **Floor** for the cadence-derived offline deadline; the deadline is `max(floor, ceil((M-1)/5) × 250 ms × 4)` (`mesh_status_timeout_ms`, e.g. 8 s at M=40, 13 s at M=64) |
 | `MESH_PAIR_CMD_INTERVAL` | `500` ms | `rust/crates/tlsr8266-platform/src/mesh/repair/fsm.rs` | Interval between mesh-pair credential frames |
 | `MESH_PAIR_TIMEOUT` | `10` s | `rust/crates/tlsr8266-platform/src/mesh/repair/fsm.rs` | Total time allowed to complete re-pairing |
-| `MESH_NODE_MAX_NUM` | `64` | `rust/crates/mesh-protocol/src/mesh_types.rs` (status table in `rust/crates/tlsr8266-platform/src/mesh/node/mod.rs`) | Maximum nodes tracked in status table |
+| `MESH_NODE_MAX_NUM` | `64` | `rust/crates/mesh-protocol/src/platform.rs` (status table in `rust/crates/tlsr8266-platform/src/mesh/node/mod.rs`) | Maximum nodes tracked in status table |
 
 ### 19.3 Channel Strategy
 
@@ -2285,7 +2301,7 @@ There is no routing table. Every node that receives a packet and passes duplicat
 
 ## 23. Mesh Command Opcode Reference
 
-All mesh opcodes are defined in `rust/crates/mesh-protocol/src/mesh_types.rs` (`mesh_protocol::mesh_types`) and re-exported to the firmware through `tlsr8266_radio::types`. Commands are transmitted as `op | 0xC0` in the packet opcode byte to distinguish them from BLE ATT opcodes.
+Mesh opcodes are partitioned by owner in `rust/crates/mesh-protocol/src/`: the deployed platform opcodes (pairing, administration, OTA, link-level reports) in `legacy/platform.rs` (`mesh_protocol::legacy::platform`), the lamp-only opcodes in `legacy/light.rs` (`mesh_protocol::legacy::light`), and the product-neutral envelope facts in `platform.rs` (`mesh_protocol::platform`). The radio crate no longer re-exports any of them; consumers import the owning module directly, and the platform is gate-forbidden from naming `legacy::light`. Commands are transmitted as `op | 0xC0` in the packet opcode byte to distinguish them from BLE ATT opcodes.
 
 | Constant | Hex | Direction | Description |
 |----------|-----|-----------|-------------|

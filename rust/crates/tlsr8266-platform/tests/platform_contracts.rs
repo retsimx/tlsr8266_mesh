@@ -10,7 +10,7 @@ use tlsr8266_platform::coex::PlatformRadio;
 use tlsr8266_platform::config::FirmwareIdentity;
 use tlsr8266_radio::{
     AttTxPacket, ConnectionPlan, ConnectionSlot, FrameIngressTag, LinkAction, LinkEvent,
-    ListenSlot, RadioAction, RadioCoexistence, RadioFrame, RxContext,
+    RadioAction, RadioCoexistence, RadioFrame,
 };
 
 /// Minimal product so `PlatformRadio<P>` can be named.
@@ -95,6 +95,10 @@ fn configuration_types_round_trip_their_fields() {
 
 #[test]
 fn coexistence_reports_the_platform_identity_and_accepts_frames() {
+    // Production injects the board configuration before the radio starts; the
+    // host fixture is installed through the same `set_radio_config` seam.
+    tlsr8266_radio::reset_radio_state_for_test();
+
     // The radio reads the platform-owned identity: address, vendor id and the
     // exact advertisement payload shapes the first advertisement carries.
     let identity = PlatformRadio::<FixtureProduct>::link_identity();
@@ -103,32 +107,17 @@ fn coexistence_reports_the_platform_identity_and_accepts_frames() {
     assert_eq!(identity.adv_len, 8);
     assert_eq!(identity.scan_rsp_len, 31);
 
-    let plan = PlatformRadio::<FixtureProduct>::auxiliary_rf();
-    assert_eq!(plan.access_code, 0);
-    assert_eq!(plan.listen_channels, [0; 4]);
-
     let frame = RadioFrame {
         tag: FrameIngressTag::GattBridge,
         rf_validated: false,
         packet: packet(),
     };
-    assert!(matches!(
-        PlatformRadio::<FixtureProduct>::on_aux_receive(
-            &frame,
-            RxContext {
-                rssi: 100,
-                channel: 37,
-                rx_tick: 1,
-            },
-        ),
-        RadioAction::Ignore
-    ));
     assert!(
         PlatformRadio::<FixtureProduct>::submit_aux_frame(frame).is_ok(),
         "a validated frame enters the one platform-owned mesh queue"
     );
     assert_eq!(
-        PlatformRadio::<FixtureProduct>::on_link_event(LinkEvent::Connected),
+        PlatformRadio::<FixtureProduct>::on_link_event(LinkEvent::Disconnected),
         LinkAction::None
     );
     assert!(matches!(
@@ -142,10 +131,6 @@ fn coexistence_reports_the_platform_identity_and_accepts_frames() {
         ConnectionPlan::Continue
     ));
     assert!(matches!(
-        PlatformRadio::<FixtureProduct>::on_aux_listen_slot(ListenSlot { tick: 0, cycle: 0 }),
-        RadioAction::Ignore
-    ));
-    assert!(matches!(
         PlatformRadio::<FixtureProduct>::on_post_advertisement(tlsr8266_radio::AdvertisementSlot {
             tick: 0,
             cycle: 0
@@ -153,33 +138,6 @@ fn coexistence_reports_the_platform_identity_and_accepts_frames() {
         RadioAction::Ignore
     ));
     assert!(PlatformRadio::<FixtureProduct>::poll_deferred_att().is_none());
-}
-
-#[test]
-fn status_window_round_trips_through_the_radio_port() {
-    // The status window is the one coexistence method with real behaviour at
-    // this stage; the radio drives it through these five calls.
-    assert!(
-        PlatformRadio::<FixtureProduct>::start_status_window(),
-        "starting an idle window must succeed"
-    );
-    let queued = packet();
-    assert_eq!(
-        PlatformRadio::<FixtureProduct>::enqueue_status_response(7, &queued),
-        tlsr8266_radio::StatusEnqueueOutcome::Added
-    );
-    assert_eq!(
-        PlatformRadio::<FixtureProduct>::enqueue_status_response(7, &queued),
-        tlsr8266_radio::StatusEnqueueOutcome::Duplicate,
-        "the same source must not be queued twice"
-    );
-    assert!(PlatformRadio::<FixtureProduct>::peek_status_response().is_some());
-    PlatformRadio::<FixtureProduct>::advance_status_response();
-    assert!(
-        PlatformRadio::<FixtureProduct>::peek_status_response().is_none(),
-        "advancing past the only entry drains the window"
-    );
-    PlatformRadio::<FixtureProduct>::stop_status_window();
 }
 
 #[test]

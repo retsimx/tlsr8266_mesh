@@ -25,16 +25,17 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering}
 
 use embassy_time::{Duration, Instant};
 use mesh_protocol::mesh_types::{
-    is_online, mesh_status_offline_sweeps, MeshNodeStT, MeshNodeStValT, MESH_NODE_MASK_LEN,
-    MESH_NODE_MAX_NUM, MESH_NODE_ST_PAR_LEN, MESH_NODE_ST_VAL_LEN, MESH_STATUS_RECORDS_PER_PACKET,
-    MESH_STATUS_SWEEP_MS, MESH_STATUS_VALUE_LEN,
+    is_online, mesh_status_offline_sweeps, MeshNodeStT, MeshNodeStValT,
 };
 use mesh_protocol::packet_types::{Packet, PacketAttValue, PacketAttWrite, PacketL2capHead};
+use mesh_protocol::platform::{
+    MESH_NODE_MASK_LEN, MESH_NODE_MAX_NUM, MESH_NODE_ST_PAR_LEN, MESH_NODE_ST_VAL_LEN,
+    MESH_STATUS_RECORDS_PER_PACKET, MESH_STATUS_SWEEP_MS, MESH_STATUS_VALUE_LEN,
+    ONLINE_STATUS_COMP, SEND_MESH_STATUS_INTERVAL_MS,
+};
 use tlsr8266_hal::common::sync::{CriticalSectionMutex, SimplifyLS};
 use tlsr8266_hal::mcu::clock::{clock_time, clock_time_exceed, CLOCK_SYS_CLOCK_1US};
-use tlsr8266_radio::types::{
-    ONLINE_STATUS_COMP, ONLINE_STATUS_INTERVAL2LISTEN_INTERVAL, SEND_MESH_STATUS_INTERVAL_MS,
-};
+use tlsr8266_radio::types::ONLINE_STATUS_INTERVAL2LISTEN_INTERVAL;
 
 use crate::mesh::addressing::device_address;
 use crate::mesh::observations;

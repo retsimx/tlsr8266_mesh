@@ -164,13 +164,13 @@ impl<P: Product> GattBackend for PlatformGatt<P> {
                         // A read is the initiator asking for the terminate
                         // notifications; whether that means anything is the
                         // platform's decision.
-                        PlatformRadio::<P>::on_bulk_gatt_read();
+                        crate::ota::gatt::on_read();
                     }
                     outcome
                 }
                 PlatformAttrId::Pair => match request.kind {
                     GattReadKind::Read => {
-                        PlatformRadio::<P>::on_pair_read();
+                        crate::mesh::pairing::pair_read_arm();
                         GattReadOutcome::Deferred
                     }
                     GattReadKind::ReadByType => copy_read_value(request.out, &base::PAIR_VALUE),
@@ -220,11 +220,14 @@ impl<P: Product> GattBackend for PlatformGatt<P> {
                 PlatformAttrId::Ota => {
                     // Hand the ATT payload straight over: no 48-byte `Packet` is
                     // built on the ATT path, and no OTA policy lives here.
-                    PlatformRadio::<P>::on_bulk_gatt_write(request.l2cap_len, request.payload);
+                    crate::ota::gatt::on_write::<P>(request.l2cap_len, request.payload);
                     write_ack(request.kind)
                 }
                 PlatformAttrId::Pair => {
-                    PlatformRadio::<P>::on_pair_write(request.payload);
+                    crate::mesh::pairing::pair_write_payload(request.payload);
+                    // The reply is built; only now does the product hear what
+                    // the peer wrote.
+                    crate::mesh::events::deliver::<P>();
                     write_ack(request.kind)
                 }
             },

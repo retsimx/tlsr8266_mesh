@@ -26,10 +26,9 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use mesh_protocol::mesh_types::{
-    MeshNodeStValT, MESH_NODE_ST_PAR_LEN, MESH_NODE_ST_VAL_LEN, MESH_STATUS_VALUE_LEN,
-};
+use mesh_protocol::mesh_types::MeshNodeStValT;
 use mesh_protocol::packet_types::{Packet, PacketAttValue};
+use mesh_protocol::platform::{MESH_NODE_ST_PAR_LEN, MESH_NODE_ST_VAL_LEN, MESH_STATUS_VALUE_LEN};
 use tlsr8266_hal::common::sync::CriticalSectionMutex;
 use tlsr8266_hal::mcu::clock::{clock_time, clock_time64, CLOCK_SYS_CLOCK_1US};
 use tlsr8266_hal::mcu::random::rand;
@@ -46,7 +45,7 @@ use crate::mesh::{addressing, admin, legacy, node, observations, queues, securit
 
 // Numeric legacy wire values. The mesh protocol's constants are not named in
 // this crate (`sdk/check_layering.py` keeps concrete product identifiers out);
-// the unit tests pin every value back to `mesh_protocol::mesh_types`.
+// the unit tests pin every value back to `mesh_protocol::legacy`.
 const CMD_CONFIG_GROUP: u8 = 0x17;
 const CMD_CONFIG_DEV_ADDR: u8 = 0x20;
 const CMD_READ_STATUS: u8 = 0x1a;

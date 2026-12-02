@@ -15,7 +15,7 @@
 //! predicate uses, reproduced in [`exceeded`] because calling that predicate
 //! would put a clock read back inside the machine.
 
-use mesh_protocol::mesh_types::PAR_READ_MESH_PAIR_CONFIRM;
+use mesh_protocol::legacy::platform::PAR_READ_MESH_PAIR_CONFIRM;
 use tlsr8266_hal::mcu::clock::CLOCK_SYS_CLOCK_1US;
 
 /// The pairing flag is a plain enum with no hardware behind it, so the machine
@@ -420,7 +420,7 @@ impl Default for MeshPairFsm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mesh_protocol::mesh_types::LGT_CMD_MESH_PAIR;
+    use mesh_protocol::legacy::platform::LGT_CMD_MESH_PAIR;
 
     /// Ticks per broadcast interval at the HAL's 32 ticks/us.
     const INTERVAL_TICKS: u32 = MESH_PAIR_CMD_INTERVAL * 1000 * CLOCK_SYS_CLOCK_1US;

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -55,6 +56,22 @@ def validate_matrix(matrix: dict) -> None:
             raise HilError(f"missing {name} image metadata")
         if image.get("bin") != f"{name}.bin" or image.get("elf") != f"{name}.elf":
             raise HilError(f"invalid {name} image names")
+        features = image.get("features")
+        if not isinstance(features, str):
+            raise HilError(f"invalid {name} features")
+        if features and not re.fullmatch(r"[A-Za-z0-9_-]+", features):
+            raise HilError(
+                f"invalid {name} features {features!r}: "
+                "the _build/<slug> directory must equal the feature token"
+            )
+
+    build = matrix.get("build")
+    if not isinstance(build, dict):
+        raise HilError("HIL matrix build section is required")
+    for key in ("package", "image"):
+        value = build.get(key)
+        if not isinstance(value, str) or not value or "/" in value:
+            raise HilError(f"invalid build {key}: {value!r}")
 
     preflight = matrix.get("preflight")
     if not isinstance(preflight, dict):
@@ -160,16 +177,43 @@ def bump_version_in_worktree(worktree: Path) -> tuple[int, int]:
     return old, new
 
 
+def image_artifact_paths(
+    worktree: Path, image_stem: str, features: str
+) -> tuple[Path, Path]:
+    """Resolve the built ELF/BIN exactly where the Makefile leaves it.
+
+    ``build_image`` passes the same stem as ``TARGET=``, so this is not a second
+    guess: the default selection keeps the shared ``_build/<image>`` copy, while
+    a feature selection reads its own ``_build/<slug>/`` directory. ``features``
+    is a single feature token (validated from the matrix), so it is also the
+    directory slug.
+    """
+    build_dir = Path(worktree) / "_build"
+    if features:
+        build_dir = build_dir / features
+    return build_dir / image_stem, build_dir / f"{image_stem}.bin"
+
+
 def build_image(
     worktree: Path,
     toolchain: Path,
     features: str,
     staging: Path,
     image_name: str,
+    package: str,
+    image_stem: str,
 ) -> dict[str, Path]:
+    """Build one image from the matrix's product selection, then stage it.
+
+    The matrix names the cargo package and the image stem, and both are passed
+    through to ``make``: the driver must measure the product the matrix
+    describes, so there is no second, implicit default to disagree with.
+    """
     command = [
         "make",
         *((["FEATURES=rtt"] if features == "rtt" else [])),
+        f"PACKAGE={package}",
+        f"TARGET={image_stem}",
         f"LLC={toolchain / 'llc'}",
         f"LLVM_LINK={toolchain / 'llvm-link'}",
         f"OPT={toolchain / 'opt'}",
@@ -178,8 +222,7 @@ def build_image(
     ]
     subprocess.run(command, cwd=str(worktree), check=True)
 
-    elf = worktree / "_build" / "lightblemesh"
-    bin_path = worktree / "_build" / "lightblemesh.bin"
+    elf, bin_path = image_artifact_paths(worktree, image_stem, features)
     if not elf.is_file() or not bin_path.is_file():
         raise HilError(f"build did not produce {image_name} ELF and BIN")
 
@@ -269,23 +312,37 @@ def main(argv: list[str] | None = None) -> int:
             }
         else:
             staged: dict[str, dict[str, Path]] = {}
+            package = matrix["build"]["package"]
+            image_stem = matrix["build"]["image"]
             with tempfile.TemporaryDirectory(prefix="hil_acceptance_") as temp:
                 parent = Path(temp)
                 worktrees: list[Path] = []
                 try:
                     rtt = add_temp_worktree(REPO_ROOT, parent, "rtt")
                     worktrees.append(rtt)
-                    staged["rtt"] = build_image(rtt, toolchain, "rtt", parent, "rtt")
+                    staged["rtt"] = build_image(
+                        rtt, toolchain, "rtt", parent, "rtt", package, image_stem
+                    )
 
                     base = add_temp_worktree(REPO_ROOT, parent, "base")
                     worktrees.append(base)
-                    staged["base"] = build_image(base, toolchain, "", parent, "base")
+                    staged["base"] = build_image(
+                        base, toolchain, "", parent, "base", package, image_stem
+                    )
 
                     next_worktree = add_temp_worktree(REPO_ROOT, parent, "next")
                     worktrees.append(next_worktree)
                     old_version, new_version = bump_version_in_worktree(next_worktree)
                     print(f"temporary next image BUILD_VERSION: {old_version} -> {new_version}")
-                    staged["next"] = build_image(next_worktree, toolchain, "", parent, "next")
+                    staged["next"] = build_image(
+                        next_worktree,
+                        toolchain,
+                        "",
+                        parent,
+                        "next",
+                        package,
+                        image_stem,
+                    )
 
                     stage_images(matrix["bench"], staged)
                     invoke_runner(matrix["bench"], stages)

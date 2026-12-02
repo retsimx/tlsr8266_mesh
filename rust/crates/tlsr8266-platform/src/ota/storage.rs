@@ -4,7 +4,8 @@
 //! product's flash layout passed in as [`OtaFlashConfig`]. Nothing in this file
 //! assumes a particular product: the defaults are the deployed F-3 layout.
 
-use mesh_protocol::mesh_types::{OtaState, START_UP_FLAG};
+use mesh_protocol::mesh_types::OtaState;
+use mesh_protocol::platform::START_UP_FLAG;
 use tlsr8266_hal::common::bit::ONES_32;
 use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_read_page, flash_write_page};
 

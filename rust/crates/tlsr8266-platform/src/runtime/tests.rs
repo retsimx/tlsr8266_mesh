@@ -5,7 +5,7 @@ use core::future::Future;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
-use mesh_protocol::mesh_types::LGT_PANIC_MSG;
+use mesh_protocol::legacy::platform::LGT_PANIC_MSG;
 use mesh_protocol::uart::{UartData, UartMsg, UART_DATA_LEN};
 use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
 use tlsr8266_hal::mcu::clock::fake_clock;

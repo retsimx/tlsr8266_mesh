@@ -7,7 +7,7 @@
 use super::Parser;
 use crate::config::{MESH_LTK, MESH_NAME, MESH_PWD, OUT_OF_MESH};
 use core::mem::size_of;
-use mesh_protocol::mesh_types::{
+use mesh_protocol::legacy::platform::{
     LGT_CMD_END_OTA_REQ, LGT_CMD_OTA_DATA_REQ, LGT_CMD_OTA_DATA_RSP, LGT_CMD_START_OTA_REQ,
     LGT_CMD_START_OTA_RSP,
 };

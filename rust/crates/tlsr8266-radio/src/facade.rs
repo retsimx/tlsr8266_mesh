@@ -35,13 +35,11 @@ pub use mesh_protocol::packet_types::{AdvPrivate, AdvRspPrivate};
 // Same-purpose free functions already exist in the submodules; re-exporting
 // them keeps one implementation while the facade supplies the name.
 //
-// All nine are named by the C-10 facade contract (design 031 §3.4), so they stay
-// as zero-code `pub use` aliases. The firmware reaches most of the radio through
-// them; the remaining direct `app.rs` / `mesh/` call sites name the concrete
-// module because that is where the function is defined.
-pub use crate::irq::mesh::configure_rf_for_mesh_listening as rf_switch_to_listen_channel;
+// The remaining aliases are named by the C-10 facade contract (design 031
+// §3.4), so they stay as zero-code `pub use` aliases. The firmware reaches most
+// of the radio through them; the remaining direct `app.rs` / `mesh/` call sites
+// name the concrete module because that is where the function is defined.
 pub use crate::rf::drv_8266::rf_clear_rx_irq;
-pub use crate::rf::drv_8266::rf_set_ble_access_code as rf_set_access_code;
 pub use crate::rf::drv_8266::MAX_MESH_NAME_LEN;
 
 //------------------------------------------------------------------------------
@@ -179,7 +177,7 @@ pub fn try_send_terminate_packet<C: RadioCoexistence>() -> bool {
 /// into every later test in the run.
 #[cfg(not(target_os = "none"))]
 pub fn reset_radio_state_for_test() {
-    set_radio_config(crate::config::DEFAULT);
+    set_radio_config(crate::config::TEST_CONFIG);
     FLASH_CONFIGURATION_INDEX.set(0);
     BLE_PERIPHERAL_CONNECTION_ACTIVE.set(false);
     BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(0);

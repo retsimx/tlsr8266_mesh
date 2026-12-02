@@ -72,9 +72,15 @@ class BaselineFixtureTests(unittest.TestCase):
                 self.assertEqual(baseline["mode"], "strict")
                 self.assertIs(baseline["strict"], True)
                 self.assertLessEqual(baseline["bin_bytes"], 131072)
-                self.assertLessEqual(baseline["irq_max"], 1392)
-                self.assertGreaterEqual(baseline["main_margin"], 400)
-                self.assertGreaterEqual(baseline["irq_margin"], 400)
+                # The sizing rule has no floor to check: the stack must be the
+                # worst case rounded up to 0x100, and neither stack may be
+                # negative. Cross-image equality is --irq-size-check's job: a
+                # lamp baseline carries the size another image's worst case set.
+                self.assertGreaterEqual(baseline["irq_margin"], 0)
+                self.assertGreaterEqual(baseline["main_margin"], 0)
+                self.assertEqual(
+                    (baseline["irq_max"] + baseline["irq_margin"]) % 0x100, 0
+                )
                 self.assertEqual(baseline["gatt_edges_resolved"], 0)
                 sections = baseline["sections"]
                 self.assertTrue(required_sections.issubset(sections))

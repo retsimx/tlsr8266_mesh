@@ -86,6 +86,14 @@ pub const IRQ_INIT_VALUE: u32 = FLD_IRQ::TMR1_EN.bits() | FLD_IRQ::ZB_RT_EN.bits
 /// * Used to start a non-critical section after a critical section
 /// * Should be paired with irq_restore() when the non-critical section ends
 /// * The return value can be passed to irq_restore() to restore previous state
+///
+/// # Inlining
+///
+/// * Out of line on purpose: the stack gate's IRQ-nesting check (c) needs a real
+///   `tlsr8266_hal::mcu::irq_i::irq_enable` symbol so it can prove `irq_enable`
+///   is not reachable from `irq_handler`. It is called once at boot, so the call
+///   costs nothing at runtime.
+#[inline(never)]
 pub fn irq_enable() -> u8 {
     // Step 1: Read current interrupt enable state before modification
     let r = read_reg_irq_en(); // don't worry, the compiler will optimize the return value if not used

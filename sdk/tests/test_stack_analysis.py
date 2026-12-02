@@ -27,12 +27,15 @@ sys.path.insert(0, str(REPO_ROOT / "sdk"))
 import stack_analysis  # noqa: E402  (sys.path set up above)
 
 # Linker symbols that make the RAM gate's arithmetic exact: 4096 B of free main
-# stack above _end_bss_ and the firmware's real 1792 B (0x700) IRQ stack.
+# stack above _end_bss_ and the IRQ stack this tree ships. The sizing rule
+# selects round_up(1564, 0x100) = 0x700 (1792 B) from the RTT image's 1,564 B
+# worst case, and the linked image agrees (`llvm-nm` reports
+# `00000700 a IRQ_STK_SIZE`).
 SYMS = {
     "__RAM_START_ADDR": 0x808000,
     "__RAM_SIZE_MAX": 16384,
     "_end_bss_": 0x808000 + 16384 - 4096,
-    "IRQ_STK_SIZE": 1792,
+    "IRQ_STK_SIZE": 0x700,
 }
 
 
@@ -93,8 +96,39 @@ SECTIONS = {
     ".ram_code": (0x1400, 0x400),
 }
 
+# Check (a) liveness and `executor_overhead`: the real monomorphised shapes the
+# linked lamp images carry (`Executor::poll` is inlined into `run`, so it has no
+# symbol and no frame of its own).
+EXECUTOR_RUN_BLOCK = _fn(
+    "<tlsr8266_hal::runtime::executor::Executor>::run::"
+    "<tlsr8266_mesh::main_entrypoint::{closure#0}>",
+    8,
+)
+
+# Check (b) liveness: a task poll body whose `reg_irq_mask` write is the real
+# 61fb663 shape - the mask base is loaded from the literal pool
+# (`ldr r3, [pc, #0x10]` at 0x704 resolves to the `.word` at 0x718) and the
+# store's immediate offset 0x20 gives 0x00800620 + 0x20 = 0x800640.
+MAIN_TASK_POLL_NAME = (
+    "<embassy_executor::raw::TaskStorage<tlsr8266_mesh::app::"
+    "__main_task_task::__main_task_task_inner_function::{closure#0}>>::poll"
+)
+MAIN_TASK_POLL_BLOCK = _text(
+    f"00000700 <{MAIN_TASK_POLL_NAME}>:",
+    "\t700: 6580  \tpush\t{r7, lr}",
+    "\t702: 6081  \tsub\tsp, #0x4",
+    "\t704: 4b04  \tldr\tr3, [pc, #0x10]         @ 0x718 <__main_task_poll+0x18>",
+    "\t706: 2100  \tmovs\tr1, #0x0",
+    "\t708: 5218  \tstr\tr0, [r3, #0x20]",
+    "\t70a: 6d80  \tpop\t{r7, pc}",
+    "\t718: 20 06 80 00  \t.word\t0x00800620",
+)
+
+# Check (c) liveness: `irq_enable` is only ever called from boot, and the
+# `#[inline(never)]` that gives it a symbol is the Rust-side half of the check.
+IRQ_ENABLE_BLOCK = _fn("tlsr8266_hal::mcu::irq_i::irq_enable", 8)
+
 # A miniature version of the real F-11 (#122) / F-14 (#125) call graph.
-#
 # The lamp publishes its status with a direct `bl` into the platform node table
 # (`platform::mesh::node::update_local_status`): F-14 deleted the
 # `light::notify_status_update` fn-pointer dispatcher, so no indirect edge or
@@ -146,6 +180,7 @@ FIRMWARE_SHAPED = _text(
         40,
         ((f"{MESH}::light::device_status_update", False),),
     ),
+    EXECUTOR_RUN_BLOCK,
     _fn(
         f"{MESH}::light::device_status_update",
         24,
@@ -184,6 +219,12 @@ FIRMWARE_SHAPED = _text(
         ((f"{MESH}::light::device_status_update", False),),
         indirect=True,
     ),
+    # A task poll body, dispatched indirectly by embassy, so it is a root.
+    MAIN_TASK_POLL_BLOCK,
+    # Check (c) liveness: `irq_enable` is only ever called from boot, and the
+    # `#[inline(never)]` that gives it a symbol is the Rust-side half of the
+    # check. It must exist and must not be IRQ-reachable.
+    IRQ_ENABLE_BLOCK,
 )
 
 
@@ -212,6 +253,51 @@ def _run_main(
     return code, buf.getvalue()
 
 
+IRQ_HANDLER_CALL = "\t4: 9000  \tbl\t0x0000 <tlsr8266_handle_system_interrupts>"
+
+
+def _image_with_irq_callee(callee: str, *extra_blocks: str) -> str:
+    """``FIRMWARE_SHAPED`` with ``irq_handler`` calling ``callee``.
+
+    ``irq_handler`` has exactly one ``bl`` in the fixture, so replacing it makes
+    any function IRQ-reachable without inventing a second image.
+    """
+    assert IRQ_HANDLER_CALL in FIRMWARE_SHAPED, "irq_handler call shape changed"
+    text = FIRMWARE_SHAPED.replace(
+        IRQ_HANDLER_CALL, f"\t4: 9000  \tbl\t0x0000 <{callee}>"
+    )
+    if extra_blocks:
+        text = _text(text, *extra_blocks)
+    return text
+
+
+def _mask_writer(
+    name: str,
+    *,
+    mnemonic: str = "str",
+    offset: int = 0x20,
+    base: int = 0x00800620,
+    addr: int = 0x2000,
+) -> str:
+    """A function that stores through a literal-pool mask base.
+
+    Copied from the 61fb663 store shape: the pool load is
+    ``ldr r3, [pc, #0x10]`` at ``addr + 2`` (Thumb pc = ``align(addr + 6, 4)``),
+    so the pool lives at ``addr + 0x14``. No ``@ 0x...`` comment is emitted, so
+    this also exercises the pc-relative arithmetic the resolver falls back to.
+    """
+    return _text(
+        f"{addr:04x} <{name}>:",
+        f"\t{addr:04x}: 6580  \tpush\t{{r7, lr}}",
+        f"\t{addr + 2:04x}: 4b04  \tldr\tr3, [pc, #0x10]",
+        f"\t{addr + 4:04x}: 2100  \tmovs\tr1, #0x0",
+        f"\t{addr + 6:04x}: 5208  \t{mnemonic}\tr0, [r3, #0x{offset:x}]",
+        f"\t{addr + 8:04x}: 6d80  \tpop\t{{r7, pc}}",
+        f"\t{addr + 0x14:04x}: {base.to_bytes(4, 'little').hex(' ')}  "
+        f"\t.word\t0x{base:08x}",
+    )
+
+
 class TestParseFunctions(unittest.TestCase):
     def test_parses_frames_and_direct_edges(self) -> None:
         funcs = _parse()
@@ -221,6 +307,22 @@ class TestParseFunctions(unittest.TestCase):
             funcs["main_entrypoint"].calls,
         )
         self.assertEqual(funcs["irq_handler"].frame, 24)
+
+    def test_literal_pool_store_address_is_resolved(self) -> None:
+        # The poll body's pool load carries the disassembler's resolved
+        # address in its comment; the store at +0x20 then lands on 0x800640.
+        funcs = _parse()
+        self.assertEqual(
+            funcs[MAIN_TASK_POLL_NAME].resolved_stores,
+            [(0x708, "str", 0x800640)],
+        )
+
+    def test_pc_relative_pool_arithmetic_resolves_without_a_comment(self) -> None:
+        # No `@ 0x...` comment: align(0x2002 + 4, 4) + 0x10 = 0x2014 is the pool
+        # word, so 0x00800620 + 0x20 = 0x800640. That arithmetic reproduces
+        # every literal-load comment in the 61fb663 audit images.
+        funcs = stack_analysis.parse_functions(_mask_writer("writer"))
+        self.assertEqual(funcs["writer"].resolved_stores, [(0x2006, "str", 0x800640)])
 
     def test_indirect_dispatch_produces_no_edge(self) -> None:
         """The whole reason INDIRECT_EDGES exists: `bx rN` is a dead end."""
@@ -287,6 +389,193 @@ class TestParseFunctions(unittest.TestCase):
             funcs["pooled"].literals,
             [(0x440, 0x00800061), (0x444, 0x0000F698)],
         )
+
+
+class TestDirectEdgeModel(unittest.TestCase):
+    """Section 1 of #144: every direct edge resolves, or the gate fails closed.
+
+    A demangled Rust target can contain ``<...>`` of its own, an intra-function
+    branch targets ``<self+0xNN>``, and the disassembler can print a target it
+    cannot balance. None of those may be scored silently as a 0-byte leaf.
+    """
+
+    def test_nested_generic_target_is_resolved_and_charged(self) -> None:
+        generic = "a::f::<b::C<d::E>>"
+        funcs = _parse(
+            _text(
+                _fn("caller", 8, ((generic, False),)),
+                _fn(generic, 48),
+            )
+        )
+        self.assertIn((generic, False), funcs["caller"].calls)
+        # The truncated `a::f::<b::C<d::E` had no node, so it scored 0 B.
+        depth, chain, cycles = stack_analysis.longest_path(funcs, "caller")
+        self.assertEqual(cycles, [])
+        self.assertEqual(depth, 8 + 48)
+        self.assertEqual(chain, ["caller", generic])
+        stack_analysis.validate_direct_edges(funcs)
+
+    def test_intra_function_branch_is_not_an_edge(self) -> None:
+        funcs = _parse(
+            _text(
+                "00001000 <self>:",
+                "\t1000: 6580  \tpush\t{r7, lr}",
+                "\t1002: 6084  \tsub\tsp, #0x10",
+                "\t1004: e004  \tb\t0x1010 <self+0x10>",
+                "\t1006: 6d80  \tpop\t{r7, pc}",
+            )
+        )
+        # The branch is inside the frame already charged to `self`.
+        self.assertEqual(funcs["self"].calls, [])
+        self.assertEqual(
+            funcs["self"].direct_sites,
+            [(0x1004, "b", "self+0x10", False, True)],
+        )
+        stack_analysis.validate_direct_edges(funcs)
+
+    def test_intra_function_conditional_branch_passes(self) -> None:
+        funcs = _parse(
+            _text(
+                "00001000 <looper>:",
+                "\t1000: 6580  \tpush\t{r7, lr}",
+                "\t1002: d0fe  \tbeq\t0x1002 <looper+0x2>",
+                "\t1004: 6d80  \tpop\t{r7, pc}",
+            )
+        )
+        self.assertEqual(funcs["looper"].calls, [])
+        self.assertEqual(
+            funcs["looper"].direct_sites,
+            [(0x1002, "beq", "looper+0x2", True, False)],
+        )
+        stack_analysis.validate_direct_edges(funcs)
+
+    def test_unknown_direct_target_fails(self) -> None:
+        funcs = _parse(_text(_fn("caller", 8, (("missing_symbol", False),))))
+        with self.assertRaises(stack_analysis.StackModelError) as raised:
+            stack_analysis.validate_direct_edges(funcs)
+        message = str(raised.exception)
+        self.assertIn("caller", message)
+        self.assertIn("0x00000004", message)
+        self.assertIn("missing_symbol", message)
+        self.assertIn("not a parsed function", message)
+
+    def test_offset_call_into_another_function_fails(self) -> None:
+        funcs = _parse(
+            _text(
+                _fn("caller", 8, (("callee+0x4", False),)),
+                _fn("callee", 16),
+            )
+        )
+        with self.assertRaises(stack_analysis.StackModelError) as raised:
+            stack_analysis.validate_direct_edges(funcs)
+        message = str(raised.exception)
+        self.assertIn("callee+0x4", message)
+        self.assertIn("not inside the calling function", message)
+
+    def test_cross_function_conditional_branch_fails(self) -> None:
+        funcs = _parse(
+            _text(
+                "00001000 <caller>:",
+                "\t1000: 6580  \tpush\t{r7, lr}",
+                "\t1002: d001  \tbeq\t0x1010 <callee>",
+                "\t1004: 6d80  \tpop\t{r7, pc}",
+                "00001010 <callee>:",
+                "\t1010: 6d80  \tpop\t{r7, pc}",
+            )
+        )
+        # A conditional branch pushes no return address, so an out-of-function
+        # one would be an edge the model cannot charge.
+        self.assertEqual(funcs["caller"].calls, [])
+        with self.assertRaises(stack_analysis.StackModelError) as raised:
+            stack_analysis.validate_direct_edges(funcs)
+        message = str(raised.exception)
+        self.assertIn("beq", message)
+        self.assertIn("0x00001002", message)
+        self.assertIn("conditional branch leaves its function", message)
+
+    def test_unbalanced_target_fails(self) -> None:
+        funcs = _parse(_text(_fn("caller", 8, (("a::f<b", False),))))
+        with self.assertRaises(stack_analysis.StackModelError) as raised:
+            stack_analysis.validate_direct_edges(funcs)
+        self.assertIn("unbalanced", str(raised.exception))
+
+    def test_immediate_sp_adjustment_passes(self) -> None:
+        funcs = _parse(
+            _text(
+                "00001000 <plain>:",
+                "\t1000: 6580  \tpush\t{r7, lr}",
+                "\t1002: 6084  \tsub\tsp, #0x10",
+                "\t1004: 6004  \tadd\tsp, #0x10",
+                "\t1006: 6d80  \tpop\t{r7, pc}",
+                "00000020 <__reset>:",
+                "\t20: a012  \tmovs\tr0, #0x12",
+                "\t22: 0685  \tmov\tsp, r0",
+            )
+        )
+        self.assertEqual(funcs["plain"].sp_writes, [])
+        self.assertEqual([site[0] for site in funcs["__reset"].sp_writes], [0x22])
+        # `__reset` installs the IRQ/SVC mode stacks before any Rust code runs.
+        stack_analysis.validate_sp_writes(funcs)
+
+    def test_dynamic_sp_write_outside_reset_fails(self) -> None:
+        funcs = _parse(
+            _text(
+                "00001000 <plain>:",
+                "\t1000: 6580  \tpush\t{r7, lr}",
+                "\t1002: 0685  \tmov\tsp, r0",
+                "\t1004: 6d80  \tpop\t{r7, pc}",
+            )
+        )
+        with self.assertRaises(stack_analysis.StackModelError) as raised:
+            stack_analysis.validate_sp_writes(funcs)
+        message = str(raised.exception)
+        self.assertIn("plain", message)
+        self.assertIn("0x00001002", message)
+        self.assertIn("sp, r0", message)
+
+    def test_undecoded_word_in_entry_stubs_passes(self) -> None:
+        funcs = _parse(
+            _text(
+                "00000000 <__start>:",
+                "\t0: 800e  \tb\t0x20 <__reset>",
+                "\t2: 88 00  \t.short\t0x0088",
+                "00000020 <__reset>:",
+                "\t20: c0 6b  \t.short\t0x6bc0",
+                "00000090 <__irq>:",
+                "\t90: d8 6b  \t.short\t0x6bd8",
+            )
+        )
+        self.assertEqual([site[0] for site in funcs["__start"].undecoded], [0x2])
+        self.assertEqual([site[0] for site in funcs["__reset"].undecoded], [0x20])
+        self.assertEqual([site[0] for site in funcs["__irq"].undecoded], [0x90])
+        # The vector table, reset mcsr and IRQ mrss/mssr are the only allowed ones.
+        stack_analysis.validate_decoded_words(funcs)
+
+    def test_undecoded_word_outside_entry_stubs_fails(self) -> None:
+        funcs = _parse(
+            _text(
+                "00001000 <plain>:",
+                "\t1000: 6580  \tpush\t{r7, lr}",
+                "\t1002: 88 00  \t.short\t0x0088",
+                "\t1004: 6d80  \tpop\t{r7, pc}",
+            )
+        )
+        with self.assertRaises(stack_analysis.StackModelError) as raised:
+            stack_analysis.validate_decoded_words(funcs)
+        message = str(raised.exception)
+        self.assertIn("plain", message)
+        self.assertIn("0x00001002", message)
+        self.assertIn("not decoded", message)
+
+    def test_unknown_instruction_is_recorded_as_undecoded(self) -> None:
+        funcs = _parse(
+            _text(
+                "00001000 <plain>:",
+                "\t1000: 6580  \tpush\t{r7, lr}",
+                "\t1002: 0000  \t<unknown>",
+            )
+        )
+        self.assertEqual([site[0] for site in funcs["plain"].undecoded], [0x1002])
 
 
 class TestApplyIndirectEdges(unittest.TestCase):
@@ -613,8 +902,7 @@ class TestStrictIndirectContract(unittest.TestCase):
     def test_direct_default_strict_mode_has_zero_gatt_edge_model(self) -> None:
         code, out = _run_main(
             FIRMWARE_SHAPED,
-            ["--elf", "synthetic.elf", "--top", "3",
-             "--min-margin", "400"],
+            ["--elf", "synthetic.elf", "--top", "3"],
         )
         self.assertEqual(code, 0, out)
         self.assertIn("strict mode: no project GATT indirect-edge model", out)
@@ -1377,6 +1665,295 @@ class TestIndirectEdgesFeedDepth(unittest.TestCase):
         self.assertTrue(cycles, "a bad edge that closes a loop must be reported")
 
 
+class TestIrqSoundness(unittest.TestCase):
+    """Checks (a)-(c): no main-context code, mask write or irq_enable in the IRQ.
+
+    Each check must both prove itself live (its pattern matches something) and
+    find nothing reachable from ``irq_handler``. A zero-match pass is the
+    failure mode this class exists to catch: a renamed symbol would otherwise
+    disable the check silently.
+    """
+
+    def _sound_funcs(self) -> dict[str, stack_analysis.Func]:
+        funcs = _parse()
+        stack_analysis.apply_indirect_edges(funcs)
+        return funcs
+
+    def test_sound_image_passes_and_reports_every_count(self) -> None:
+        failures, report = stack_analysis.collect_irq_soundness(self._sound_funcs())
+        self.assertEqual(failures, [])
+        text = "\n".join(report)
+        self.assertIn("reachable from irq_handler:", text)
+        self.assertIn("(a) main-context code: matches 1/1/1, reachable 0", text)
+        self.assertIn(
+            "(b) reg_irq_mask stores: resolved 1 of 1 literal-pool stores, "
+            "reachable 0",
+            text,
+        )
+        self.assertIn("(c) irq_enable: matches 1, reachable 0", text)
+
+    def test_main_context_reachable_fails(self) -> None:
+        funcs = stack_analysis.parse_functions(
+            _image_with_irq_callee("main_entrypoint")
+        )
+        failures, _report = stack_analysis.collect_irq_soundness(funcs)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("IRQ soundness (a)", failures[0])
+        self.assertIn("'main_entrypoint'", failures[0])
+        self.assertIn("reachable from irq_handler", failures[0])
+
+    def test_task_poll_reachable_fails(self) -> None:
+        funcs = stack_analysis.parse_functions(
+            _image_with_irq_callee(MAIN_TASK_POLL_NAME)
+        )
+        failures, _report = stack_analysis.collect_irq_soundness(funcs)
+        self.assertTrue(
+            any("IRQ soundness (a)" in failure and "TaskStorage" in failure
+                for failure in failures),
+            failures,
+        )
+
+    def test_main_context_pattern_with_no_match_fails_and_names_it(self) -> None:
+        text = FIRMWARE_SHAPED.replace(EXECUTOR_RUN_BLOCK + "\n", "")
+        self.assertNotIn(EXECUTOR_RUN_BLOCK, text)
+        funcs = stack_analysis.parse_functions(text)
+        failures, _report = stack_analysis.collect_irq_soundness(funcs)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn(stack_analysis.EXECUTOR_RUN_PATTERN, failures[0])
+        self.assertIn("matches no function", failures[0])
+
+    def test_irq_reachable_mask_store_fails(self) -> None:
+        funcs = stack_analysis.parse_functions(
+            _image_with_irq_callee("lamp_boot_writer", _mask_writer("lamp_boot_writer"))
+        )
+        failures, _report = stack_analysis.collect_irq_soundness(funcs)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("IRQ soundness (b)", failures[0])
+        self.assertIn("'lamp_boot_writer'", failures[0])
+        self.assertIn("0x00002006", failures[0])
+        self.assertIn("reg_irq_mask (0x00800640)", failures[0])
+
+    def test_halfword_store_into_the_top_of_the_mask_fails(self) -> None:
+        # `strh` at 0x800642 covers bytes 0x800642..0x800643, so it overlaps the
+        # mask even though it does not start at its base.
+        funcs = stack_analysis.parse_functions(
+            _image_with_irq_callee(
+                "mask_half_writer",
+                _mask_writer("mask_half_writer", mnemonic="strh", offset=0x22),
+            )
+        )
+        failures, _report = stack_analysis.collect_irq_soundness(funcs)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("strh at 0x00002006", failures[0])
+        self.assertIn("0x00800642", failures[0])
+
+    def test_store_past_the_mask_does_not_fail(self) -> None:
+        # 0x00800620 + 0x24 = 0x800644 is the byte after reg_irq_en: a real
+        # store there is outside the mask, so the range must not catch it.
+        funcs = stack_analysis.parse_functions(
+            _image_with_irq_callee(
+                "post_mask_writer", _mask_writer("post_mask_writer", offset=0x24)
+            )
+        )
+        failures, _report = stack_analysis.collect_irq_soundness(funcs)
+        self.assertEqual(failures, [])
+
+    def test_mask_store_pattern_with_no_resolved_store_fails(self) -> None:
+        # Drop the only mask store: the resolver must not pass vacuously.
+        text = FIRMWARE_SHAPED.replace(
+            "\t708: 5218  \tstr\tr0, [r3, #0x20]",
+            "\t708: 2100  \tmovs\tr0, #0x0",
+        )
+        self.assertNotIn("str\tr0, [r3, #0x20]", text)
+        funcs = stack_analysis.parse_functions(text)
+        failures, _report = stack_analysis.collect_irq_soundness(funcs)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("IRQ soundness (b)", failures[0])
+        self.assertIn("0x800640..0x800643", failures[0])
+        self.assertIn("vacuously", failures[0])
+
+    def test_irq_enable_reachable_fails(self) -> None:
+        funcs = stack_analysis.parse_functions(
+            _image_with_irq_callee("tlsr8266_hal::mcu::irq_i::irq_enable")
+        )
+        failures, _report = stack_analysis.collect_irq_soundness(funcs)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("IRQ soundness (c)", failures[0])
+        self.assertIn("tlsr8266_hal::mcu::irq_i::irq_enable", failures[0])
+
+    def test_missing_irq_enable_symbol_fails(self) -> None:
+        # The 61fb663 images are in exactly this state: irq_enable is inlined,
+        # so there is no symbol to check. Wiring this into the gate is why
+        # irq_enable must become #[inline(never)].
+        text = FIRMWARE_SHAPED.replace(IRQ_ENABLE_BLOCK + "\n", "")
+        self.assertNotIn(IRQ_ENABLE_BLOCK, text)
+        funcs = stack_analysis.parse_functions(text)
+        failures, _report = stack_analysis.collect_irq_soundness(funcs)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("IRQ soundness (c)", failures[0])
+        self.assertIn("is absent from the image", failures[0])
+        self.assertIn("#[inline(never)]", failures[0])
+
+    def test_irq_soundness_prerequisite_edges_change_reachability(self) -> None:
+        # The reachable set is the final graph: before the indirect edges the
+        # waker is unreachable, after them it is. The checks must see the same
+        # graph the depth walk does.
+        funcs = _parse()
+        before = stack_analysis.reachable_from(funcs, "irq_handler")
+        stack_analysis.apply_indirect_edges(funcs)
+        after = stack_analysis.reachable_from(funcs, "irq_handler")
+        self.assertGreater(len(after), len(before))
+        self.assertIn("embassy_executor::raw::waker::wake", after)
+
+
+class TestExecutorOverhead(unittest.TestCase):
+    def test_real_shapes_are_matched(self) -> None:
+        funcs = _parse()
+        # main_entrypoint (40 B) + the monomorphised Executor::run (8 B).
+        self.assertEqual(stack_analysis.executor_overhead(funcs), 48)
+
+    def test_obsolete_substring_shapes_are_not_matched(self) -> None:
+        funcs = {
+            "some::module::Executor::run_helper": stack_analysis.Func(0x10, frame=64),
+            "embassy_executor::raw::Executor::poll": stack_analysis.Func(0x20, frame=32),
+        }
+        with self.assertRaises(stack_analysis.StackModelError) as ctx:
+            stack_analysis.executor_overhead(funcs)
+        self.assertIn("neither main_entrypoint", str(ctx.exception))
+
+    def test_no_match_fails_closed(self) -> None:
+        funcs = {"unrelated": stack_analysis.Func(0x10, frame=8)}
+        with self.assertRaises(stack_analysis.StackModelError):
+            stack_analysis.executor_overhead(funcs)
+
+    def test_main_entrypoint_alone_is_enough(self) -> None:
+        funcs = {"main_entrypoint": stack_analysis.Func(0x10, frame=40)}
+        self.assertEqual(stack_analysis.executor_overhead(funcs), 40)
+
+
+class TestIrqSizeCheck(unittest.TestCase):
+    """Cross-image sizing: one exact equality for overflow and waste."""
+
+    def _write(self, tmp: Path, *images: tuple[str, int, int]) -> list[str]:
+        paths: list[str] = []
+        for image, irq_max, irq_margin in images:
+            path = tmp / f"stack-baseline-{image}.json"
+            path.write_text(
+                json.dumps({"irq_max": irq_max, "irq_margin": irq_margin}),
+                encoding="utf-8",
+            )
+            paths.append(str(path))
+        return paths
+
+    def _run(self, paths: list[str]) -> tuple[int, str]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = stack_analysis.main(["--irq-size-check", *paths])
+        return code, buf.getvalue()
+
+    def test_rounded_worst_case_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._write(
+                Path(tmp),
+                ("default", 1400, 136),
+                ("rtt", 1500, 36),
+                ("fixture", 1200, 336),
+            )
+            code, out = self._run(paths)
+        self.assertEqual(code, 0, out)
+        self.assertIn(
+            "default: irq_max 1400 B + margin 136 B = IRQ_STK_SIZE 0x600 (1536 B)",
+            out,
+        )
+        self.assertIn("PASS: IRQ_STK_SIZE 0x600 (1536 B)", out)
+
+    def test_overflowing_stack_reports_the_required_value(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._write(
+                Path(tmp), ("default", 1400, -120), ("rtt", 1400, -120)
+            )
+            code, out = self._run(paths)
+        self.assertEqual(code, 1, out)
+        self.assertIn("IRQ_STK_SIZE 0x500 (1280 B) is not the rounded worst case", out)
+        self.assertIn(
+            "IRQ_STK_SIZE must be 0x600 (worst case 1400 B in default)", out
+        )
+
+    def test_oversized_stack_reports_the_required_value(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._write(
+                Path(tmp), ("default", 1400, 648), ("rtt", 1400, 648)
+            )
+            code, out = self._run(paths)
+        self.assertEqual(code, 1, out)
+        self.assertIn(
+            "IRQ_STK_SIZE must be 0x600 (worst case 1400 B in default)", out
+        )
+
+    def test_unequal_sizes_report_the_worst_image(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._write(
+                Path(tmp), ("default", 1400, 136), ("rtt", 1600, 192)
+            )
+            code, out = self._run(paths)
+        self.assertEqual(code, 1, out)
+        self.assertIn(
+            "IRQ_STK_SIZE must be 0x700 (worst case 1600 B in rtt)", out
+        )
+
+    def test_invalid_baseline_fails_clearly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "stack-baseline-broken.json"
+            path.write_text(json.dumps({"irq_max": 1400}), encoding="utf-8")
+            code, out = self._run([str(path)])
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAIL: baseline", out)
+        self.assertIn("has no integer irq_margin", out)
+
+    def test_zero_baseline_fails_instead_of_passing_vacuously(self) -> None:
+        # 0 + 0 already satisfies the equality (round_up(0) == 0), so the floor
+        # is what stops an empty or truncated baseline from printing PASS.
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._write(Path(tmp), ("default", 0, 0))
+            code, out = self._run(paths)
+        self.assertEqual(code, 1, out)
+        self.assertIn("has irq_max 0 B (must be positive)", out)
+        self.assertNotIn("PASS", out)
+
+    def test_non_positive_derived_size_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._write(Path(tmp), ("default", 1400, -1500))
+            code, out = self._run(paths)
+        self.assertEqual(code, 1, out)
+        self.assertIn("derives IRQ_STK_SIZE -100 B", out)
+        self.assertNotIn("PASS", out)
+
+    def test_unreadable_baseline_fails_clearly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = str(Path(tmp) / "stack-baseline-gone.json")
+            code, out = self._run([missing])
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"FAIL: cannot read baseline {missing}", out)
+
+    def test_image_name_is_derived_from_the_filename(self) -> None:
+        self.assertEqual(
+            stack_analysis.baseline_image_name(
+                "_build/stack-baseline-default.json"
+            ),
+            "default",
+        )
+        self.assertEqual(
+            stack_analysis.baseline_image_name("baseline_rtt.json"),
+            "baseline_rtt",
+        )
+
+    def test_round_up_uses_the_0x100_quantum(self) -> None:
+        self.assertEqual(stack_analysis.round_up(1484), 1536)
+        self.assertEqual(stack_analysis.round_up(1536), 1536)
+        self.assertEqual(stack_analysis.round_up(1537), 1792)
+        self.assertEqual(stack_analysis.round_up(0), 0)
+
+
 class TestMain(unittest.TestCase):
     def test_legacy_pass_reports_resolved_edges_and_margins(self) -> None:
         code, out = _run_main(
@@ -1450,24 +2027,134 @@ class TestMain(unittest.TestCase):
         self.assertIn("matches no parsed function", out)
         self.assertNotIn("RAM GATE", out)
 
-    def test_margin_below_minimum_still_fails(self) -> None:
+    def test_irq_stack_overflow_fails_the_gate(self) -> None:
+        syms = dict(SYMS, IRQ_STK_SIZE=0x100)
         code, out = _run_main(
-            FIRMWARE_SHAPED, ["--elf", "synthetic.elf", "--top", "0",
-                              "--min-margin", "4000", "--legacy"]
+            FIRMWARE_SHAPED,
+            ["--elf", "synthetic.elf", "--top", "0", "--legacy"],
+            syms=syms,
         )
         self.assertEqual(code, 1, out)
-        self.assertIn("FAIL: main stack margin below minimum", out)
+        self.assertIn("FAIL: IRQ stack overflow", out)
+        self.assertIn("worst case 460 B exceeds IRQ_STK_SIZE 256 B", out)
+
+    def test_main_stack_that_does_not_fit_fails_the_gate(self) -> None:
+        syms = dict(SYMS, _end_bss_=SYMS["__RAM_START_ADDR"] + 16384 - 256)
+        code, out = _run_main(
+            FIRMWARE_SHAPED,
+            ["--elf", "synthetic.elf", "--top", "0", "--legacy"],
+            syms=syms,
+        )
+        self.assertEqual(code, 1, out)
+        self.assertIn(
+            "FAIL: main stack needs 432 B but only 256 B is free above _end_bss_",
+            out,
+        )
+
+    def test_no_margin_is_required_beyond_the_fit_checks(self) -> None:
+        # A stack that fits exactly passes: there is no minimum margin.
+        syms = dict(SYMS, IRQ_STK_SIZE=460,
+                    _end_bss_=SYMS["__RAM_START_ADDR"] + 16384 - 432)
+        code, out = _run_main(
+            FIRMWARE_SHAPED,
+            ["--elf", "synthetic.elf", "--top", "0", "--legacy"],
+            syms=syms,
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("= margin 0 B", out)
+        self.assertNotIn("required margin", out)
+
+    def test_unknown_direct_target_fails_the_gate(self) -> None:
+        text = FIRMWARE_SHAPED + "\n" + _fn(
+            "ghost_caller", 8, (("ghost_callee", False),)
+        )
+        code, out = _run_main(text, ["--elf", "synthetic.elf", "--top", "3"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("ghost_caller", out)
+        self.assertIn("0x00000004", out)
+        self.assertIn("ghost_callee", out)
+        # Fail closed before any depth number is reported as trustworthy.
+        self.assertNotIn("RAM GATE", out)
+
+    def test_dynamic_sp_write_fails_the_gate(self) -> None:
+        text = FIRMWARE_SHAPED + "\n" + _text(
+            "00002000 <computed_sp>:",
+            "\t2000: 6580  \tpush\t{r7, lr}",
+            "\t2002: 0685  \tmov\tsp, r0",
+            "\t2004: 6d80  \tpop\t{r7, pc}",
+        )
+        code, out = _run_main(text, ["--elf", "synthetic.elf", "--top", "3"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("computed_sp", out)
+        self.assertIn("0x00002002", out)
+        self.assertIn("writes sp", out)
+        self.assertNotIn("RAM GATE", out)
+
+    def test_undecoded_word_fails_the_gate(self) -> None:
+        text = FIRMWARE_SHAPED + "\n" + _text(
+            "00002000 <hidden_instruction>:",
+            "\t2000: 6580  \tpush\t{r7, lr}",
+            "\t2002: 88 00  \t.short\t0x0088",
+            "\t2004: 6d80  \tpop\t{r7, pc}",
+        )
+        code, out = _run_main(text, ["--elf", "synthetic.elf", "--top", "3"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("hidden_instruction", out)
+        self.assertIn("0x00002002", out)
+        self.assertIn("not decoded", out)
+        self.assertNotIn("RAM GATE", out)
+
+    def test_irq_soundness_counts_and_executor_overhead_are_printed(self) -> None:
+        code, out = _run_main(
+            FIRMWARE_SHAPED, ["--elf", "synthetic.elf", "--top", "3", "--legacy"]
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn(
+            "executor overhead (main_entrypoint + Executor::run): 48 B", out
+        )
+        self.assertIn("(a) main-context code: matches 1/1/1, reachable 0", out)
+        self.assertIn(
+            "(b) reg_irq_mask stores: resolved 1 of 1 literal-pool stores, "
+            "reachable 0",
+            out,
+        )
+        self.assertIn("(c) irq_enable: matches 1, reachable 0", out)
+
+    def test_reachable_main_context_code_fails_the_gate(self) -> None:
+        text = _image_with_irq_callee("main_entrypoint")
+        code, out = _run_main(text, ["--elf", "synthetic.elf", "--top", "3"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAIL: IRQ soundness (a)", out)
+        self.assertNotIn("RAM GATE", out)
+
+    def test_irq_reachable_mask_store_fails_the_gate(self) -> None:
+        text = _image_with_irq_callee(
+            "lamp_boot_writer", _mask_writer("lamp_boot_writer")
+        )
+        code, out = _run_main(text, ["--elf", "synthetic.elf", "--top", "3"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAIL: IRQ soundness (b)", out)
+        self.assertIn("writes reg_irq_mask", out)
+        self.assertNotIn("RAM GATE", out)
+
+    def test_irq_reachable_irq_enable_fails_the_gate(self) -> None:
+        text = _image_with_irq_callee("tlsr8266_hal::mcu::irq_i::irq_enable")
+        code, out = _run_main(text, ["--elf", "synthetic.elf", "--top", "3"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAIL: IRQ soundness (c)", out)
+        self.assertNotIn("RAM GATE", out)
 
     def test_parse_args_accepts_explicit_modes_and_defaults_to_strict(self) -> None:
         args = stack_analysis.parse_args(
-            ["--elf", "x.elf", "--top", "7", "--min-margin", "512",
+            ["--elf", "x.elf", "--top", "7",
              "--exclude-panic", "--strict", "--baseline-json", "base.json",
              "--compare-baseline", "snapshot.json"]
         )
         self.assertEqual(
-            (args.elf, args.top, args.min_margin, args.exclude_panic),
-            ("x.elf", 7, 512, True),
+            (args.elf, args.top, args.exclude_panic),
+            ("x.elf", 7, True),
         )
+        self.assertIsNone(args.irq_size_check)
         self.assertTrue(args.strict)
         self.assertFalse(args.legacy)
         self.assertEqual(args.baseline_json, "base.json")
@@ -1481,6 +2168,15 @@ class TestMain(unittest.TestCase):
         legacy_args = stack_analysis.parse_args(["--legacy"])
         self.assertFalse(legacy_args.strict)
         self.assertTrue(legacy_args.legacy)
+
+        sizing_args = stack_analysis.parse_args(
+            ["--irq-size-check", "stack-baseline-default.json",
+             "stack-baseline-rtt.json"]
+        )
+        self.assertEqual(
+            sizing_args.irq_size_check,
+            ["stack-baseline-default.json", "stack-baseline-rtt.json"],
+        )
 
         with self.assertRaises(SystemExit):
             stack_analysis.parse_args(["--strict", "--legacy"])

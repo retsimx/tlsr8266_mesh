@@ -95,21 +95,14 @@ fn handle_system_interrupts() {
 /// Delegates one `SYSTEM_TIMER` interrupt to the BLE state machine, which lives
 /// in the radio link layer and dispatches into the platform's mesh runtime.
 ///
-/// # Why this stays here, out of line
+/// # Why this stays out of line
 ///
-/// Two reasons, both about the IRQ stack gate:
-///
-/// * `handle_system_interrupts` keeps **one** frame shared by every interrupt
-///   branch, but only the timer branch runs the BLE state machine. Inlining
-///   `handle_ble_system_timer_irq` (and, through it, the whole connection state
-///   machine) into that frame charges its locals to a branch the gate's maximum
-///   does not otherwise walk; out of line they land on the only branch that uses
-///   them.
-/// * `sdk/stack_analysis.py` resolves IRQ call edges by the symbol names in the
-///   disassembly. The platform's generic service symbol is long enough that the
-///   disassembler truncates the edge, which would silently drop the whole
-///   subtree from the measured chain; this shim's short product-local symbol is
-///   what keeps the chain measurable.
+/// It is about the IRQ stack gate: `handle_system_interrupts` keeps **one**
+/// frame shared by every interrupt branch, but only the timer branch runs the
+/// BLE state machine. Inlining `handle_ble_system_timer_irq` (and, through it,
+/// the whole connection state machine) into that frame charges its locals to a
+/// branch the gate's maximum does not otherwise walk; out of line they land on
+/// the only branch that uses them.
 ///
 /// Only the stack layout changes: the same handler runs, in the same order, for
 /// the same interrupt source.

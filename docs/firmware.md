@@ -314,7 +314,17 @@ sudo apt-get install -y cmake ninja-build clang lld
    gates. Set `LLVM_OBJDUMP`/`LLVM_NM` if those tools are not on `PATH` (CI does).
    The stack gate **fails closed**: a disassembler that does not understand
    `--mattr=+tc32` would mis-decode every frame, so any such warning aborts the
-   check instead of reporting a false margin.
+   check instead of reporting a false result.
+
+   There is no fixed margin. `make stack-check` fails on call cycles, an
+   unresolved or invalid direct call edge (including a `+0x` target in another
+   function or a cross-function conditional branch), an `sp` write outside
+   `push`/`pop`/`add`/`sub sp, #imm` (outside `__reset`), an undecoded word
+   outside the `__start`/`__reset`/`__irq` stubs, an IRQ soundness violation, a
+   main stack that does not fit free SRAM, or an IRQ maximum above
+   `IRQ_STK_SIZE`. `make stack-size-check` (not part of `make check`) then fails
+   unless all three gated baselines carry the same `IRQ_STK_SIZE` and it equals
+   the rounded worst case, `round_up(max irq_max, 0x100)`.
 
    The driver also **probes `llc`** at startup: an older or stock `llc` accepts
    `-mattr=+tc32` with a warning and would emit an unscrambled, unbootable

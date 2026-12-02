@@ -68,10 +68,9 @@ fn handle_system_interrupts() {
 
 /// Delegates one `SYSTEM_TIMER` interrupt to the BLE state machine.
 ///
-/// Out of line for the same two reasons the lamp's composition root keeps its
-/// shim: the connection state machine's frame lands on the only branch that
-/// uses it, and this short product-local symbol keeps the stack gate's IRQ call
-/// edge measurable.
+/// Out of line for the same reason the lamp's composition root keeps its shim:
+/// the connection state machine's frame lands on the only branch that uses it,
+/// not on the one frame every interrupt branch shares.
 #[inline(never)]
 fn handle_system_timer_irq() {
     tlsr8266_radio::irq::handle_ble_system_timer_irq::<FixturePlatformRadio>();

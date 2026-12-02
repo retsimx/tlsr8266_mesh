@@ -188,7 +188,37 @@ peak = top - min(dirty) if dirty else 0
 print(f"watermark 0x{top - peak:08x}  peak stack {peak} B  headroom {top - base - peak} B")' "$END_BSS"
 ```
 
-The read covers `_end_bss_..0x80c000` and does not stop the core; the span must stay inside the `0x808000..0x80bfff` SWire window. The static gate (`make stack-check`) reports a conservative worst-case call chain, so the live watermark is normally well below it — on the bench, 1148 B live against a 1656 B static worst case. Treat that as an observation, not a guarantee.
+The read covers `_end_bss_..0x80c000` and does not stop the core; the span must stay inside the `0x808000..0x80bfff` SWire window. The main static bound is the gate's conservative worst-case chain: **1920 B** on the default image against 2492 B of free main SRAM, and **1928 B** on the RTT image against 2180 B. The live mark is normally well below it, so treat it as an observation, not a guarantee.
+
+`irq_stk` is zeroed by `startup_init`'s `.bss` clear and grows down from `irq_stk + IRQ_STK_SIZE`, so the deepest non-zero word is the IRQ high-water. The address and size come from the ELF:
+
+```bash
+ELF=_build/lightblemesh
+NM=${LLVM_NM:-llvm-nm}
+IRQ_ADDR=0x$($NM "$ELF" | awk '$3=="irq_stk"{print $1}')
+IRQ_SIZE=0x$($NM "$ELF" | awk '$3=="IRQ_STK_SIZE"{print $1}')
+probe-tlsr read "$IRQ_ADDR" $((IRQ_SIZE)) --json |
+  python3 -c 'import json, sys
+d = bytes.fromhex(json.load(sys.stdin)["data_hex"])
+base, top = int(sys.argv[1], 16), int(sys.argv[1], 16) + int(sys.argv[2], 16)
+words = [int.from_bytes(d[i:i+4], "little") for i in range(0, len(d), 4)]
+dirty = [base + 4 * i for i, w in enumerate(words) if w != 0]
+high = top - min(dirty) if dirty else 0
+print(f"IRQ high-water {high} B  headroom {top - base - high} B")' "$IRQ_ADDR" "$IRQ_SIZE"
+```
+
+`irq_stk` is in `.bss`, so the span stays inside the SWire window. A pushed zero word at the bottom can read low by its run of zeros, so the result is an observation, not a bound. The static IRQ bound is **1564 B** (RTT, the worst of the default, RTT and fixture images) against `IRQ_STK_SIZE` **1792 B**.
+
+**Read after an IRQ-heavy phase, with no reset since.** Both marks record the deepest use since the last reset, so a read taken after the HIL suite sees only idle advertising. Run the IRQ-heavy phase first (for example the provisioning and lamp commands in the issue verification), then read both stacks with no reset in between. Any SWire reset, `--reset` flag, reflash, OTA, factory reset, watchdog or panic reboot, or power cycle invalidates the read and it must be rerun from the boot. "Since boot" means since the last reset.
+
+**Measured on the 12 MHz board** (`flashhostpi4b`, default `base` image, version 3543), after the provisioning and bridged lamp phase, with no reset, reflash, OTA, watchdog/panic reboot or power cycle between the `base` flash and the reads:
+
+| Mark | Observed | Static bound (default image) |
+|---|---|---|
+| IRQ high-water | **848 B** — top `irq_stk + 0x700 = 0x80995c`, lowest non-zero word `0x80960c` | 1556 B in the 1792 B `irq_stk` |
+| Main watermark | **984 B** — `0x80c000 - 0x80bc28` | 1920 B of 2492 B free main SRAM |
+
+Both are observations of one boot's phase, not guarantees. The 16 MHz repeat of the same phase and read is still outstanding; this table records the 12 MHz board only.
 
 ### NVM Backup and Restore
 

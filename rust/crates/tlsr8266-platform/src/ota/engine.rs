@@ -85,7 +85,11 @@ pub enum ChunkOutcome {
 /// product indication) is deliberately kept *outside* this type: callers take
 /// the lock just long enough to move these values in or out.
 struct OtaRuntimeState {
-    /// Index of the last OTA packet accepted in the current transfer.
+    /// The *engine accepted index*: the last OTA packet index accepted in the
+    /// current transfer, as consulted by the decision table.
+    ///
+    /// Not the mesh monotonicity cursor: that is [`LAST_INDEX`], owned by the
+    /// mesh adapter and reset by the finish funnel.
     ota_rcv_last_idx: u16,
     /// Number of frames currently staged in the shared packet window.
     staged_count: usize,
@@ -93,6 +97,13 @@ struct OtaRuntimeState {
     finished_time: u32,
     /// Remaining `PKT_TERMINATE` notifications before the reboot is allowed.
     terminate_cnt: u8,
+    /// Run total of failed verified writes (one per failed attempt).
+    ///
+    /// A diagnostics counter for the main-loop reporter, so session start must
+    /// not clear it.
+    verify_failures: u32,
+    /// Run total of device-side write retries (one per attempt after the first).
+    write_retries: u32,
 }
 
 impl OtaRuntimeState {
@@ -103,9 +114,22 @@ impl OtaRuntimeState {
             staged_count: 0,
             finished_time: 0,
             terminate_cnt: 0,
+            verify_failures: 0,
+            write_retries: 0,
         }
     }
 }
+
+/// Attempts at one chunk's verified write: the first plus two retries.
+///
+/// The GATT data path is write-without-response, so the peer has no way to
+/// retransmit a chunk the device failed to store; the device retries itself.
+/// Every attempt rewrites the same address because
+/// [`storage::save_chunk_verified`] advances the cursor only on a verified
+/// write. A rewrite cannot repair a NOR bit that was wrongly cleared, so this
+/// only recovers transient faults: a program that did not land or a read-back
+/// glitch. Anything persistent exhausts the attempts and ends the session.
+const MAX_WRITE_ATTEMPTS: u8 = 3;
 
 /// Sole owner of the OTA runtime scalars.
 static OTA_STATE: CriticalSectionMutex<OtaRuntimeState> =
@@ -130,7 +154,12 @@ static TERMINATION_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Remaining OTA supervision timeout, in seconds.
 static TIMEOUT_SECONDS: AtomicU16 = AtomicU16::new(RF_SLAVE_OTA_TIMEOUT_DEFAULT_SECONDS);
 
-/// Highest index accepted by the mesh OTA command path.
+/// The *mesh monotonicity cursor*: highest index accepted by the mesh OTA
+/// command path.
+///
+/// Owned by the mesh adapter, which publishes it before the engine runs, and
+/// reset by [`finish_session`]. It is distinct from the engine accepted index
+/// (`OtaRuntimeState::ota_rcv_last_idx`).
 static LAST_INDEX: AtomicU16 = AtomicU16::new(u16::MAX);
 
 /// Stamp of the last `TMR0` interrupt at which the mesh timeout was decremented.
@@ -202,6 +231,16 @@ fn accepted_index() -> u16 {
     OTA_STATE.lock().ota_rcv_last_idx
 }
 
+/// Failed verified writes since boot (one per failed attempt).
+pub fn verify_failure_count() -> u32 {
+    OTA_STATE.lock().verify_failures
+}
+
+/// Device-side write retries since boot (one per attempt after the first).
+pub fn write_retry_count() -> u32 {
+    OTA_STATE.lock().write_retries
+}
+
 /// Publish the staged-frame count (the GATT adapter owns the increment).
 pub(crate) fn set_staged_slot_count(count: usize) {
     OTA_STATE.lock().staged_count = count;
@@ -258,6 +297,30 @@ pub fn reset_for_test() {
 
 // --- chunk processing --------------------------------------------------------------
 
+/// Write one chunk, retrying the same address up to [`MAX_WRITE_ATTEMPTS`].
+///
+/// Publishes the accepted index only after a verified write; the cursor moves
+/// inside [`storage::save_chunk_verified`] under the same condition. Returns
+/// `Error` once every attempt failed. The counters are short scalar moves under
+/// `OTA_STATE`; the flash work itself runs with no guard held.
+fn write_chunk_with_retry(payload: &[u8], cur_idx: u16) -> OtaState {
+    for attempt in 0..MAX_WRITE_ATTEMPTS {
+        if attempt != 0 {
+            let mut state = OTA_STATE.lock();
+            state.write_retries = state.write_retries.wrapping_add(1);
+        }
+
+        if storage::save_chunk_verified(payload) == OtaState::Continue {
+            set_accepted_index(cur_idx);
+            return OtaState::Continue;
+        }
+
+        let mut state = OTA_STATE.lock();
+        state.verify_failures = state.verify_failures.wrapping_add(1);
+    }
+    OtaState::Error
+}
+
 /// Decide and execute what one decoded chunk means.
 ///
 /// The transport adapter has already applied its own frame bounds and CRC policy
@@ -267,11 +330,16 @@ pub fn reset_for_test() {
 ///
 /// The deployed cursor-reset asymmetries are preserved verbatim:
 ///
-/// * a failed flash verification leaves the write cursor alone, so a retransmit
-///   rewrites the same address;
+/// * a failed flash verification is retried on the device up to
+///   [`MAX_WRITE_ATTEMPTS`] times against the same address; only exhaustion
+///   finishes the session as `Error`;
 /// * the size-bound overrun on the `last + 1` path leaves it alone too;
 /// * a gap, index 0 on a non-empty cursor, a bad final header, a malformed frame
 ///   and a bad CRC all zero it.
+///
+/// The supervision timeout is refreshed exactly once, at the top of this call.
+/// The write retries run inside that one call and are bounded, so they cannot
+/// extend the 30 s window.
 pub fn process_chunk<P: Product>(transport: OtaTransport, chunk: OtaChunk<'_>) -> ChunkOutcome {
     let packet_len = transport.packet_len();
     let n_data_len = if chunk.final_chunk {
@@ -296,11 +364,9 @@ pub fn process_chunk<P: Product>(transport: OtaTransport, chunk: OtaChunk<'_>) -
         flash.max_image_bytes,
     ) {
         OtaChunkDecision::WriteFirstChunk | OtaChunkDecision::WriteNextChunk => {
-            // Blocking flash work: no OTA_STATE guard is held here, and the
-            // verified write advances the cursor only when the read-back matched.
-            let flag = storage::save_chunk_verified(chunk.payload);
-            set_accepted_index(cur_idx);
-            flag
+            // Blocking flash work: no OTA_STATE guard is held across it. The
+            // accepted index moves only for a verified chunk.
+            write_chunk_with_retry(chunk.payload, cur_idx)
         }
         OtaChunkDecision::VerifyFinalHeader { expected_index } => {
             match storage::read_staged_bin_size() {
@@ -642,6 +708,12 @@ pub fn set_last_index_for_test(index: u16) {
     LAST_INDEX.store(index, Ordering::Relaxed);
 }
 
+/// Reads the engine accepted index (`ota_rcv_last_idx`) back.
+#[cfg(not(target_os = "none"))]
+pub fn accepted_index_for_test() -> u16 {
+    accepted_index()
+}
+
 // --- mesh session helpers used by the adapters -------------------------------------
 
 /// Start a mesh OTA session: clear the previous session's monotonicity cursor.
@@ -650,10 +722,22 @@ pub(crate) fn begin_mesh_session() {
     LAST_INDEX.store(u16::MAX, Ordering::Relaxed);
 }
 
-/// Mark a GATT session as running and clear the previous monotonicity cursor.
+/// Mark a GATT session as running and put every per-session cursor back to its
+/// boot value before the first frame is processed.
+///
+/// That is the write cursor (`0`), the engine accepted index (`0xffff`) and the
+/// mesh monotonicity cursor ([`LAST_INDEX`], `u16::MAX`). A session that ended
+/// without a reboot would otherwise leave a non-zero write cursor behind, which
+/// makes the next session's first chunk land at the wrong address. In
+/// production an `Error` always reboots, so this only makes the session start
+/// self-contained (and host-testable). The diagnostic counters are run totals
+/// and are deliberately left alone. Mesh and UART session starts are unchanged.
 pub(crate) fn begin_gatt_session() {
     IN_PROGRESS.set(true);
     LAST_INDEX.store(u16::MAX, Ordering::Relaxed);
+    set_current_flash_address(0);
+    // Short scalar move; no flash work happens under this guard.
+    OTA_STATE.lock().ota_rcv_last_idx = 0xffff;
 }
 
 /// Read the mesh monotonicity cursor.
@@ -1127,6 +1211,339 @@ mod tests {
         assert_eq!(current_flash_address_for_test(), 16);
 
         window::end_ota();
+        reset();
+    }
+
+    /// One well-formed 20-byte bridge frame: index, 16 payload bytes, CRC-16 over
+    /// the first 18 bytes.
+    fn gatt_bridge_frame(index: u16, fill: u8) -> [u8; 20] {
+        let mut frame = [fill; 20];
+        frame[0..2].copy_from_slice(&index.to_le_bytes());
+        let crc = crc16(&frame[0..18]).to_le_bytes();
+        frame[18..20].copy_from_slice(&crc);
+        frame
+    }
+
+    /// Feed one 16-byte GATT chunk straight to the engine.
+    fn gatt_chunk(index: u32, payload: &[u8; 16]) -> ChunkOutcome {
+        process_chunk::<TestProduct>(
+            OtaTransport::Gatt,
+            OtaChunk {
+                index,
+                payload,
+                final_chunk: false,
+            },
+        )
+    }
+
+    fn staged_bytes(offset: u32) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        FakeFlash::read_slice(STAGING + offset, &mut out);
+        out
+    }
+
+    /// Issue #142 defects 1 and 2: a single dropped program used to finish the
+    /// session as `Error`, publish the accepted index for the unverified chunk
+    /// and discard every later frame. Two failed attempts now recover on the
+    /// device, through the real GATT path.
+    #[test]
+    fn two_failed_attempts_then_success_keeps_the_session_alive() {
+        use crate::ota::gatt;
+
+        reset();
+        let _ = crate::ota::test_product::take_events();
+        crate::mesh::security::set_paired_login(true);
+
+        gatt::on_write::<TestProduct>(23, &gatt_bridge_frame(0, 0xA5));
+        FakeFlash::drop_next_writes(2);
+        gatt::drain_staged_slots::<TestProduct>();
+
+        assert_eq!(finish_status(), OtaState::Continue);
+        assert_eq!(staged_bytes(0), [0xA5; 16], "the retry lands the bytes");
+        assert_eq!(current_flash_address_for_test(), 16);
+        assert_eq!(accepted_index_for_test(), 0);
+        assert_eq!(verify_failure_count(), 2);
+        assert_eq!(write_retry_count(), 2);
+
+        // The session is still alive: the next frame is staged and written.
+        gatt::on_write::<TestProduct>(23, &gatt_bridge_frame(1, 0x5A));
+        gatt::drain_staged_slots::<TestProduct>();
+        assert_eq!(staged_bytes(16), [0x5A; 16]);
+        assert_eq!(current_flash_address_for_test(), 32);
+        assert_eq!(accepted_index_for_test(), 1);
+        assert!(
+            !crate::ota::test_product::take_events()
+                .iter()
+                .any(|e| matches!(e, PlatformEvent::OtaFailed)),
+            "recovered retries must not report a failure"
+        );
+
+        crate::mesh::security::set_paired_login(false);
+        reset();
+    }
+
+    /// Three consecutive failures exhaust the attempts: the accepted index is
+    /// never published for the chunk that did not verify, the cursor stays, the
+    /// session finishes `Error`, and the product hears the failure.
+    #[test]
+    fn exhausted_attempts_finish_error_without_publishing_the_index() {
+        reset();
+        let _ = crate::ota::test_product::take_events();
+
+        assert_eq!(gatt_chunk(0, &[0xA5; 16]), ChunkOutcome::Continue);
+        assert_eq!(accepted_index_for_test(), 0);
+        assert_eq!(current_flash_address_for_test(), 16);
+
+        // Bit 0 of the first byte is set, so the injected stuck-bit corruption
+        // can never be repaired by rewriting (NOR writes only clear bits).
+        FakeFlash::fail_verify_next_write();
+        assert_eq!(
+            gatt_chunk(1, &[0x5B; 16]),
+            ChunkOutcome::Finished(OtaState::Error)
+        );
+
+        assert_eq!(accepted_index_for_test(), 0, "no index for a failed chunk");
+        assert_eq!(current_flash_address_for_test(), 16);
+        assert_eq!(verify_failure_count(), 3);
+        assert_eq!(write_retry_count(), 2);
+        assert_eq!(finish_status(), OtaState::Error);
+
+        finish_and_reboot::<TestProduct>(OtaState::Error);
+        let events = crate::ota::test_product::take_events();
+        assert!(
+            events.iter().any(|e| matches!(e, PlatformEvent::OtaFailed)),
+            "the product must observe the failure event"
+        );
+        assert_eq!(FakeFlash::erase_count(STAGING), 1);
+
+        reset();
+    }
+
+    /// The same exhaustion, driven through the real wiring instead of calling
+    /// the funnel by hand: GATT write -> slot drain -> finish handshake ->
+    /// `finish_and_reboot`. Guards the link between the finish status the
+    /// retry loop produces and the failure funnel the product hears from.
+    #[test]
+    fn exhaustion_through_the_connection_slot_reports_the_failure_and_cleans_staging() {
+        use crate::ota::gatt;
+
+        reset();
+        let _ = crate::ota::test_product::take_events();
+        crate::mesh::security::set_paired_login(true);
+        fake_clock::set_ticks(0);
+
+        // The first byte (0xA5) has bit 0 set, so rewriting can never repair the
+        // injected stuck-bit corruption and all three attempts fail.
+        gatt::on_write::<TestProduct>(23, &gatt_bridge_frame(0, 0xA5));
+        FakeFlash::fail_verify_next_write();
+
+        // The first slot drains the frame and exhausts the attempts; the finish
+        // handshake is still waiting out its deadline.
+        assert!(matches!(
+            poll_connection_slot::<TestProduct>(0),
+            ConnectionPlan::SkipToNextEvent
+        ));
+        assert_eq!(finish_status(), OtaState::Error);
+        assert!(
+            !crate::ota::test_product::take_events()
+                .iter()
+                .any(|e| matches!(e, PlatformEvent::OtaFailed)),
+            "the failure is reported by the funnel, not by the retry loop"
+        );
+
+        // Past the 4 s forced-reboot deadline the funnel runs.
+        fake_clock::set_ticks(4 * CLOCK_SYS_CLOCK_1S as u64 + 1);
+        assert!(matches!(
+            poll_connection_slot::<TestProduct>(0),
+            ConnectionPlan::Disconnect
+        ));
+
+        assert!(
+            crate::ota::test_product::take_events()
+                .iter()
+                .any(|e| matches!(e, PlatformEvent::OtaFailed)),
+            "the product must observe the failure event"
+        );
+        assert!(FakeFlash::erase_count(STAGING) >= 1);
+        assert_eq!(staged_bytes(0), [0xFF; 16], "staging is blank again");
+        assert_eq!(finish_status(), OtaState::Error);
+
+        crate::mesh::security::set_paired_login(false);
+        reset();
+    }
+
+    /// Defect 1 now only after exhaustion: once three attempts failed the
+    /// session is over and the next frame is dropped at the door.
+    #[test]
+    fn frames_after_exhaustion_are_discarded() {
+        use crate::ota::gatt;
+
+        reset();
+        crate::mesh::security::set_paired_login(true);
+
+        gatt::on_write::<TestProduct>(23, &gatt_bridge_frame(0, 0xA5));
+        FakeFlash::drop_next_writes(3);
+        gatt::drain_staged_slots::<TestProduct>();
+
+        assert_eq!(finish_status(), OtaState::Error);
+        assert_eq!(current_flash_address_for_test(), 0);
+        assert_eq!(verify_failure_count(), 3);
+        assert_eq!(write_retry_count(), 2);
+        assert_eq!(accepted_index_for_test(), 0xffff);
+
+        gatt::on_write::<TestProduct>(23, &gatt_bridge_frame(1, 0x5A));
+        assert_eq!(staged_slot_count(), 0);
+        gatt::drain_staged_slots::<TestProduct>();
+        assert_eq!(staged_bytes(16), [0xFF; 16], "never programmed");
+        assert_eq!(current_flash_address_for_test(), 0);
+
+        crate::mesh::security::set_paired_login(false);
+        reset();
+    }
+
+    /// Retries sit inside one `process_chunk` call: they neither extend the
+    /// supervision window nor stop a silent peer from timing out.
+    #[test]
+    fn retries_do_not_extend_the_timeout_and_a_silent_peer_still_expires() {
+        reset();
+        let _ = crate::ota::test_product::take_events();
+        set_in_progress_for_test(true);
+        set_timeout_for_test(5);
+
+        FakeFlash::drop_next_writes(2);
+        assert_eq!(gatt_chunk(0, &[0xA5; 16]), ChunkOutcome::Continue);
+        assert_eq!(
+            timeout_seconds_for_test(),
+            RF_SLAVE_OTA_TIMEOUT_DEFAULT_SECONDS,
+            "one refresh per call, never beyond the default"
+        );
+        assert_eq!(write_retry_count(), 2);
+
+        // The peer goes quiet: the countdown runs from the single refresh.
+        set_timeout_for_test(1);
+        assert!(matches!(
+            poll_connection_slot::<TestProduct>(2 * CLOCK_SYS_CLOCK_1S),
+            ConnectionPlan::Disconnect
+        ));
+        assert_eq!(FakeFlash::erase_count(STAGING), 1);
+        assert!(crate::ota::test_product::take_events()
+            .iter()
+            .any(|e| matches!(e, PlatformEvent::OtaFailed)));
+
+        reset();
+    }
+
+    /// Strictness is unchanged: a repeated index is a rejection that zeroes the
+    /// write cursor and finishes `Error`, not something the retry absorbs.
+    #[test]
+    fn duplicate_index_still_finishes_error_and_zeroes_the_cursor() {
+        reset();
+
+        assert_eq!(gatt_chunk(0, &[0xA5; 16]), ChunkOutcome::Continue);
+        assert_eq!(gatt_chunk(1, &[0x5A; 16]), ChunkOutcome::Continue);
+        assert_eq!(current_flash_address_for_test(), 32);
+
+        assert_eq!(
+            gatt_chunk(1, &[0x5A; 16]),
+            ChunkOutcome::Finished(OtaState::Error)
+        );
+        assert_eq!(current_flash_address_for_test(), 0);
+        assert_eq!(verify_failure_count(), 0);
+        assert_eq!(write_retry_count(), 0);
+
+        reset();
+    }
+
+    /// The counters are run totals: a session boundary must not clear them,
+    /// while the test reset does.
+    #[test]
+    fn counters_survive_a_finished_session_until_reset() {
+        reset();
+
+        FakeFlash::drop_next_writes(1);
+        assert_eq!(gatt_chunk(0, &[0xA5; 16]), ChunkOutcome::Continue);
+        finish_session(OtaState::Error);
+        assert_eq!(verify_failure_count(), 1);
+        assert_eq!(write_retry_count(), 1);
+
+        reset();
+        assert_eq!(verify_failure_count(), 0);
+        assert_eq!(write_retry_count(), 0);
+    }
+
+    /// Session start puts the write cursor, the engine accepted index and the
+    /// mesh monotonicity cursor back to boot values, and leaves the run-total
+    /// counters alone.
+    #[test]
+    fn gatt_session_start_restores_the_boot_cursors_but_not_the_counters() {
+        reset();
+
+        FakeFlash::drop_next_writes(1);
+        assert_eq!(gatt_chunk(0, &[0xA5; 16]), ChunkOutcome::Continue);
+        assert_eq!(gatt_chunk(1, &[0x5A; 16]), ChunkOutcome::Continue);
+        set_last_index_for_test(9);
+        assert_eq!(current_flash_address_for_test(), 32);
+        assert_eq!(accepted_index_for_test(), 1);
+
+        begin_gatt_session();
+
+        assert!(is_gatt_ota_in_progress());
+        assert_eq!(current_flash_address_for_test(), 0, "write cursor");
+        assert_eq!(accepted_index_for_test(), 0xffff, "engine accepted index");
+        assert_eq!(last_index_for_test(), u16::MAX, "mesh monotonicity cursor");
+        assert_eq!(verify_failure_count(), 1, "counters are run totals");
+        assert_eq!(write_retry_count(), 1, "counters are run totals");
+
+        reset();
+    }
+
+    /// A GATT session that ended in `Error` without a reboot leaves a non-zero
+    /// write cursor; the next session must still accept index 0 at staging
+    /// offset 0. Production always reboots after an `Error`, so the test clears
+    /// the finish and in-progress flags by hand to simulate "no reboot".
+    #[test]
+    fn gatt_session_after_error_without_reboot_accepts_index_zero_again() {
+        use crate::ota::gatt;
+
+        reset();
+        crate::mesh::security::set_paired_login(true);
+
+        // One good chunk (cursor 16), then a chunk that exhausts the attempts.
+        gatt::on_write::<TestProduct>(23, &gatt_bridge_frame(0, 0xA4));
+        gatt::drain_staged_slots::<TestProduct>();
+        assert_eq!(current_flash_address_for_test(), 16);
+
+        gatt::on_write::<TestProduct>(23, &gatt_bridge_frame(1, 0x5B));
+        FakeFlash::fail_verify_next_write();
+        gatt::drain_staged_slots::<TestProduct>();
+        assert_eq!(finish_status(), OtaState::Error);
+        assert_eq!(
+            current_flash_address_for_test(),
+            16,
+            "the failed session leaves a non-zero cursor behind"
+        );
+
+        // Simulate "no reboot": the next session has to start by itself. The
+        // boot-time staging erase still has to be modelled, otherwise NOR AND
+        // semantics would fail the verify of chunk 0 over the old bytes.
+        FakeFlash::erase_sector(STAGING);
+        set_finished_flag_for_test(OtaState::Continue);
+        set_in_progress_for_test(false);
+        window::end_ota();
+
+        gatt::on_write::<TestProduct>(23, &gatt_bridge_frame(0, 0xC2));
+        assert!(is_gatt_ota_in_progress());
+        assert_eq!(current_flash_address_for_test(), 0);
+        assert_eq!(accepted_index_for_test(), 0xffff);
+        assert_eq!(last_index_for_test(), u16::MAX);
+
+        gatt::drain_staged_slots::<TestProduct>();
+        assert_eq!(finish_status(), OtaState::Continue);
+        assert_eq!(staged_bytes(0), [0xC2; 16], "index 0 lands at STAGING+0");
+        assert_eq!(current_flash_address_for_test(), 16);
+        assert_eq!(accepted_index_for_test(), 0);
+
+        crate::mesh::security::set_paired_login(false);
         reset();
     }
 }

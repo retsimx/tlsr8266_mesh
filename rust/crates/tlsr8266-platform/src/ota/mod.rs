@@ -4,8 +4,8 @@
 //! # Layout
 //!
 //! * [`fsm`] — pure chunk decision table (`u16` wrap and saturating size bound);
-//! * [`storage`] — staging-area flash reads/writes, verification, dirty-area
-//!   recovery and ready-flag arming;
+//! * [`storage`] — staging-area flash reads/writes, verification, the
+//!   blank-scan that finds dirty staging sectors, and ready-flag arming;
 //! * [`engine`] — the sole owner of runtime state, timeouts, the completion
 //!   funnel and the connection-slot servicing;
 //! * [`gatt`], [`mesh`], [`uart`] — transport adapters that decode their own
@@ -24,8 +24,18 @@
 //! This is a port of the deployed firmware OTA implementation, and every
 //! documented asymmetry is preserved deliberately: the cursor resets on a gap,
 //! on index 0 over a non-empty cursor, on a bad final header, on a malformed
-//! frame and on a bad CRC, but **not** on a failed flash verification or on the
-//! size-bound overrun. See [`engine::process_chunk`].
+//! frame and on a bad CRC, but **not** on the size-bound overrun. A failed
+//! flash verification also leaves the cursor alone, but it no longer ends the
+//! session at once: the device retries the write against the same address, up
+//! to three attempts in total, and only exhausting them finishes `Error`. See
+//! [`engine::process_chunk`].
+//!
+//! # Boot rule
+//!
+//! [`check_ota_area_startup`] consults the ready flag first. An armed flag, or
+//! one that cannot be read, means a staged image may be waiting for the boot
+//! copier, so nothing is erased. Only an unarmed flag runs the full blank-scan
+//! of the staging area and erases the dirty sectors.
 
 pub mod boot;
 pub mod engine;
@@ -51,13 +61,33 @@ use tlsr8266_radio::ConnectionPlan;
 
 use crate::api::Product;
 
-/// Boot-time recovery: erase a staging area left dirty by a reset mid-transfer.
+/// Boot-time recovery: erase staging sectors left dirty, unless an image is
+/// pending copy-out.
 ///
-/// A half-written image must never be copied out, so the area is cleaned before
-/// the ready flag is consulted.
+/// The ready flag decides first. Armed means a complete staged image is waiting
+/// for the boot copier, so nothing is scanned or erased; a flag that cannot be
+/// read is treated the same, because erasing could destroy that image. Only an
+/// unarmed flag runs the full blank-scan, which erases each sector that is not
+/// entirely `0xFF` (and each one that cannot be read), one sector at a time.
+///
+/// Why unarmed boots scan: the boot copier disarms the sentinel with `0x00` and
+/// reboots, so the next boot erases the copied image once; a reset mid-transfer
+/// also leaves the flag unarmed with a half-written image behind.
 pub fn check_ota_area_startup() {
-    if let Ok(false) | Err(()) = storage::is_ota_area_valid() {
-        storage::erase_staging_area();
+    recover_staging(
+        storage::is_ready_flag_armed(),
+        storage::erase_dirty_staging_sectors,
+    );
+}
+
+/// Decide whether the staging area may be cleaned and, if so, clean it.
+///
+/// Split from [`check_ota_area_startup`] so the flag-read-failure rule is
+/// testable without a failing bus. Returns how many sectors `clean` erased.
+fn recover_staging(armed: Result<bool, ()>, clean: impl FnOnce() -> u32) -> u32 {
+    match armed {
+        Ok(false) => clean(),
+        Ok(true) | Err(()) => 0,
     }
 }
 
@@ -77,7 +107,7 @@ mod tests {
     use tlsr8266_hal::mcu::clock::fake_clock;
 
     use super::test_product::TestProduct;
-    use super::{check_ota_area_startup, engine, gatt, mesh, storage};
+    use super::{check_ota_area_startup, engine, gatt, mesh};
     use crate::config::FirmwareIdentity;
 
     include!(concat!(
@@ -110,30 +140,90 @@ mod tests {
         image
     }
 
-    /// A dirty staging area is erased before the ready flag is consulted; a
-    /// clean one is left alone.
+    /// Staging sector size of the deployed layout.
+    const SECTOR: u32 = 0x1000;
+    /// Address of the ready-flag sentinel byte.
+    const READY_FLAG: u32 = 0x3f000;
+
+    fn arm_ready_flag_byte() {
+        FakeFlash::write_slice(READY_FLAG, &[0xa5]);
+    }
+
+    /// A clean unarmed boot performs no erase at all.
     #[test]
-    fn startup_erases_a_dirty_staging_area_but_not_a_clean_one() {
+    fn startup_on_a_clean_unarmed_area_erases_nothing() {
         FakeFlash::reset();
 
         check_ota_area_startup();
-        assert_eq!(
-            FakeFlash::erase_count(STAGING),
-            0,
-            "a clean staging area must not be erased"
-        );
-        assert_eq!(storage::is_ota_area_valid(), Ok(true));
 
-        FakeFlash::write_slice(STAGING, &[0x00]);
-        assert_eq!(storage::is_ota_area_valid(), Ok(false));
+        assert!(FakeFlash::erase_history().is_empty());
+    }
+
+    /// A program beyond the first word is found and only its sector is erased.
+    #[test]
+    fn startup_erases_only_the_dirty_sector_when_unarmed() {
+        FakeFlash::reset();
+        FakeFlash::write_slice(STAGING + 5 * SECTOR + 4, &[0x00]);
 
         check_ota_area_startup();
+
+        assert_eq!(FakeFlash::erase_history(), [STAGING + 5 * SECTOR]);
+        let mut byte = [0u8; 1];
+        FakeFlash::read_slice(STAGING + 5 * SECTOR + 4, &mut byte);
+        assert_eq!(byte[0], 0xff);
+    }
+
+    /// An armed flag means an image is pending copy-out: nothing is touched.
+    #[test]
+    fn startup_with_the_ready_flag_armed_erases_nothing() {
+        FakeFlash::reset();
+        FakeFlash::write_slice(STAGING, &[0x00]);
+        FakeFlash::write_slice(STAGING + 4, &[0x12]);
+        arm_ready_flag_byte();
+
+        check_ota_area_startup();
+
+        assert!(FakeFlash::erase_history().is_empty());
+        let mut byte = [0u8; 1];
+        FakeFlash::read_slice(STAGING, &mut byte);
+        assert_eq!(byte[0], 0x00, "the pending image must survive the boot");
+    }
+
+    /// A flag that cannot be read must not lead to an erase; an unarmed flag
+    /// does; an armed one does not.
+    #[test]
+    fn recovery_decision_follows_the_flag_read() {
         assert_eq!(
-            FakeFlash::erase_count(STAGING),
-            1,
-            "a half-written image is discarded at boot"
+            super::recover_staging(Err(()), || panic!("must not clean")),
+            0
         );
-        assert_eq!(storage::is_ota_area_valid(), Ok(true));
+        assert_eq!(
+            super::recover_staging(Ok(true), || panic!("must not clean")),
+            0
+        );
+        assert_eq!(super::recover_staging(Ok(false), || 7), 7);
+    }
+
+    /// After a completed boot copy the sentinel reads `0x00` and the old image
+    /// is still in staging: the next boot erases exactly the sectors holding it.
+    #[test]
+    fn startup_after_a_boot_copy_erases_only_sectors_that_hold_data() {
+        FakeFlash::reset();
+        // A 6 KiB image spans staging sectors 0 and 1.
+        FakeFlash::write_slice(STAGING, &[0x4b; 0x1800]);
+        FakeFlash::write_slice(READY_FLAG, &[0x00]);
+
+        check_ota_area_startup();
+
+        assert_eq!(FakeFlash::erase_history(), [STAGING, STAGING + SECTOR]);
+        assert_eq!(FakeFlash::erase_count(STAGING + 2 * SECTOR), 0);
+
+        FakeFlash::reset();
+        check_ota_area_startup();
+        assert!(
+            FakeFlash::erase_history().is_empty(),
+            "the boot after the erase finds a clean area"
+        );
     }
 
     /// The same golden image, staged through two transports with different

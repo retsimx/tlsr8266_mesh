@@ -4,6 +4,16 @@
 //! the 8-byte chunk) and gets the accepted index back. The chunk is converted
 //! straight into an [`OtaChunk`]; no `Packet` or `PacketAttData` is fabricated
 //! anywhere on this path.
+//!
+//! Two index cursors are involved and must not be confused. The *mesh
+//! monotonicity cursor* (`LAST_INDEX`) is owned here: [`ota_data`] publishes it
+//! **before** the engine runs, so it already holds a packet's index while that
+//! packet is still being written. The *engine accepted index*
+//! (`ota_rcv_last_idx`) is the engine's own and moves only after a verified
+//! write. The engine's finish funnel resets `LAST_INDEX` to `u16::MAX` on any
+//! finish, so when the three write attempts are exhausted it is back at the
+//! boot value while [`ota_data`] still answers with the packet's own index.
+//! Mesh chunks share the engine's bounded retry; the retry is not mesh-specific.
 
 use mesh_protocol::mesh_types::OtaState;
 
@@ -418,6 +428,59 @@ mod tests {
             "index 0 must be accepted, not filtered as a stale retransmit"
         );
         assert_eq!(engine::finish_status(), OtaState::Continue);
+
+        reset();
+    }
+
+    /// Retry exhaustion on a mesh chunk: the session finishes `Error`, the finish
+    /// funnel returns the monotonicity cursor to its boot value, and the adapter
+    /// still answers with the packet's own index (not the cursor).
+    #[test]
+    fn retry_exhaustion_resets_the_cursor_and_still_returns_the_packet_index() {
+        reset();
+        start();
+
+        // Bit 0 of the first payload byte is set, so a stuck-bit verify failure
+        // cannot be repaired by rewriting.
+        FakeFlash::fail_verify_next_write();
+        assert_eq!(ota_data::<TestProduct>(&params(0, 0x11), false), 0);
+
+        assert_eq!(engine::finish_status(), OtaState::Error);
+        assert_eq!(
+            engine::last_index_for_test(),
+            u16::MAX,
+            "the finish funnel resets the monotonicity cursor"
+        );
+        assert_eq!(
+            engine::accepted_index_for_test(),
+            0xffff,
+            "no engine accepted index for a chunk that never verified"
+        );
+        assert_eq!(engine::verify_failure_count(), 3);
+        assert_eq!(engine::write_retry_count(), 2);
+
+        reset();
+    }
+
+    /// Two dropped programs are absorbed by the shared device-side retry.
+    #[test]
+    fn two_dropped_writes_recover_on_a_mesh_chunk() {
+        reset();
+        start();
+
+        FakeFlash::drop_next_writes(2);
+        assert_eq!(ota_data::<TestProduct>(&params(0, 0x11), false), 0);
+
+        assert_eq!(engine::finish_status(), OtaState::Continue);
+        let mut chunk = [0u8; MESH_CHUNK_BYTES];
+        FakeFlash::read_slice(STAGING, &mut chunk);
+        assert_eq!(chunk, [0x11; MESH_CHUNK_BYTES]);
+        assert_eq!(engine::current_flash_address(), MESH_CHUNK_BYTES as u32);
+        assert_eq!(engine::last_index_for_test(), 0);
+        assert_eq!(engine::accepted_index_for_test(), 0);
+
+        // The transfer carries on with the next index.
+        assert_eq!(ota_data::<TestProduct>(&params(1, 0x22), false), 1);
 
         reset();
     }

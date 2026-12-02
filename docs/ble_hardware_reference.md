@@ -470,7 +470,8 @@ assembler bootstrap that branches to it lives in the HAL's `rt` module
    (`FLASH_MAP.region(RegionKind::OtaStaging).start`, 0x40000) page by page
    (erasing each 4 KiB sector first), clears the ready flag, and latches an MCU
    reboot (`reg_pwdn_ctrl` = `Reboot`). A flash bus stall returns *before* the
-   flag is cleared, so the copy is retried on the next boot.
+   flag is cleared, so the copy is retried on the next boot. The staging-area
+   cleanup that runs later, in the product's boot, is described in §15.7.
 2. **CPU wakeup init** — `cpu_wakeup_init()` loads the 19-entry
    `TBL_CPU_WAKEUP_INIT` table through `load_tbl_cmd_set()`: it releases the
    module resets (`reg_rst0`–`reg_rst2` = 0), enables the peripheral clocks
@@ -1837,6 +1838,32 @@ The version word lives at **image offset 2**, not at `+0x18`: the HAL's `rt` mod
 | 30–0 | Version number | Monotonically increasing build number |
 
 Bit 31 no longer encodes the crystal: one image serves both speeds, so the firmware writes a plain build number with the bit clear. Host tools still mask it (`VERSION_MASK` = `0x7FFF_FFFF`) when comparing versions, so a deployed 16 MHz device whose header has the bit set accepts the universal image without any override. The host tools' `--force` flag bypasses that host-side version number comparison.
+
+### 15.7 Write Retry, Session Start and Boot-Time Staging Cleanup
+
+**Device-side write retry.** The OTA characteristic is write-without-response, so the peer never learns that a chunk failed to store and cannot retransmit it. The device therefore retries a failed verified write itself: `MAX_WRITE_ATTEMPTS` = 3 attempts in total (the first plus two retries), always against the same staging address (`ota::engine::process_chunk`). The mesh and UART adapters share the same engine and so the same retry. The *engine accepted index* is published only after a write has verified, and the retries run inside one call, so they do not extend the 30 s supervision timeout. Exhausting all three attempts finishes the session as `OtaState::Error`: staging is erased and the device reboots. The retry cannot repair a write onto bytes that were not erased, or one that cleared a wrong bit, because NOR flash can only clear bits. It recovers only transient faults, such as a program that did not land or a read-back glitch. Two RTT counters, `ota verify fail:` (failed attempts) and `ota write retry:` (attempts after the first), report these events from the main loop.
+
+**Clean session start.** Starting a GATT OTA session puts the write cursor (`0`), the engine accepted index (`0xffff`) and the mesh monotonicity cursor (`u16::MAX`) back to their boot values before the first frame is processed. The diagnostic counters are run totals and are not cleared. The two indices are distinct: the engine accepted index decides which packet index is next, and the mesh monotonicity cursor is owned by the mesh adapter.
+
+**Boot rule.** At boot, `ota::check_ota_area_startup()` reads the ready flag (`0x3F000`) first:
+
+| Ready flag | Boot action |
+|------------|-------------|
+| Unarmed (not `0xA5`) | Full blank-scan of the 32 staging sectors; erase every sector that is not entirely `0xFF` (or cannot be read), one sector at a time |
+| Armed (`0xA5`) | Nothing is scanned or erased: a complete staged image is waiting for the boot copier |
+| Unreadable | Treated as armed: no erase, because erasing could destroy a pending image |
+
+The boot copier disarms the flag with `0x00` before it reboots, so the next boot erases the copied image once.
+
+**Measured flash timings** (one board, whose runtime banner reports a 16 MHz crystal and whose probe `info` reports 12 MHz; 4 Mbit GD25D40-class part, JEDEC `0x514013`; measured on target with `clock_time()`):
+
+| Operation | Time |
+|-----------|------|
+| One 4 KiB sector erase | ~31 ms |
+| Full 128 KiB blank-scan (256-byte pages) | ~171 ms |
+| Erase all 32 sectors | ~0.9–1.0 s |
+
+These are typical figures. The datasheet maxima are much larger (a sector erase can take 300–400 ms), so nothing may depend on the measured values. No second board with a physically different crystal was measured; flash timing should not depend on the crystal, since the system clock is 32 MHz either way.
 
 ---
 

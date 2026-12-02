@@ -151,6 +151,105 @@ fn drop_delta_keeps_a_suppressed_delta_for_the_next_pass() {
     );
 }
 
+// --- OTA flash-verify counters ----------------------------------------------
+
+/// Run the OTA engine through two dropped programs and a verified third try, so
+/// the engine's own counters move for real (verify failures 2, write retries 2).
+fn drive_two_failed_ota_writes() {
+    use crate::ota::engine::{process_chunk, ChunkOutcome, OtaChunk, OtaTransport};
+    use crate::ota::test_product::TestProduct;
+
+    FakeFlash::drop_next_writes(2);
+    let outcome = process_chunk::<TestProduct>(
+        OtaTransport::Gatt,
+        OtaChunk {
+            index: 0,
+            payload: &[0xA5; 16],
+            final_chunk: false,
+        },
+    );
+    assert!(
+        matches!(outcome, ChunkOutcome::Continue),
+        "the third attempt verifies, so the session carries on"
+    );
+}
+
+/// Clean slate for the OTA counter tests: every global they read or write.
+fn reset_ota_counter_fixture() {
+    crate::uart::reset_for_test();
+    crate::mesh::queues::reset_for_test();
+    drops::reset_for_test();
+    crate::ota::engine::reset_for_test();
+    FakeFlash::reset();
+    fake_clock::reset();
+}
+
+#[test]
+fn ota_counter_moves_log_one_line_per_counter_in_order() {
+    reset_ota_counter_fixture();
+    drive_two_failed_ota_writes();
+
+    drops::report();
+
+    assert_eq!(
+        log_frames(),
+        std::vec![
+            expected_print(b"ota verify fail: +2 (total 2)\n"),
+            expected_print(b"ota write retry: +2 (total 2)\n"),
+        ],
+        "one line per counter, verify failures first, after the drop lines"
+    );
+
+    reset_ota_counter_fixture();
+}
+
+#[test]
+fn ota_counters_stay_silent_when_nothing_moved() {
+    reset_ota_counter_fixture();
+    drive_two_failed_ota_writes();
+    drops::report();
+    let _ = log_frames();
+
+    // Same totals as the pass above: nothing is owed, so nothing is printed.
+    drops::report();
+    assert!(
+        log_frames().is_empty(),
+        "an unchanged OTA counter must stay silent"
+    );
+
+    reset_ota_counter_fixture();
+    drops::report();
+    assert!(
+        log_frames().is_empty(),
+        "counters that never moved produce no line"
+    );
+
+    reset_ota_counter_fixture();
+}
+
+#[test]
+fn drops_reset_for_test_clears_the_ota_marks() {
+    reset_ota_counter_fixture();
+    drive_two_failed_ota_writes();
+    drops::report();
+    let _ = log_frames();
+
+    // Clear only the marks: the counters still read 2, so a cleared mark means
+    // the same delta is owed again. A stale mark would leave this silent.
+    drops::reset_for_test();
+    drops::report();
+    assert_eq!(
+        log_frames(),
+        std::vec![
+            expected_print(b"ota verify fail: +2 (total 2)\n"),
+            expected_print(b"ota write retry: +2 (total 2)\n"),
+        ],
+        "reset_for_test must clear both OTA marks"
+    );
+
+    reset_ota_counter_fixture();
+}
+
 // --- platform init --------------------------------------------------------
 
 /// The platform, not the product, claims the reserved peripherals.

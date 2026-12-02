@@ -4,6 +4,12 @@
 //! command carries — a 16-bit index and an 8-byte chunk, no per-chunk CRC — and a
 //! 2-byte final header. This adapter decodes those frames into the shared engine
 //! and is deliberately **not** wired to the production UART receiver yet.
+//!
+//! UART shares `engine::process_chunk`, so it gets the same bounded
+//! three-attempt verified write as the other transports. It has no mesh
+//! monotonicity cursor (`LAST_INDEX`): ordering is enforced only by the engine
+//! accepted index (`ota_rcv_last_idx`), which moves after a verified write. The
+//! retry behaviour here is host-tested only; nothing on hardware changed.
 
 use mesh_protocol::mesh_types::OtaState;
 
@@ -169,6 +175,31 @@ mod tests {
         assert_eq!(engine::finish_status(), OtaState::Ok);
         assert_eq!(engine::staged_slot_count(), 0);
         assert_eq!(window::active_ota_claimant(), None);
+
+        reset();
+    }
+
+    /// UART shares the engine's bounded retry: two dropped programs recover.
+    #[test]
+    fn two_dropped_writes_recover_through_on_packet() {
+        reset();
+        assert!(try_start_session::<TestProduct>(|| true));
+
+        let mut frame = [0x33u8; UART_PACKET_LEN];
+        frame[0..2].copy_from_slice(&0u16.to_le_bytes());
+        FakeFlash::drop_next_writes(2);
+        assert_eq!(on_packet::<TestProduct>(&frame, false), 0);
+
+        assert_eq!(engine::finish_status(), OtaState::Continue);
+        let mut chunk = [0u8; UART_CHUNK_BYTES];
+        FakeFlash::read_slice(STAGING, &mut chunk);
+        assert_eq!(chunk, [0x33; UART_CHUNK_BYTES]);
+        assert_eq!(engine::accepted_index_for_test(), 0);
+        assert_eq!(
+            engine::last_index_for_test(),
+            u16::MAX,
+            "UART has no monotonicity cursor"
+        );
 
         reset();
     }

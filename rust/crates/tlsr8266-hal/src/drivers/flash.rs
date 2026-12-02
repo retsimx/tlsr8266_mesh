@@ -603,6 +603,7 @@ pub mod fake_flash {
         erase_counts: BTreeMap<u32, u32>,
         erase_history: Vec<u32>,
         fail_next_write: bool,
+        dropped_writes_remaining: u32,
     }
 
     impl FakeFlashState {
@@ -613,6 +614,7 @@ pub mod fake_flash {
                 erase_counts: BTreeMap::new(),
                 erase_history: Vec::new(),
                 fail_next_write: false,
+                dropped_writes_remaining: 0,
             }
         }
 
@@ -648,6 +650,7 @@ pub mod fake_flash {
             state.erase_counts.clear();
             state.erase_history.clear();
             state.fail_next_write = false;
+            state.dropped_writes_remaining = 0;
             state.mode = FakeFlashMode::InMemory;
         }
 
@@ -685,6 +688,12 @@ pub mod fake_flash {
             // leaving it armed would corrupt an unrelated later write.
             let corrupt = state.fail_next_write;
             state.fail_next_write = false;
+            // A dropped page program leaves the array untouched, so nothing is
+            // left for a pending corruption to flip either.
+            if state.dropped_writes_remaining > 0 {
+                state.dropped_writes_remaining -= 1;
+                return;
+            }
             let start = addr as usize;
             if start >= FLASH_SIZE_BYTES {
                 return;
@@ -726,6 +735,14 @@ pub mod fake_flash {
         /// verification fails; the corruption persists in the array.
         pub fn fail_verify_next_write() {
             lock().fail_next_write = true;
+        }
+
+        /// Make the next `n` [`FakeFlash::write_slice`] calls program nothing, like
+        /// a page program that did not take effect. Unlike
+        /// [`FakeFlash::fail_verify_next_write`] the array stays correctable, so a
+        /// retry of the same write lands once the count has drained.
+        pub fn drop_next_writes(n: u32) {
+            lock().dropped_writes_remaining = n;
         }
     }
 }
@@ -1440,6 +1457,45 @@ mod tests {
         FakeFlash::write_slice(ADDR + 2, &[0xFF]);
         FakeFlash::read_slice(ADDR + 2, &mut byte);
         assert_eq!(byte[0], 0xFF, "a stranded fault must not hit a later write");
+    }
+
+    /// A dropped write leaves the flash erased, drains the counter, and the next
+    /// write to the same address lands; `reset` clears a pending count.
+    #[test]
+    fn test_fake_flash_drop_next_writes() {
+        FakeFlash::reset();
+        FakeFlash::set_mode(FakeFlashMode::InMemory);
+        let _restore = RestoreDefault;
+
+        const ADDR: u32 = 0x2_8000;
+        let mut bytes = [0u8; 4];
+
+        FakeFlash::drop_next_writes(2);
+        FakeFlash::write_slice(ADDR, &[0x12, 0x34, 0x56, 0x78]);
+        FakeFlash::read_slice(ADDR, &mut bytes);
+        assert_eq!(
+            bytes, [0xFF; 4],
+            "a dropped write must leave the bytes erased"
+        );
+
+        FakeFlash::write_slice(ADDR, &[0x12, 0x34, 0x56, 0x78]);
+        FakeFlash::read_slice(ADDR, &mut bytes);
+        assert_eq!(
+            bytes, [0xFF; 4],
+            "the second dropped write also programs nothing"
+        );
+
+        // The counter has drained: the third write lands.
+        FakeFlash::write_slice(ADDR, &[0x12, 0x34, 0x56, 0x78]);
+        FakeFlash::read_slice(ADDR, &mut bytes);
+        assert_eq!(bytes, [0x12, 0x34, 0x56, 0x78]);
+
+        // A pending count does not survive `reset`.
+        FakeFlash::drop_next_writes(1);
+        FakeFlash::reset();
+        FakeFlash::write_slice(ADDR, &[0xAB]);
+        FakeFlash::read_slice(ADDR, &mut bytes[..1]);
+        assert_eq!(bytes[0], 0xAB);
     }
 
     /// The raw-pointer guard in `flash_read_page` rejects a zero length and a

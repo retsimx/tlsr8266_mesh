@@ -5,6 +5,11 @@
 //! read-modify-write, so the compare and the store share one
 //! `critical_section::with`, and the line is written after the section so the
 //! mask is never held across formatting or a UART queue push.
+//!
+//! The two OTA flash-verify counters (verify failures and write retries) are
+//! not drops, but they use the same delta mechanism so a flaky flash shows up
+//! on RTT without a new reporter. They are logged from the main loop only: the
+//! engine moves them from the connection-slot interrupt and must never print.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -68,11 +73,16 @@ static UART_TX_DROPS: DropDelta = DropDelta::new();
 static UART_RX_DROPS: DropDelta = DropDelta::new();
 /// UART transmit-queue overflow (`uart::queues::dropped_tx`).
 static UART_TX_QUEUE_DROPS: DropDelta = DropDelta::new();
+/// OTA chunk programs whose read-back did not match (`ota::engine`).
+static OTA_VERIFY_FAILURES: DropDelta = DropDelta::new();
+/// OTA same-address rewrites after a failed verify (`ota::engine`).
+static OTA_WRITE_RETRIES: DropDelta = DropDelta::new();
 
 /// Log every platform drop counter that moved since the last pass.
 ///
 /// Order is the order the pre-move composition root used, because the lines are
-/// a contract with the host tools and with HIL output.
+/// a contract with the host tools and with HIL output. New lines go last so the
+/// existing order never shifts.
 pub fn report() {
     MESH_TX_DROPS.report(
         "mesh queue full: tx ",
@@ -98,6 +108,17 @@ pub fn report() {
     );
 
     UART_RX_DROPS.report("uart rx queue full: ", crate::uart::dropped_rx(), true);
+
+    OTA_VERIFY_FAILURES.report(
+        "ota verify fail: ",
+        crate::ota::engine::verify_failure_count(),
+        true,
+    );
+    OTA_WRITE_RETRIES.report(
+        "ota write retry: ",
+        crate::ota::engine::write_retry_count(),
+        true,
+    );
 }
 
 /// Clears every mark. Host tests only: the marks are process-wide.
@@ -109,6 +130,8 @@ pub fn reset_for_test() {
         &UART_TX_DROPS,
         &UART_RX_DROPS,
         &UART_TX_QUEUE_DROPS,
+        &OTA_VERIFY_FAILURES,
+        &OTA_WRITE_RETRIES,
     ] {
         mark.mark.store(0, Ordering::Relaxed);
     }

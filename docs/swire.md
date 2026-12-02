@@ -211,14 +211,14 @@ print(f"IRQ high-water {high} B  headroom {top - base - high} B")' "$IRQ_ADDR" "
 
 **Read after an IRQ-heavy phase, with no reset since.** Both marks record the deepest use since the last reset, so a read taken after the HIL suite sees only idle advertising. Run the IRQ-heavy phase first (for example the provisioning and lamp commands in the issue verification), then read both stacks with no reset in between. Any SWire reset, `--reset` flag, reflash, OTA, factory reset, watchdog or panic reboot, or power cycle invalidates the read and it must be rerun from the boot. "Since boot" means since the last reset.
 
-**Measured on the 12 MHz board** (`flashhostpi4b`, default `base` image, version 3543), after the provisioning and bridged lamp phase, with no reset, reflash, OTA, watchdog/panic reboot or power cycle between the `base` flash and the reads:
+**Measured on the 16 MHz board** (`flashhostpi4b`, default `base` image, version 3543; boot banner `Booting FW version 3543, xtal: 16MHz`), after the provisioning and bridged lamp phase, with no reset, reflash, OTA, watchdog/panic reboot or power cycle between the `base` flash and the reads:
 
 | Mark | Observed | Static bound (default image) |
 |---|---|---|
 | IRQ high-water | **848 B** — top `irq_stk + 0x700 = 0x80995c`, lowest non-zero word `0x80960c` | 1556 B in the 1792 B `irq_stk` |
 | Main watermark | **984 B** — `0x80c000 - 0x80bc28` | 1920 B of 2492 B free main SRAM |
 
-Both are observations of one boot's phase, not guarantees. The 16 MHz repeat of the same phase and read is still outstanding; this table records the 12 MHz board only.
+Both are observations of one boot's phase, not guarantees. This table records the 16 MHz board; the same phase and read has not been repeated on a 12 MHz part.
 
 ### NVM Backup and Restore
 

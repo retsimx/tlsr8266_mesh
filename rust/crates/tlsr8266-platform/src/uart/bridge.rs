@@ -22,7 +22,7 @@ use mesh_protocol::uart::{
     UART_PAYLOAD_OFFSET,
 };
 
-use crate::api::{Platform, Product, ProductResult, UartRequest, UartResponse};
+use crate::api::{Product, UartRequest, UartResponse};
 use crate::mesh::{node, observations, tx};
 use crate::uart::protocol::{self, BridgeCommand, MSG_TYPE_INDEX};
 use crate::uart::transport;
@@ -110,15 +110,19 @@ fn product<P: Product>(frame: &UartData) -> Dispatch {
     }
 
     let mut response = UartResponse::new();
-    let result = Platform::<P>::on_uart(
-        UartRequest::new(&frame.data[UART_PAYLOAD_OFFSET..UART_CRC_OFFSET]),
+    P::on_uart(
+        UartRequest {
+            op,
+            payload: &frame.data[UART_PAYLOAD_OFFSET..UART_CRC_OFFSET],
+        },
         &mut response,
     );
 
     // The response buffer bounds the reply: a product that reports more bytes
-    // than it filled cannot overrun the frame.
+    // than it filled cannot overrun the frame. The product "replied" iff it left
+    // a non-zero length behind.
     let len = usize::from(response.len).min(response.payload.len());
-    let reply = if result == ProductResult::Reply && len != 0 {
+    let reply = if len != 0 {
         let mut reply = UartData {
             len: UART_DATA_LEN as u32,
             data: [0; UART_DATA_LEN],

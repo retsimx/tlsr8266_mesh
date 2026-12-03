@@ -11,14 +11,10 @@ use mesh_protocol::uart::{
 };
 use tlsr8266_hal::mcu::clock::fake_clock;
 use tlsr8266_radio::host_mmio::{FakeMmio, REG_BASE_ADDR};
-use tlsr8266_radio::{GattReadOutcome, GattReadRequest, GattWriteOutcome, GattWriteRequest};
 
-use crate::api::{
-    MeshRequest, MeshResponse, PlatformEvent, ProductAttribute, ProductResult, RebootIndication,
-    StatusRequest, StatusResponse, UartRequest, UartResponse,
-};
+use crate::api::{MeshRequest, MeshResponse, Product, ProductAttribute, UartRequest, UartResponse};
 use crate::mesh::{addressing, node, observations};
-use crate::ota::test_product::TestProduct;
+use crate::test_product::TestProduct;
 use crate::uart::protocol::MSG_TYPE_INDEX;
 
 /// `reg_dma_tx_rdy0`: write to trigger the DMA1 transfer.
@@ -41,31 +37,12 @@ impl Product for ReplyProduct {
 
     const PROFILE: &'static [ProductAttribute<Self::GattId>] = &[];
 
-    fn on_mesh(_request: MeshRequest<'_>, _response: &mut MeshResponse) -> ProductResult {
-        ProductResult::Ignored
-    }
+    fn on_mesh(_request: MeshRequest, _response: &mut MeshResponse) {}
 
-    fn on_uart(_request: UartRequest<'_>, response: &mut UartResponse) -> ProductResult {
+    fn on_uart(_request: UartRequest<'_>, response: &mut UartResponse) {
         response.payload[..REPLY_BYTES.len()].copy_from_slice(&REPLY_BYTES);
         response.len = REPLY_BYTES.len() as u8;
-        ProductResult::Reply
     }
-
-    fn on_gatt_read(_id: Self::GattId, _request: GattReadRequest<'_>) -> GattReadOutcome {
-        GattReadOutcome::Value(0)
-    }
-
-    fn on_gatt_write(_id: Self::GattId, _request: GattWriteRequest<'_>) -> GattWriteOutcome {
-        GattWriteOutcome::Accepted
-    }
-
-    fn on_status(_request: StatusRequest, _response: &mut StatusResponse) -> ProductResult {
-        ProductResult::Ignored
-    }
-
-    fn on_event(_event: PlatformEvent) {}
-
-    fn on_pre_reboot(_indication: RebootIndication) {}
 }
 
 /// Number of DMA1 transmit triggers, i.e. `start_tx_unchecked` arms.

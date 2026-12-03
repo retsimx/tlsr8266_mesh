@@ -1,8 +1,8 @@
 //! Host tests for [`super`]: moved verbatim from `admin/mod.rs`.
 
 use super::*;
-use crate::ota::test_product::{take_events, TestProduct};
 use crate::reset_radio_state_for_test;
+use crate::test_product::{take_events, TestProduct};
 use mesh_protocol::legacy::light::{
     LGT_CMD_LIGHT_GRP_RSP1, LGT_CMD_LIGHT_GRP_RSP2, LGT_CMD_LIGHT_GRP_RSP3,
 };

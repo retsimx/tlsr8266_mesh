@@ -26,17 +26,12 @@ use tlsr8266_radio::mesh_ll::adv::RfPower;
 use tlsr8266_radio::rf::drv_8266::{rf_drv_init, rf_link_slave_init, rf_set_power_level_index};
 
 use crate::config::{FIRMWARE_IDENTITY, LOOP_INTERVAL_US, RADIO_CONFIG};
-use crate::product::{FixturePlatform, FixturePlatformGatt, FixturePlatformRadio, FixtureProduct};
+use crate::product::{is_on, FixturePlatformRadio, FixtureProduct};
 use crate::version::BUILD_VERSION;
 
 /// The application's single root task.
 #[embassy_executor::task]
 pub async fn main_task(spawner: Spawner) {
-    // Compile-time product composition reference: the dispatch shell and the
-    // (empty) product GATT slice are instantiated for this concrete product.
-    let _platform = FixturePlatform::new();
-    let _gatt = FixturePlatformGatt::legacy_profile();
-
     let _reason = tlsr8266_platform::runtime::platform_init();
     uprintln!(
         "Fixture switch FW {}, xtal: {}MHz",
@@ -68,6 +63,11 @@ pub async fn main_task(spawner: Spawner) {
     // sequence this erases the configuration, tells the product and reboots, so
     // it does not return on target.
     tlsr8266_platform::factory_reset::handle_boot_sequence::<FixtureProduct>();
+
+    // The node table starts empty; publish the switch's real state once so this
+    // device's node record is truthful from boot instead of advertising [0, 0]
+    // until the first toggle.
+    tlsr8266_platform::mesh::node::update_local_status([u8::from(is_on()), 0x00]);
 
     // Start the mesh packet sender / receiver, both UART tasks and the panic
     // report. Every boot spawn reports a spawn-graph wiring bug and reboots.

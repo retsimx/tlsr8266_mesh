@@ -9,7 +9,7 @@ use embassy_time::{Duration, Timer};
 use crate::config::*;
 use crate::light::effects::{adv_private_to_bytes, build_vendor_adv_data, led_indicate_step};
 use crate::light::{device_status_update, LightFlashStore, PMW_MAX_TICK};
-use crate::product::{LightPlatform, LightPlatformGatt, LightPlatformRadio, LightProduct};
+use crate::product::{LightPlatformRadio, LightProduct};
 use crate::version::BUILD_VERSION;
 use mesh_protocol::packet_types::Packet;
 use tlsr8266_hal::drivers::pwm::{pwm_set_duty, pwm_start};
@@ -75,12 +75,6 @@ pub(crate) const RADIO_CONFIG: tlsr8266_radio::RadioConfig = tlsr8266_radio::Rad
 /// radio, and only then starts the platform task set and enters the main loop.
 #[embassy_executor::task]
 pub async fn main_task(spawner: Spawner) {
-    // Minimal compile-time product composition reference. Live callback
-    // dispatch uses the existing application ownership below; composing the real
-    // 28-handle GATT profile here proves the platform/product split links.
-    let _light_platform = LightPlatform::new();
-    let _light_gatt = LightPlatformGatt::legacy_profile();
-
     // Clock, DMA, GPIO, IRQ and the platform-owned UART transport, then the
     // retained-state read. The banner wording stays here: the platform reports
     // values, the product decides what a host reads.
@@ -341,7 +335,7 @@ mod tests {
     // composition root no longer owns that handler.
     use tlsr8266_hal::common::sync::SimplifyLS;
     use tlsr8266_platform::api::{
-        AdminAction, CredentialChange, PairingEvent, PairingPhase, PlatformEvent,
+        AdminAction, CredentialChange, PairingEvent, PairingPhase, PlatformEvent, Product,
     };
     use tlsr8266_platform::mesh::addressing::{set_device_address, set_mac_id};
     use tlsr8266_platform::mesh::node::MESH_NODE_MAX;
@@ -371,7 +365,7 @@ mod tests {
 
     /// Deliver one platform pairing event through the product seam.
     fn deliver_pairing_event(event: PairingEvent) {
-        LightPlatform::on_event(PlatformEvent::Pairing(event));
+        LightProduct::on_event(PlatformEvent::Pairing(event));
     }
 
     /// Credential provisioning rebuilds the node table, republishes status and

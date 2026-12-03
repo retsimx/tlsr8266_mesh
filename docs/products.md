@@ -20,24 +20,51 @@ build top level is covered in [firmware.md](firmware.md#products-and-build-input
 ## The product contract
 
 `tlsr8266_platform::api::Product` is the whole interface between a product and
-the platform:
+the platform. Three members are required; every behaviour beyond them has a
+contract-guaranteed default:
 
-| Member | The product owns |
-|---|---|
-| `type GattId` | the handle type of the product's own GATT attributes (`Infallible` when there are none) |
-| `const PROFILE` | the product's `ProductAttribute` slice; `&[]` is legal |
-| `on_mesh` | the product's mesh opcodes: `Reply`, apply-and-reply, or `Ignored` |
-| `on_uart` | the product's UART opcodes; the platform owns the reserved range and forwards only what is left |
-| `on_gatt_read` / `on_gatt_write` | reads and writes of the product's own attributes |
-| `on_status` | the product's status record |
-| `on_event` / `on_pre_reboot` | platform lifecycle notifications |
+| Member | Kind | The product owns |
+|---|---|---|
+| `type GattId` | required | the handle type of the product's own GATT attributes (`Infallible` when there are none) |
+| `const PROFILE` | required | the product's `ProductAttribute` slice; `&[]` is legal |
+| `on_mesh` | required | the product's mesh opcodes; the platform replies iff `response.len != 0` |
+| `on_uart` | default: no reply | the product's UART opcodes; the platform replies iff `response.len != 0` |
+| `on_gatt_read` | default: `ReadNotPermitted` | reads of the product's own attributes |
+| `on_gatt_write` | default: `WriteNotPermitted` | writes of the product's own attributes |
+| `on_event` | default: does nothing | platform lifecycle notifications |
+| `on_pre_reboot` | default: does nothing | the final indication before a reboot |
 
-The platform never names a product. It reaches one through three monomorphised
-shells, which the product instantiates once:
+The platform does not serialise the methods against each other, and each has its
+own execution context: `on_mesh` runs in the Embassy `mesh_rx` task (thread
+mode, not an interrupt); `on_uart` runs in the Embassy `uart_rx` task;
+`on_gatt_read` and `on_gatt_write` run in the RF RX interrupt; `on_event` runs in
+the context that raised the event, which can be an interrupt or masked
+interrupts immediately before a reboot; and `on_pre_reboot` runs in the TMR0 or
+SYSTEM_TIMER interrupt immediately before the platform latches the reset. Shared
+state therefore needs interior mutability or a critical section, and no method
+may block: under masked interrupts only a busy-wait indication works.
+
+The platform never names a product. It reaches one through the `P: Product`
+bound on its generic entry points, and two zero-sized adapters turn the product
+into the platform's backends: `PlatformRadio<P>` is named as the type argument
+that initialises the radio link, and `PlatformGatt<P>` is the GATT server's
+backend parameter. Neither is constructed or stored, so a product is declared
+directly:
 
 ```rust
-pub type SwitchPlatform      = tlsr8266_platform::api::Platform<SwitchProduct>;
-pub type SwitchPlatformGatt  = tlsr8266_platform::gatt::PlatformGatt<SwitchProduct>;
+use tlsr8266_platform::api::{MeshRequest, MeshResponse, Product, ProductAttribute};
+
+pub struct SwitchProduct;
+
+impl Product for SwitchProduct {
+    type GattId = core::convert::Infallible;
+    const PROFILE: &'static [ProductAttribute<Self::GattId>] = &[];
+
+    fn on_mesh(_request: MeshRequest, _response: &mut MeshResponse) {
+        // Answer the product's own opcodes; leave response.len at 0 for the rest.
+    }
+}
+
 pub type SwitchPlatformRadio = tlsr8266_platform::coex::PlatformRadio<SwitchProduct>;
 
 tlsr8266_platform::define_platform_tasks!(switch_platform_tasks, SwitchProduct);
@@ -48,10 +75,15 @@ the concrete product and implements `runtime::PlatformTaskSet`, so
 `runtime::spawn_platform_tasks::<P>()` can start them without the platform ever
 constructing a product task type.
 
-`Product::on_status` has no production caller today: the lamp publishes its
-on/off state by calling the platform's node table directly, not through the
-trait method. The method is still part of the contract and the fixture answers
-it.
+A product publishes its node status through the platform's node table, not
+through the trait: `tlsr8266_platform::mesh::node::update_local_status` takes the
+two status bytes as `[u8; 2]`. It is callable from any context, marks the
+local record online and dirty, and, when host observations are enabled, emits one
+node-change observation. The platform
+carries the two bytes verbatim into the BLE node report and the host observation
+frames; the UART host sees `par[0] != 0` as this node's on/off bit. Both products
+publish: the lamp whenever its state changes, the fixture on every toggle and
+once after the boot sequence.
 
 ## What a product has to own
 
@@ -92,12 +124,15 @@ erase. Flash addresses are not product configuration — the one source is
 
 ### The `Product` implementation
 
-The platform hands `on_mesh` the canonical 17-byte payload `[op, params0..15]`
-with the 6-bit operation byte already masked. A product answers only its own
-opcodes and returns `ProductResult::Ignored` for everything else, so the platform
-keeps ownership of the rest.
+The platform hands `on_mesh` a `MeshRequest`: `op` is the 6-bit operation byte
+already masked to `0..=0x3f`, and `params` is its zero-padded 16-byte parameter
+block. A product answers only its own opcodes and fills `MeshResponse { op,
+payload, len }`, whose `op` must also be `<= 0x3f` and whose payload cap is 8
+bytes for every reply origin. Leaving `response.len == 0` means the platform
+sends nothing, so it keeps ownership of the rest.
 
-The fixture is the smallest complete example: two opcodes, one byte of state.
+The fixture is the smallest complete example: two mesh opcodes, one UART opcode
+and one byte of state.
 
 ## Adding a product
 
@@ -215,9 +250,9 @@ appliance.
 |---|---|
 | its own `Product` impl, entry points, identity, `RadioConfig` and `OtaBootConfig` | PWM channels, light transitions or any lamp behaviour |
 | two mesh opcodes: `0x3c` query and `0x3d` toggle, answered with `0x3e` plus one byte of state | a product GATT characteristic (`GattId = Infallible`, `PROFILE = &[]`) |
-| its own vendor id `0x02A5`, identity strings, mesh credentials and 10 ms loop cadence | a vendor advertisement payload or any UART opcode |
-| one peripheral claim, TMR1, proved by `claims_are_valid` at compile time | a release path, a CI artifact or a default `make` target |
-| its own `BUILD_VERSION` file and its own `OtaBootConfig` image ceiling | support as a shipped product |
+| one UART opcode: `0x80` read-state, answered with one byte of switch state | a vendor advertisement payload |
+| a status publish through `update_local_status`, on every toggle and once after the boot sequence | a release path, a CI artifact or a default `make` target |
+| its own vendor id `0x02A5`, identity strings, mesh credentials, `BUILD_VERSION` file, image ceiling, a 10 ms loop cadence and one peripheral claim (TMR1, proved by `claims_are_valid`) | support as a shipped product |
 
 The non-shipping status is enforced, not just documented. `sdk/check_layering.py`
 keeps `NON_SHIPPING_CRATES = {"fixture-product": "fixture_switch"}` and fails

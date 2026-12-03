@@ -18,6 +18,9 @@ pub mod tasks;
 pub mod uart;
 pub mod window;
 
+#[cfg(test)]
+mod test_product;
+
 pub use tlsr8266_radio::{
     AttError, CompiledAttr, GattBackend, GattReadOutcome, GattReadRequest, GattServer,
     GattWriteOutcome, GattWriteRequest, ProfileView,

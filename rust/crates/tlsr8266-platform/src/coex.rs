@@ -15,18 +15,6 @@ use crate::api::Product;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlatformRadio<P: Product>(PhantomData<P>);
 
-impl<P: Product> PlatformRadio<P> {
-    pub const fn new() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<P: Product> Default for PlatformRadio<P> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<P: Product> RadioCoexistence for PlatformRadio<P> {
     fn link_identity() -> LinkIdentity {
         let (private, scan) = tlsr8266_radio::adv_private_data();

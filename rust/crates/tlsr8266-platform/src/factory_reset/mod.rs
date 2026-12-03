@@ -434,7 +434,7 @@ mod tests {
     use tlsr8266_radio::host_mmio::{FakeMmio, REG_BASE_ADDR};
 
     use crate::api::{FactoryResult, PairingEvent, PlatformEvent};
-    use crate::ota::test_product::{take_events, TestProduct};
+    use crate::test_product::{take_events, TestProduct};
 
     /// The map's pairing sector, erased by an ordinary factory reset.
     const PAIRING_SECTOR: u32 = FLASH_MAP.region(RegionKind::Pairing).start;

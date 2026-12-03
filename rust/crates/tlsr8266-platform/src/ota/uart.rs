@@ -101,7 +101,7 @@ pub fn on_packet<P: Product>(bytes: &[u8], final_chunk: bool) -> u16 {
 mod tests {
     use super::*;
     use crate::ota::storage::read_staged_bin_size;
-    use crate::ota::test_product::TestProduct;
+    use crate::test_product::TestProduct;
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
     use tlsr8266_hal::mcu::clock::fake_clock;
 

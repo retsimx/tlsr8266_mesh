@@ -218,6 +218,8 @@ pub fn execute<P: Product>(command: AdminCommand) {
 /// product is then told how it went (and indicates it) through
 /// [`FactoryResult::KickedOut`]. The caller reboots afterwards.
 ///
+/// Called with interrupts masked immediately before that reboot.
+///
 /// Order is fixed: erase (caller), credential write, indication, reboot
 /// (caller). No lock is held across the flash writes or the indication.
 pub fn complete_kick_out<P: Product>(write_out_of_mesh: bool) {

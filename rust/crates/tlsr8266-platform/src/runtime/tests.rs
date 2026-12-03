@@ -157,7 +157,7 @@ fn drop_delta_keeps_a_suppressed_delta_for_the_next_pass() {
 /// the engine's own counters move for real (verify failures 2, write retries 2).
 fn drive_two_failed_ota_writes() {
     use crate::ota::engine::{process_chunk, ChunkOutcome, OtaChunk, OtaTransport};
-    use crate::ota::test_product::TestProduct;
+    use crate::test_product::TestProduct;
 
     FakeFlash::drop_next_writes(2);
     let outcome = process_chunk::<TestProduct>(
@@ -331,7 +331,7 @@ fn main_loop_iteration_bumps_the_heartbeat_once() {
 #[test]
 fn main_loop_iteration_services_the_factory_reset_timing_window() {
     use crate::config::{RegionKind, FLASH_MAP};
-    use crate::ota::test_product::TestProduct;
+    use crate::test_product::TestProduct;
 
     const RESET_COUNT_SECTOR: u32 = FLASH_MAP.region(RegionKind::ResetCount).start;
     /// Slots 0-1 blank, slot 2 holding step 3, the rest erased.

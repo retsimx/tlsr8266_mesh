@@ -148,7 +148,7 @@ pub(crate) fn drain_staged_slots<P: Product>() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ota::test_product::TestProduct;
+    use crate::test_product::TestProduct;
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
     use tlsr8266_hal::mcu::clock::fake_clock;
 

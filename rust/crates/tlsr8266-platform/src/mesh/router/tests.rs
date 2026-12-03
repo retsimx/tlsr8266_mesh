@@ -9,12 +9,8 @@ use mesh_protocol::packet_types::{MeshPkt, PacketAttWrite, PacketL2capHead};
 use tlsr8266_hal::mcu::clock::fake_clock;
 use tlsr8266_radio::host_mmio::FakeMmio;
 use tlsr8266_radio::types::{INTERNAL_PAR_RETRANSMIT_COUNT, INTERNAL_PAR_SEND_ACK};
-use tlsr8266_radio::{GattReadOutcome, GattReadRequest, GattWriteOutcome, GattWriteRequest};
 
-use crate::api::{
-    PlatformEvent, ProductAttribute, RebootIndication, StatusRequest, StatusResponse, UartRequest,
-    UartResponse,
-};
+use crate::api::{MeshRequest, MeshResponse, Product, ProductAttribute};
 use crate::mesh::codec::RC_PKT_BUF;
 use crate::mesh::node::{MESH_NODE_MAX, MESH_NODE_ST};
 use crate::mesh::queues::{
@@ -26,7 +22,8 @@ const DEVICE: u16 = 0x0010;
 
 static PRODUCT_CALLS: AtomicU32 = AtomicU32::new(0);
 static PRODUCT_REPLY: AtomicBool = AtomicBool::new(false);
-static PRODUCT_PAYLOAD: CriticalSectionMutex<[u8; 17]> = CriticalSectionMutex::new([0; 17]);
+static PRODUCT_OP: AtomicU32 = AtomicU32::new(0);
+static PRODUCT_PARAMS: CriticalSectionMutex<[u8; 16]> = CriticalSectionMutex::new([0; 16]);
 static PRODUCT_RESPONSE: CriticalSectionMutex<MeshResponse> =
     CriticalSectionMutex::new(MeshResponse::new());
 
@@ -37,41 +34,14 @@ impl Product for RecordingProduct {
 
     const PROFILE: &'static [ProductAttribute<Self::GattId>] = &[];
 
-    fn on_mesh(request: MeshRequest<'_>, response: &mut MeshResponse) -> ProductResult {
+    fn on_mesh(request: MeshRequest, response: &mut MeshResponse) {
         PRODUCT_CALLS.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut payload = PRODUCT_PAYLOAD.lock();
-            payload.fill(0);
-            let len = request.payload.len().min(payload.len());
-            payload[..len].copy_from_slice(&request.payload[..len]);
-        }
+        PRODUCT_OP.store(u32::from(request.op), Ordering::Relaxed);
+        *PRODUCT_PARAMS.lock() = request.params;
         if PRODUCT_REPLY.load(Ordering::Relaxed) {
             *response = *PRODUCT_RESPONSE.lock();
-            ProductResult::Reply
-        } else {
-            ProductResult::Ignored
         }
     }
-
-    fn on_uart(_request: UartRequest<'_>, _response: &mut UartResponse) -> ProductResult {
-        ProductResult::Ignored
-    }
-
-    fn on_gatt_read(_id: Self::GattId, _request: GattReadRequest<'_>) -> GattReadOutcome {
-        GattReadOutcome::Value(0)
-    }
-
-    fn on_gatt_write(_id: Self::GattId, _request: GattWriteRequest<'_>) -> GattWriteOutcome {
-        GattWriteOutcome::Accepted
-    }
-
-    fn on_status(_request: StatusRequest, _response: &mut StatusResponse) -> ProductResult {
-        ProductResult::Ignored
-    }
-
-    fn on_event(_event: PlatformEvent) {}
-
-    fn on_pre_reboot(_indication: RebootIndication) {}
 }
 
 /// Every process-wide input the router reads or writes starts clean.
@@ -92,7 +62,8 @@ fn reset() {
     addressing::set_device_address(DEVICE);
     PRODUCT_CALLS.store(0, Ordering::Relaxed);
     PRODUCT_REPLY.store(false, Ordering::Relaxed);
-    PRODUCT_PAYLOAD.lock().fill(0);
+    PRODUCT_OP.store(0, Ordering::Relaxed);
+    PRODUCT_PARAMS.lock().fill(0);
     *PRODUCT_RESPONSE.lock() = MeshResponse::new();
 }
 
@@ -395,10 +366,10 @@ fn local_product_request_is_called_once_and_admin_never_reaches_it() {
     );
 
     assert_eq!(PRODUCT_CALLS.load(Ordering::Relaxed), 1);
-    let payload = *PRODUCT_PAYLOAD.lock();
-    assert_eq!(payload[0], 0x30);
-    assert_eq!(&payload[1..11], &params);
-    assert_eq!(&payload[11..], &[0; 6]);
+    assert_eq!(PRODUCT_OP.load(Ordering::Relaxed), 0x30);
+    let request_params = *PRODUCT_PARAMS.lock();
+    assert_eq!(&request_params[..10], &params);
+    assert_eq!(&request_params[10..], &[0; 6]);
 
     // A legacy group add is executed by the platform and never reaches the
     // product.
@@ -424,7 +395,7 @@ fn product_reply_is_enveloped_and_enqueued() {
     reset();
 
     let mut response = MeshResponse::new();
-    response.command = [0x1b, 0, 0];
+    response.op = 0x1b;
     response.payload[..3].copy_from_slice(&[1, 2, 3]);
     response.len = 3;
     *PRODUCT_RESPONSE.lock() = response;
@@ -747,7 +718,7 @@ fn bridge_product_reply_goes_to_the_ble_status_window() {
     reset();
 
     let mut response = MeshResponse::new();
-    response.command = [wire_light::LGT_CMD_LIGHT_STATUS, 0, 0];
+    response.op = wire_light::LGT_CMD_LIGHT_STATUS;
     response.payload[..2].copy_from_slice(&[0xab, 0xcd]);
     response.len = 2;
     *PRODUCT_RESPONSE.lock() = response;
@@ -790,7 +761,7 @@ fn aux_product_reply_still_goes_to_the_rf_queue() {
     reset();
 
     let mut response = MeshResponse::new();
-    response.command = [wire_light::LGT_CMD_LIGHT_STATUS, 0, 0];
+    response.op = wire_light::LGT_CMD_LIGHT_STATUS;
     response.payload[..2].copy_from_slice(&[0xab, 0xcd]);
     response.len = 2;
     *PRODUCT_RESPONSE.lock() = response;

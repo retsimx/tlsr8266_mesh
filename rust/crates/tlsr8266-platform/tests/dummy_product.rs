@@ -2,8 +2,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use mesh_protocol::packet_types::{Packet, PacketL2capHead};
 use tlsr8266_platform::api::{
-    MeshRequest, MeshResponse, Platform, PlatformEvent, Product, ProductResult, RebootIndication,
-    StatusRequest, StatusResponse, UartRequest, UartResponse,
+    MeshRequest, MeshResponse, PlatformEvent, Product, RebootIndication, UartRequest, UartResponse,
 };
 use tlsr8266_platform::coex::PlatformRadio;
 use tlsr8266_platform::gatt::{AttrBinding, PlatformGatt};
@@ -13,11 +12,6 @@ use tlsr8266_radio::{
     GattBackend, GattReadKind, GattReadOutcome, GattReadRequest, GattServer, GattWriteKind,
     GattWriteOutcome, GattWriteRequest, RadioCoexistence, RadioFrame,
 };
-
-static SWITCH_EVENT_COUNT: AtomicU32 = AtomicU32::new(0);
-static SWITCH_REBOOT_COUNT: AtomicU32 = AtomicU32::new(0);
-static SENSOR_EVENT_COUNT: AtomicU32 = AtomicU32::new(0);
-static SENSOR_REBOOT_COUNT: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DummySwitchGattId {
@@ -44,20 +38,11 @@ impl Product for DummySwitch {
     type GattId = DummySwitchGattId;
     const PROFILE: &'static [CompiledAttr<AttrBinding<Self::GattId>>] = &DUMMY_SWITCH_PROFILE;
 
-    fn on_mesh(request: MeshRequest<'_>, response: &mut MeshResponse) -> ProductResult {
-        if request.payload == b"switch" {
+    fn on_mesh(request: MeshRequest, response: &mut MeshResponse) {
+        if &request.params[..6] == b"switch" {
             response.payload[0..6].copy_from_slice(b"switch");
             response.len = 6;
-            ProductResult::Reply
-        } else {
-            ProductResult::Ignored
         }
-    }
-
-    fn on_uart(_request: UartRequest<'_>, response: &mut UartResponse) -> ProductResult {
-        response.payload[0] = 1;
-        response.len = 1;
-        ProductResult::Handled
     }
 
     fn on_gatt_read(
@@ -78,32 +63,13 @@ impl Product for DummySwitch {
         GattWriteOutcome::Accepted
     }
 
-    fn on_status(request: StatusRequest, response: &mut StatusResponse) -> ProductResult {
-        response.payload[0..4].copy_from_slice(&request.tick.to_le_bytes());
-        response.len = 4;
-        ProductResult::Handled
-    }
-
     fn on_event(event: PlatformEvent) {
-        match event {
-            PlatformEvent::Connected | PlatformEvent::OtaStarted => {
-                SWITCH_EVENT_COUNT.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
-        }
-        match event {
-            PlatformEvent::OtaStarted => {
-                SWITCH_OTA_STARTED.fetch_add(1, Ordering::Relaxed);
-            }
-            PlatformEvent::OtaCompleted => {
-                SWITCH_OTA_COMPLETED.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
+        if event == PlatformEvent::OtaStarted {
+            SWITCH_OTA_STARTED.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     fn on_pre_reboot(indication: RebootIndication) {
-        SWITCH_REBOOT_COUNT.fetch_add(1, Ordering::Relaxed);
         if indication == RebootIndication::OtaSuccess {
             SWITCH_PRE_REBOOT_SUCCESS.fetch_add(1, Ordering::Relaxed);
         }
@@ -151,17 +117,12 @@ impl Product for DummySensor {
     type GattId = DummySensorGattId;
     const PROFILE: &'static [CompiledAttr<AttrBinding<Self::GattId>>] = &DUMMY_SENSOR_PROFILE;
 
-    fn on_mesh(_request: MeshRequest<'_>, _response: &mut MeshResponse) -> ProductResult {
-        ProductResult::Unsupported
-    }
+    fn on_mesh(_request: MeshRequest, _response: &mut MeshResponse) {}
 
-    fn on_uart(request: UartRequest<'_>, response: &mut UartResponse) -> ProductResult {
+    fn on_uart(request: UartRequest<'_>, response: &mut UartResponse) {
         if request.payload.starts_with(b"sensor") {
             response.payload[0..6].copy_from_slice(b"sensor");
             response.len = 6;
-            ProductResult::Reply
-        } else {
-            ProductResult::Ignored
         }
     }
 
@@ -186,40 +147,16 @@ impl Product for DummySensor {
         }
     }
 
-    fn on_gatt_write(id: Self::GattId, _request: GattWriteRequest<'_>) -> GattWriteOutcome {
-        match id {
-            DummySensorGattId::Temperature | DummySensorGattId::Humidity => {
-                GattWriteOutcome::Error(tlsr8266_radio::AttError::WriteNotPermitted)
-            }
-        }
-    }
-
-    fn on_status(request: StatusRequest, response: &mut StatusResponse) -> ProductResult {
-        response.payload[0] = (request.tick & 0xff) as u8;
-        response.len = 1;
-        ProductResult::Handled
-    }
+    // `on_gatt_write` stays on the contract default (every write refused);
+    // `independent_profiles_and_gatt_servers_coexist` asserts that path.
 
     fn on_event(event: PlatformEvent) {
-        match event {
-            PlatformEvent::Connected | PlatformEvent::OtaFailed => {
-                SENSOR_EVENT_COUNT.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
-        }
-        match event {
-            PlatformEvent::OtaStarted => {
-                SENSOR_OTA_STARTED.fetch_add(1, Ordering::Relaxed);
-            }
-            PlatformEvent::OtaFailed => {
-                SENSOR_OTA_FAILED.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
+        if event == PlatformEvent::OtaStarted {
+            SENSOR_OTA_STARTED.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     fn on_pre_reboot(indication: RebootIndication) {
-        SENSOR_REBOOT_COUNT.fetch_add(1, Ordering::Relaxed);
         if indication == RebootIndication::OtaFailure {
             SENSOR_PRE_REBOOT_FAILURE.fetch_add(1, Ordering::Relaxed);
         }
@@ -265,43 +202,6 @@ fn packet() -> Packet {
     Packet {
         head: PacketL2capHead::default(),
     }
-}
-
-#[test]
-fn dummy_products_dispatch_and_coexist_without_hook_swapping() {
-    let mut mesh_response = MeshResponse::new();
-    let mesh_result =
-        Platform::<DummySwitch>::on_mesh(MeshRequest::new(b"switch"), &mut mesh_response);
-    assert_eq!(mesh_result, ProductResult::Reply);
-    assert_eq!(
-        &mesh_response.payload[..mesh_response.len as usize],
-        b"switch"
-    );
-
-    let mut uart_response = UartResponse::new();
-    let uart_result =
-        Platform::<DummySensor>::on_uart(UartRequest::new(b"sensor"), &mut uart_response);
-    assert_eq!(uart_result, ProductResult::Reply);
-    assert_eq!(
-        &uart_response.payload[..uart_response.len as usize],
-        b"sensor"
-    );
-
-    let mut status_response = StatusResponse::new();
-    assert_eq!(
-        Platform::<DummySwitch>::on_status(StatusRequest::new(0x1234_5678), &mut status_response,),
-        ProductResult::Handled,
-    );
-    assert_eq!(&status_response.payload[..4], &0x1234_5678u32.to_le_bytes());
-
-    Platform::<DummySwitch>::on_event(PlatformEvent::Connected);
-    Platform::<DummySensor>::on_event(PlatformEvent::OtaFailed);
-    Platform::<DummySwitch>::on_pre_reboot(RebootIndication::OtaSuccess);
-    Platform::<DummySensor>::on_pre_reboot(RebootIndication::OtaFailure);
-    assert_eq!(SWITCH_EVENT_COUNT.load(Ordering::Relaxed), 1);
-    assert_eq!(SENSOR_EVENT_COUNT.load(Ordering::Relaxed), 1);
-    assert_eq!(SWITCH_REBOOT_COUNT.load(Ordering::Relaxed), 1);
-    assert_eq!(SENSOR_REBOOT_COUNT.load(Ordering::Relaxed), 1);
 }
 
 // --- UART bridge routing ----------------------------------------------------------
@@ -408,37 +308,40 @@ fn admin_codec_never_claims_a_lamp_frame() {
 }
 
 /// A non-light product supplies its own mesh semantics with no platform edit:
-/// [`DummySwitch`] answers the canonical payload by its own rule (it has neither
-/// lamp nor group semantics, so the administration bytes are `Ignored`) and
-/// still `Reply`s with `b"switch"` to its own payload, while [`DummySensor`]
-/// reports `Unsupported` for the same bytes.
+/// [`DummySwitch`] answers only its own parameter block (it has neither lamp nor
+/// group semantics, so the administration bytes build no reply) and still
+/// answers `b"switch"`, while [`DummySensor`] refuses every mesh payload.
 #[test]
 fn non_light_products_own_their_mesh_semantics() {
-    // The canonical `[op, params…]` payload `app.rs` builds for the group-add
-    // frame decoded above.
-    let mut payload = [0u8; 17];
-    payload[0] = LGT_CMD_LIGHT_CONFIG_GRP;
-    payload[1] = LIGHT_ADD_GRP_PARAM;
-    payload[2] = 0x34;
-    payload[3] = 0x12;
+    // The typed `MeshRequest` the router builds for the group-add frame decoded
+    // above: the opcode plus its parameter block.
+    let mut params = [0u8; 16];
+    params[0] = LIGHT_ADD_GRP_PARAM;
+    params[1] = 0x34;
+    params[2] = 0x12;
+    let request = MeshRequest {
+        op: LGT_CMD_LIGHT_CONFIG_GRP,
+        params,
+    };
 
     let mut response = MeshResponse::new();
+    DummySwitch::on_mesh(request, &mut response);
     assert_eq!(
-        Platform::<DummySwitch>::on_mesh(MeshRequest::new(&payload), &mut response),
-        ProductResult::Ignored,
-        "the switch owns neither lamp nor group frames",
-    );
-    assert_eq!(response.len, 0, "an ignored frame builds no reply");
-
-    assert_eq!(
-        Platform::<DummySensor>::on_mesh(MeshRequest::new(&payload), &mut response),
-        ProductResult::Unsupported,
-        "the sensor refuses every mesh payload",
+        response.len, 0,
+        "the switch owns neither lamp nor group frames"
     );
 
-    assert_eq!(
-        Platform::<DummySwitch>::on_mesh(MeshRequest::new(b"switch"), &mut response),
-        ProductResult::Reply,
+    DummySensor::on_mesh(request, &mut response);
+    assert_eq!(response.len, 0, "the sensor refuses every mesh payload");
+
+    let mut switch_params = [0u8; 16];
+    switch_params[..6].copy_from_slice(b"switch");
+    DummySwitch::on_mesh(
+        MeshRequest {
+            op: 0x30,
+            params: switch_params,
+        },
+        &mut response,
     );
     assert_eq!(&response.payload[..response.len as usize], b"switch");
 }
@@ -586,10 +489,8 @@ const READY_FLAG_ADDR: u32 = 0x3f000;
 const READY_FLAG: u8 = 0xa5;
 
 static SWITCH_OTA_STARTED: AtomicU32 = AtomicU32::new(0);
-static SWITCH_OTA_COMPLETED: AtomicU32 = AtomicU32::new(0);
 static SWITCH_PRE_REBOOT_SUCCESS: AtomicU32 = AtomicU32::new(0);
 static SENSOR_OTA_STARTED: AtomicU32 = AtomicU32::new(0);
-static SENSOR_OTA_FAILED: AtomicU32 = AtomicU32::new(0);
 static SENSOR_PRE_REBOOT_FAILURE: AtomicU32 = AtomicU32::new(0);
 
 /// The OTA globals are process-wide, so the lifecycle tests must not interleave.
@@ -601,10 +502,8 @@ fn ota_reset() {
     ota::engine::reset_for_test();
     tlsr8266_platform::set_paired_login(true);
     SWITCH_OTA_STARTED.store(0, Ordering::Relaxed);
-    SWITCH_OTA_COMPLETED.store(0, Ordering::Relaxed);
     SWITCH_PRE_REBOOT_SUCCESS.store(0, Ordering::Relaxed);
     SENSOR_OTA_STARTED.store(0, Ordering::Relaxed);
-    SENSOR_OTA_FAILED.store(0, Ordering::Relaxed);
     SENSOR_PRE_REBOOT_FAILURE.store(0, Ordering::Relaxed);
 }
 
@@ -644,8 +543,8 @@ fn poll_until_disconnect<P: Product>() {
     }
 }
 
-/// A successful GATT transfer reaches the product as `OtaStarted`,
-/// `OtaCompleted` and `OtaSuccess`, and arms the boot-time sentinel.
+/// A successful GATT transfer reaches the product as `OtaStarted` and
+/// `OtaSuccess`, and arms the boot-time sentinel.
 #[test]
 fn gatt_ota_success_lifecycle_reaches_the_product() {
     let _serial = OTA_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
@@ -680,7 +579,6 @@ fn gatt_ota_success_lifecycle_reaches_the_product() {
     ota::gatt::on_read();
     poll_until_disconnect::<DummySwitch>();
 
-    assert_eq!(SWITCH_OTA_COMPLETED.load(Ordering::Relaxed), 1);
     assert_eq!(SWITCH_PRE_REBOOT_SUCCESS.load(Ordering::Relaxed), 1);
     assert_eq!(
         ready_flag(),
@@ -692,8 +590,8 @@ fn gatt_ota_success_lifecycle_reaches_the_product() {
     tlsr8266_platform::set_paired_login(false);
 }
 
-/// A corrupt GATT frame reaches the product as `OtaStarted`, `OtaFailed` and
-/// `OtaFailure`, and discards the staged image.
+/// A corrupt GATT frame reaches the product as `OtaStarted` and `OtaFailure`,
+/// and discards the staged image.
 #[test]
 fn gatt_ota_failure_lifecycle_reaches_the_product() {
     let _serial = OTA_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
@@ -712,7 +610,6 @@ fn gatt_ota_failure_lifecycle_reaches_the_product() {
     ota::gatt::on_read();
     poll_until_disconnect::<DummySensor>();
 
-    assert_eq!(SENSOR_OTA_FAILED.load(Ordering::Relaxed), 1);
     assert_eq!(SENSOR_PRE_REBOOT_FAILURE.load(Ordering::Relaxed), 1);
     let mut staged = [0u8; 4];
     FakeFlash::read_slice(STAGING, &mut staged);

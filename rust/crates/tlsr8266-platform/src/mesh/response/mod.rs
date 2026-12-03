@@ -16,12 +16,14 @@
 //!
 //! # Product replies
 //!
-//! A product fills [`MeshResponse`] and never writes a frame. [`enqueue_product_reply`]
+//! A product fills [`MeshResponse`] and never writes a frame. [`build_product_reply`]
 //! stamps the same envelope the legacy `GET_STATUS` answer always had: the
 //! requester as destination, this node as source, the request's vendor id at
-//! `val[1..3]`, the reply opcode in the low six bits of `val[0]`, the response
-//! indicator at `val[15]`, the payload from `val[3]`, and the request sequence
-//! number.
+//! `val[1..3]`, the reply opcode (at most `0x3f`) in the low six bits of
+//! `val[0]`, the response indicator at `val[15]`, the payload from `val[3]`, and
+//! the request sequence number. The honest payload limit is 8 bytes for every
+//! origin: the RF envelope occupies `val[13..18]` and a bridged reply also loses
+//! two bytes to [`add_status`].
 
 use core::cmp::min;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8};
@@ -370,12 +372,15 @@ pub fn poll_status_notification<P: Product>() -> Option<AttTxPacket> {
 ///
 /// The product supplies only the reply opcode and payload bytes; everything else
 /// is stamped here: the request sequence number, the requester as destination,
-/// this node as source, the request vendor id and the response indicator. Returns
-/// `None` for an empty reply (the protocol's "no answer") or one wider than the
-/// twenty payload bytes the frame carries.
+/// this node as source, the request vendor id and the response indicator.
+///
+/// Returns `None` for no reply (`len == 0`), a reply longer than the honest
+/// 8-byte limit (the RF envelope occupies `val[13..18]` and a bridged reply also
+/// loses two bytes to [`add_status`]), or a reply opcode above `0x3f` (it would
+/// overwrite the command-length marker in `val[0]`).
 pub fn build_product_reply(request: &PacketAttValue, response: &MeshResponse) -> Option<Packet> {
-    let payload_len = response.len as usize;
-    if payload_len == 0 || payload_len > 20 {
+    let payload_len = usize::from(response.len);
+    if payload_len == 0 || payload_len > 8 || response.op > 0x3f {
         return None;
     }
 
@@ -388,11 +393,13 @@ pub fn build_product_reply(request: &PacketAttValue, response: &MeshResponse) ->
         value.sno = request.sno;
         value.dst = request.src;
         value.src = address.to_le_bytes();
-        value.val[3..13].fill(0);
-        value.val[0] = response.command[0] | RESPONSE_MARKER;
+        value.val[0] = response.op | RESPONSE_MARKER;
         value.val[1..3].copy_from_slice(&request.val[1..3]);
-        value.val[PKT_VAL_MAC_APP_RESPONSE_TYPE] = response_indicator(op, &request.val[3..13]);
+        // Zero the whole parameter region first, then lay the payload over its
+        // leading bytes, then stamp the indicator last so it always wins.
+        value.val[3..13].fill(0);
         value.val[3..3 + payload_len].copy_from_slice(&response.payload[..payload_len]);
+        value.val[PKT_VAL_MAC_APP_RESPONSE_TYPE] = response_indicator(op, &request.val[3..13]);
     }
     pkt.head_mut()._type |= MESH_TX_FLAG;
 
@@ -412,15 +419,6 @@ pub fn enqueue_product_reply_with_retry(
         return false;
     };
     enqueue_mesh_tx(&pkt, 0, retransmit)
-}
-
-/// Envelope and queue one product reply.
-///
-/// This is the response to a locally addressed product request, which carries no
-/// retransmission budget of its own; use [`enqueue_product_reply_with_retry`]
-/// when the request asked for retries.
-pub fn enqueue_product_reply(request: &PacketAttValue, response: &MeshResponse) -> bool {
-    enqueue_product_reply_with_retry(request, 0, response)
 }
 
 /// Stop a status read whose window has run past the radio's busy timeout.

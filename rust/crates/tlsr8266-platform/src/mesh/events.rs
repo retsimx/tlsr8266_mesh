@@ -65,7 +65,7 @@ pub(crate) fn peek_for_test() -> heapless::Vec<PairingEvent, PENDING_CAPACITY> {
 mod tests {
     use super::*;
     use crate::api::{AdminAction, CredentialChange};
-    use crate::ota::test_product::{take_events, TestProduct};
+    use crate::test_product::{take_events, TestProduct};
 
     fn fresh() {
         clear_for_test();

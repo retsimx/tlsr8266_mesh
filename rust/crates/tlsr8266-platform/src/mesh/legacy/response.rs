@@ -16,9 +16,8 @@ use super::{RSP_DEV_ADDR, RSP_GROUP1, RSP_GROUP2, RSP_GROUP3, RSP_USER_NOTIFY};
 /// source is this node little-endian, the vendor id sits at `val[1..3]` and
 /// `val[3..13]` starts zeroed.
 ///
-/// The vendor id is a parameter for the same reason as the rest: this runs in
-/// IRQ state, so the codec must not take a lock or read the radio/config
-/// globals. The caller passes the value it already owns.
+/// The vendor id is a parameter like the rest: the codec keeps no radio or
+/// configuration globals, so the caller passes the value it already owns.
 ///
 /// Returns `Err(())` **before touching `rsp`** for any other opcode: the status
 /// query belongs to the product and the OTA opcodes belong to the OTA seam, and

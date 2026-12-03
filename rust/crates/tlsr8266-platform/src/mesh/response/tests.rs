@@ -1,7 +1,7 @@
 //! Host tests for [`super`]: moved verbatim from `response/mod.rs`.
 
 use super::*;
-use crate::ota::test_product::TestProduct;
+use crate::test_product::TestProduct;
 use tlsr8266_hal::mcu::clock::fake_clock;
 
 // Numeric legacy opcodes: the platform does not name product constants.
@@ -501,37 +501,82 @@ fn test_add_status_holds_fifteen_distinct_sources() {
 
 // --- product replies ---------------------------------------------------
 
+/// A product reply writes only its own payload slot: the envelope fields the
+/// RF frame reserves around it stay on the template, and a reply wider than
+/// the honest 8-byte cap or with an opcode above `0x3f` is refused instead of
+/// silently corrupting the frame.
+///
+/// Regression for #145: the old `build_product_reply` accepted up to 20 bytes,
+/// so a 9-byte reply overwrote the response-indicator/hop/TTC block and a
+/// `0x40` opcode wrote into the command marker.
 #[test]
-fn test_product_reply_stamps_the_envelope() {
+fn product_reply_never_touches_envelope() {
     reset_response_state();
 
     let request = status_packet(0x1f, 0x0010, [0xAA, 0xBB, 0xCC]);
+    let request_value = request.att_cmd().value;
+    let template = *PKT_RESPONSE.lock();
+
     let mut response = MeshResponse::new();
-    response.command = [0x1b, 0, 0];
-    response.payload[0..6].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
-    response.len = 6;
+    response.op = RSP_STATUS;
+    response.payload = [1, 2, 3, 4, 5, 6, 7, 8];
+    response.len = 8;
 
-    assert!(enqueue_product_reply(&request.att_cmd().value, &response));
+    let reply = build_product_reply(&request_value, &response).expect("8-byte reply accepted");
 
-    let queue = crate::mesh::queues::MESH_TX_QUEUE.lock();
-    assert_eq!(queue.len(), 1);
-    let sent = &queue[0];
-    assert_eq!(sent.send_count, 0);
-    let head = sent.pkt.head();
+    // The reply reuses the historical response-frame template: the product
+    // cannot change the head lengths, and the mesh-TX marker is the only head
+    // edit the builder makes.
+    let head = reply.head();
     let dma_len = head.dma_len;
     let l2cap_len = head.l2cap_len;
     assert_eq!(dma_len, 0x27);
     assert_eq!(head.rf_len, 0x25);
     assert_eq!(l2cap_len, 0x21);
     assert_ne!(head._type & MESH_TX_FLAG, 0, "reply is marked for mesh TX");
-    let value = sent.pkt.att_cmd().value;
-    assert_eq!(value.sno, [0xAA, 0xBB, 0xCC]);
-    assert_eq!(value.dst, [0x1f, 0x00]);
-    assert_eq!(value.src, [0x10, 0x00]);
-    assert_eq!(value.val[0], 0x1b | RESPONSE_MARKER);
+
+    let value = reply.att_cmd().value;
+
     assert_eq!(&value.val[1..3], &0x1234u16.to_le_bytes());
-    assert_eq!(&value.val[3..9], &[1, 2, 3, 4, 5, 6]);
-    assert_eq!(value.val[PKT_VAL_MAC_APP_RESPONSE_TYPE], 0);
+    assert_eq!(&value.val[3..11], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(&value.val[11..13], &[0, 0], "the payload stops at 8 bytes");
+    assert_eq!(
+        &value.val[13..15],
+        &template.att_cmd().value.val[13..15],
+        "TTC and hop count stay on the template"
+    );
+    assert_eq!(
+        value.val[PKT_VAL_MAC_APP_RESPONSE_TYPE],
+        response_indicator(request_value.val[0] & 0x3f, &request_value.val[3..13])
+    );
+    assert_eq!(
+        &value.val[16..18],
+        &template.att_cmd().value.val[16..18],
+        "link interval and relay timing stay on the template"
+    );
+    assert_eq!(value.val[0], RSP_STATUS | RESPONSE_MARKER);
+
+    // Nine bytes no longer fits between the payload and the indicator, and an
+    // opcode above the six-bit vendor range would overwrite the command
+    // marker. Both are refused and queue nothing.
+    let mut too_long = response;
+    too_long.len = 9;
+    assert!(
+        !enqueue_product_reply_with_retry(&request_value, 0, &too_long),
+        "a 9-byte reply must be rejected"
+    );
+
+    let mut bad_op = response;
+    bad_op.op = 0x40;
+    assert!(
+        !enqueue_product_reply_with_retry(&request_value, 0, &bad_op),
+        "an op above 0x3f must be rejected"
+    );
+    assert_eq!(
+        crate::mesh::queues::tx_len_for_test(),
+        0,
+        "a rejected reply queues nothing"
+    );
 }
 
 #[test]
@@ -540,7 +585,7 @@ fn test_product_reply_keeps_the_request_retry_budget() {
 
     let request = status_packet(0x1f, 0x0010, [1, 2, 3]);
     let mut response = MeshResponse::new();
-    response.command = [0x1b, 0, 0];
+    response.op = RSP_STATUS;
     response.payload[0] = 0x42;
     response.len = 1;
 
@@ -552,18 +597,6 @@ fn test_product_reply_keeps_the_request_retry_budget() {
 
     let queue = crate::mesh::queues::MESH_TX_QUEUE.lock();
     assert_eq!(queue[0].send_count, 3);
-}
-
-#[test]
-fn test_product_reply_rejects_an_empty_reply() {
-    reset_response_state();
-    let request = status_packet(0x1f, 0x0010, [1, 2, 3]);
-
-    assert!(!enqueue_product_reply(
-        &request.att_cmd().value,
-        &MeshResponse::new()
-    ));
-    assert_eq!(crate::mesh::queues::tx_len_for_test(), 0);
 }
 
 // --- poll_status_notification ------------------------------------------
@@ -591,7 +624,7 @@ fn test_poll_status_notification_builds_a_node_report() {
     reset_response_state();
     node::MESH_NODE_REPORT_ENABLE.set(true);
     node::init_table();
-    node::update_local_status(&[0x11, 0x22]);
+    node::update_local_status([0x11, 0x22]);
 
     let report = poll_status_notification::<TestProduct>().expect("node report");
     let packet = report.packet;

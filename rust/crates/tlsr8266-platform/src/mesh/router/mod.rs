@@ -9,7 +9,8 @@
 //! 3. a response addressed to a connected central is forwarded into the status
 //!    window;
 //! 4. a locally addressed request is dispatched: legacy administration first,
-//!    the product only for a vendor opcode it owns;
+//!    then the product for a vendor opcode it owns; the platform replies iff the
+//!    product left a non-zero reply length;
 //! 5. a request that asks for it is acknowledged, a notification request is
 //!    answered, and a frame for another node is relayed with the historical
 //!    delay and retransmit count.
@@ -38,7 +39,7 @@ use tlsr8266_radio::types::{
 };
 use tlsr8266_radio::{radio_config, FrameAuth, FrameIngressTag, RadioFrame};
 
-use crate::api::{MeshRequest, MeshResponse, Product, ProductResult};
+use crate::api::{MeshRequest, MeshResponse, Product};
 use crate::mesh::codec::{self, ParsedFrame, PKT_COMMAND, PKT_RESPONSE};
 use crate::mesh::response::{self, BRIDGE_MAX_CNT};
 use crate::mesh::{addressing, admin, legacy, node, observations, queues, security};
@@ -456,7 +457,8 @@ fn update_remote_status(packet: &Packet) {
 }
 
 /// Dispatch one locally addressed request: legacy administration first, then
-/// the product (which never sees an administration opcode).
+/// the product (which never sees a decoded legacy administration command; which
+/// reserved opcodes reach it is issue #146's problem).
 ///
 /// An auxiliary RF request sends a product reply on RF immediately, inheriting
 /// the request's retransmit budget. A bridged request returns it to the caller,
@@ -472,12 +474,17 @@ fn dispatch_local<P: Product>(
         return None;
     }
 
-    let mut payload = [0u8; 17];
-    payload[0] = parsed.op;
-    payload[1..].copy_from_slice(&parsed.params);
-
     let mut response = MeshResponse::new();
-    if P::on_mesh(MeshRequest::new(&payload), &mut response) != ProductResult::Reply {
+    P::on_mesh(
+        MeshRequest {
+            op: parsed.op,
+            params: parsed.params,
+        },
+        &mut response,
+    );
+
+    // The product "replied" iff it left a non-zero length behind.
+    if response.len == 0 {
         return None;
     }
 

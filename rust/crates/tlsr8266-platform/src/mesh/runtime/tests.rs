@@ -3,7 +3,6 @@
 use super::*;
 use core::future::Future;
 use core::pin::pin;
-use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use mesh_protocol::packet_types::{PacketAttCmd, PacketAttValue, PacketAttWrite, PacketL2capHead};
@@ -12,11 +11,8 @@ use tlsr8266_hal::mcu::clock::fake_clock;
 use tlsr8266_radio::host_mmio::FakeMmio;
 use tlsr8266_radio::{FrameIngressTag, RadioFrame};
 
-use crate::api::{
-    MeshRequest, MeshResponse, PlatformEvent, ProductAttribute, ProductResult, RebootIndication,
-    StatusRequest, StatusResponse, UartRequest, UartResponse,
-};
 use crate::mesh::addressing;
+use crate::test_product::{mesh_calls, reset as reset_test_product, TestProduct};
 
 /// The node this device is in these tests.
 const DEVICE: u16 = 0x1234;
@@ -26,47 +22,6 @@ const REG_RND_NUMBER: u32 = 0x448;
 const REG_RF_CHANNEL: u32 = 0x40d;
 /// Vendor mesh channel id carried by bridged commands.
 const MESH_VENDOR_CHANNEL: u16 = 0xff03;
-
-static MESH_CALLS: AtomicU32 = AtomicU32::new(0);
-
-struct TestProduct;
-
-impl Product for TestProduct {
-    type GattId = ();
-
-    const PROFILE: &'static [ProductAttribute<Self::GattId>] = &[];
-
-    fn on_mesh(_request: MeshRequest<'_>, _response: &mut MeshResponse) -> ProductResult {
-        MESH_CALLS.fetch_add(1, Ordering::Relaxed);
-        ProductResult::Ignored
-    }
-
-    fn on_uart(_request: UartRequest<'_>, _response: &mut UartResponse) -> ProductResult {
-        ProductResult::Ignored
-    }
-
-    fn on_gatt_read(
-        _id: Self::GattId,
-        _request: tlsr8266_radio::GattReadRequest<'_>,
-    ) -> tlsr8266_radio::GattReadOutcome {
-        tlsr8266_radio::GattReadOutcome::Value(0)
-    }
-
-    fn on_gatt_write(
-        _id: Self::GattId,
-        _request: tlsr8266_radio::GattWriteRequest<'_>,
-    ) -> tlsr8266_radio::GattWriteOutcome {
-        tlsr8266_radio::GattWriteOutcome::Accepted
-    }
-
-    fn on_status(_request: StatusRequest, _response: &mut StatusResponse) -> ProductResult {
-        ProductResult::Ignored
-    }
-
-    fn on_event(_event: PlatformEvent) {}
-
-    fn on_pre_reboot(_indication: RebootIndication) {}
-}
 
 /// Every process-wide input the runtime reads or writes starts clean.
 fn reset() {
@@ -85,7 +40,7 @@ fn reset() {
     crate::uart::queues::reset_for_test();
     addressing::reset_for_test();
     addressing::set_device_address(DEVICE);
-    MESH_CALLS.store(0, Ordering::Relaxed);
+    reset_test_product();
     // A host is attached, so the report-only paths emit their observation.
     crate::mesh::observations::set_host_started(true);
     LAST_TX_PACKET.lock().take();
@@ -312,7 +267,7 @@ fn rx_iteration_routes_a_submitted_frame() {
     block_on(mesh_rx_iteration::<TestProduct>());
 
     assert_eq!(queues::MESH_RX_CHANNEL.len(), 0, "the frame was consumed");
-    assert_eq!(MESH_CALLS.load(Ordering::Relaxed), 1, "local delivery");
+    assert_eq!(mesh_calls(), 1, "local delivery");
     let observed = crate::uart::queues::TX_CHANNEL
         .try_receive()
         .expect("the host saw the routed frame");

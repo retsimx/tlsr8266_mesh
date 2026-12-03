@@ -12,12 +12,8 @@ use mesh_protocol::uart::{verify_crc, UartMsg, UART_PAYLOAD_MAX_SIZE};
 use tlsr8266_hal::common::sync::{CriticalSectionMutex, SimplifyLS};
 use tlsr8266_hal::mcu::clock::fake_clock;
 use tlsr8266_radio::host_mmio::FakeMmio;
-use tlsr8266_radio::{GattReadOutcome, GattReadRequest, GattWriteOutcome, GattWriteRequest};
 
-use crate::api::{
-    MeshRequest, MeshResponse, PlatformEvent, ProductAttribute, RebootIndication, StatusRequest,
-    StatusResponse,
-};
+use crate::api::{MeshRequest, MeshResponse, Product, ProductAttribute, UartRequest, UartResponse};
 use crate::mesh::{addressing, node, queues as mesh_queues};
 use crate::uart::queues;
 
@@ -32,12 +28,14 @@ const PRODUCT_OP: u8 = 0x80;
 
 /// How many times the product's UART ingress ran.
 static UART_CALLS: AtomicU32 = AtomicU32::new(0);
+/// Opcode the product last observed.
+static REQUEST_OP: AtomicU32 = AtomicU32::new(0);
 /// Payload length the product last observed.
 static REQUEST_LEN: AtomicU32 = AtomicU32::new(0);
 /// Payload bytes the product last observed.
 static REQUEST_BYTES: CriticalSectionMutex<[u8; UART_PAYLOAD_MAX_SIZE]> =
     CriticalSectionMutex::new([0; UART_PAYLOAD_MAX_SIZE]);
-/// How many payload bytes the product answers with; `0` means `Unsupported`.
+/// How many payload bytes the product answers with; `0` means no reply.
 static REPLY_LEN: AtomicU32 = AtomicU32::new(0);
 
 /// A product that records what it was handed and answers on demand.
@@ -48,19 +46,18 @@ impl Product for RecordingProduct {
 
     const PROFILE: &'static [ProductAttribute<Self::GattId>] = &[];
 
-    fn on_mesh(_request: MeshRequest<'_>, _response: &mut MeshResponse) -> ProductResult {
-        ProductResult::Ignored
-    }
+    fn on_mesh(_request: MeshRequest, _response: &mut MeshResponse) {}
 
-    fn on_uart(request: UartRequest<'_>, response: &mut UartResponse) -> ProductResult {
+    fn on_uart(request: UartRequest<'_>, response: &mut UartResponse) {
         UART_CALLS.fetch_add(1, Ordering::Relaxed);
+        REQUEST_OP.store(u32::from(request.op), Ordering::Relaxed);
         REQUEST_LEN.store(request.payload.len() as u32, Ordering::Relaxed);
         let copied = request.payload.len().min(UART_PAYLOAD_MAX_SIZE);
         REQUEST_BYTES.lock()[..copied].copy_from_slice(&request.payload[..copied]);
 
         let requested = REPLY_LEN.load(Ordering::Relaxed) as usize;
         if requested == 0 {
-            return ProductResult::Unsupported;
+            return;
         }
 
         let len = requested.min(response.payload.len());
@@ -68,24 +65,7 @@ impl Product for RecordingProduct {
             *byte = 0xA0 + index as u8;
         }
         response.len = len as u8;
-        ProductResult::Reply
     }
-
-    fn on_gatt_read(_id: Self::GattId, _request: GattReadRequest<'_>) -> GattReadOutcome {
-        GattReadOutcome::Value(0)
-    }
-
-    fn on_gatt_write(_id: Self::GattId, _request: GattWriteRequest<'_>) -> GattWriteOutcome {
-        GattWriteOutcome::Accepted
-    }
-
-    fn on_status(_request: StatusRequest, _response: &mut StatusResponse) -> ProductResult {
-        ProductResult::Ignored
-    }
-
-    fn on_event(_event: PlatformEvent) {}
-
-    fn on_pre_reboot(_indication: RebootIndication) {}
 }
 
 /// Every process-wide input the bridge reads or writes starts clean.
@@ -97,6 +77,7 @@ fn reset() {
     addressing::set_device_address(0);
     node::reset_for_test();
     UART_CALLS.store(0, Ordering::Relaxed);
+    REQUEST_OP.store(0, Ordering::Relaxed);
     REQUEST_LEN.store(0, Ordering::Relaxed);
     REQUEST_BYTES.lock().fill(0);
     REPLY_LEN.store(0, Ordering::Relaxed);
@@ -328,7 +309,10 @@ fn test_reserved_opcode_reaches_the_product_with_the_39_byte_payload() {
         &frame.data[UART_PAYLOAD_OFFSET..UART_CRC_OFFSET]
     );
     assert_eq!(dispatch.sno, [0; 3]);
-    assert!(dispatch.reply.is_none(), "Unsupported emits nothing");
+    assert!(
+        dispatch.reply.is_none(),
+        "an empty response (len == 0) emits nothing"
+    );
     assert_eq!(
         mesh_queues::tx_len_for_test(),
         0,
@@ -338,7 +322,40 @@ fn test_reserved_opcode_reaches_the_product_with_the_39_byte_payload() {
     assert_eq!(queues::TX_CHANNEL.len(), 0);
 }
 
-/// `ProductResult::Reply` emits a frame with the same opcode, the response length
+/// Two distinct product opcodes reach the product as distinct requests, and
+/// each reply is framed with the opcode the host sent.
+///
+/// Regression for #145: before `Product::on_uart` carried `request.op`, a
+/// product could only guess its command from the payload, so `0x80` and `0x81`
+/// were indistinguishable requests.
+#[test]
+fn product_receives_its_opcode() {
+    reset();
+    REPLY_LEN.store(2, Ordering::Relaxed);
+
+    for op in [0x80u8, 0x81] {
+        let dispatch = dispatch::<RecordingProduct>(&frame_with_op(op));
+
+        assert_eq!(
+            REQUEST_OP.load(Ordering::Relaxed) as u8,
+            op,
+            "the product must see the opcode it was sent"
+        );
+        let reply = dispatch.reply.expect("a non-empty response emits a frame");
+        assert_eq!(
+            reply.data[MSG_TYPE_INDEX], op,
+            "the reply is framed with the request's opcode"
+        );
+        assert_eq!(
+            &reply.data[UART_PAYLOAD_OFFSET..UART_PAYLOAD_OFFSET + 2],
+            &[0xA0, 0xA1]
+        );
+    }
+
+    assert_eq!(UART_CALLS.load(Ordering::Relaxed), 2);
+}
+
+/// A non-empty response emits a frame with the same opcode, the response length
 /// and a valid CRC.
 #[test]
 fn test_product_reply_emits_a_frame_with_the_same_opcode_and_a_valid_crc() {
@@ -368,7 +385,7 @@ fn test_product_reply_emits_a_frame_with_the_same_opcode_and_a_valid_crc() {
     );
 }
 
-/// `ProductResult::Unsupported` emits nothing and is still ACKed with zeros.
+/// An empty response emits nothing and is still ACKed with zeros.
 #[test]
 fn test_product_unsupported_emits_no_reply() {
     reset();

@@ -78,7 +78,6 @@ pub(super) fn on_pre_reboot(indication: RebootIndication) {
             blink_ota_led_ok(crate::config::OTA_LED as u32);
         }
         RebootIndication::OtaFailure => blink_ota_led_error(crate::config::OTA_LED as u32),
-        RebootIndication::UserReset => {}
     }
 }
 
@@ -105,10 +104,11 @@ fn blink_ota_led_error(pin: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::product::LightPlatform;
+    use crate::product::LightProduct;
     use tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog;
     use tlsr8266_hal::mcu::clock::fake_clock;
     use tlsr8266_pac::fake_mmio::FakeMmio;
+    use tlsr8266_platform::api::Product;
 
     /// `reg_gpio_gpio_func`: GPIO-function select register base.
     const REG_GPIO_GPIO_FUNC: u32 = 0x586;
@@ -139,7 +139,7 @@ mod tests {
 
     /// The product handler is the only writer here: nothing else drives the
     /// light event seam in this test, so a pending event can only have come
-    /// from `LightPlatform::on_event`. The group id is non-zero and not a
+    /// from `LightProduct::on_event`. The group id is non-zero and not a
     /// compiled-in default, so the indication cannot be attributed to a
     /// pre-set or re-derived value.
     #[test]
@@ -151,7 +151,7 @@ mod tests {
             "precondition: nothing is pending"
         );
 
-        LightPlatform::on_event(PlatformEvent::GroupChanged {
+        LightProduct::on_event(PlatformEvent::GroupChanged {
             added: false,
             group: 0x80F0,
         });
@@ -175,7 +175,7 @@ mod tests {
             "precondition: nothing is pending"
         );
 
-        LightPlatform::on_event(PlatformEvent::AddressAssigned { addr: 0x1234 });
+        LightProduct::on_event(PlatformEvent::AddressAssigned { addr: 0x1234 });
 
         assert_eq!(
             crate::light::effects::pending_event(),
@@ -211,7 +211,7 @@ mod tests {
             );
         }
 
-        LightPlatform::on_event(PlatformEvent::AddressAssigned { addr: 0x1234 });
+        LightProduct::on_event(PlatformEvent::AddressAssigned { addr: 0x1234 });
         {
             let table = tlsr8266_platform::mesh::node::MESH_NODE_ST.lock();
             assert_eq!(
@@ -238,7 +238,7 @@ mod tests {
 
         for event in events {
             crate::light::effects::reset_for_test();
-            LightPlatform::on_event(event);
+            LightProduct::on_event(event);
 
             assert_eq!(
                 crate::light::effects::pending_event(),
@@ -263,7 +263,7 @@ mod tests {
     fn ota_failure_indication_runs_the_bounded_blink_only() {
         reset_fakes();
 
-        LightPlatform::on_pre_reboot(RebootIndication::OtaFailure);
+        LightProduct::on_pre_reboot(RebootIndication::OtaFailure);
 
         let (_, port_offset) = led_pin();
 
@@ -293,7 +293,7 @@ mod tests {
     fn ota_success_indication_uses_the_hal_blink() {
         reset_fakes();
 
-        LightPlatform::on_pre_reboot(RebootIndication::OtaSuccess);
+        LightProduct::on_pre_reboot(RebootIndication::OtaSuccess);
 
         assert!(
             !fake_clock::sleeps().is_empty(),
@@ -308,16 +308,5 @@ mod tests {
             writes_to(0x6f).is_empty(),
             "the product must never latch the reset itself"
         );
-    }
-
-    /// A user reset carries no OTA indication at all.
-    #[test]
-    fn user_reset_indication_is_a_no_op() {
-        reset_fakes();
-
-        LightPlatform::on_pre_reboot(RebootIndication::UserReset);
-
-        assert!(FakeMmio::writes().is_empty(), "a user reset lights nothing");
-        assert!(fake_clock::sleeps().is_empty());
     }
 }

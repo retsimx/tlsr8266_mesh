@@ -6,9 +6,11 @@
 //! ages it once per `MESH_STATUS_SWEEP_MS` until the derived deadline passes and
 //! the node is marked offline again.
 //!
-//! Status parameters (`par`) are opaque here. The platform moves those bytes
-//! between the wire, the node table, the BLE node report and the host
-//! observation frames; the product gives them meaning.
+//! The two status parameter bytes ([`MESH_NODE_ST_PAR_LEN`]) are the node's
+//! advertised mesh status record. The platform carries them verbatim between the
+//! node table, the BLE node report and the host observation frames; the product
+//! decides what they mean and publishes its own pair through
+//! [`update_local_status`].
 //!
 //! # Wire contracts
 //!
@@ -590,15 +592,18 @@ pub fn init_table() {
 
 /// Replace this device's advertised status parameters.
 ///
-/// The parameters are opaque bytes copied verbatim. The local record is marked
-/// online, its change bit is set, and one UART observation is emitted so the host
-/// sees the device's own state change.
-pub fn update_local_status(val_par: &[u8]) {
+/// The two bytes are the node's advertised mesh status record. The platform
+/// carries them verbatim to the BLE node report and the host observation frames;
+/// the UART host is shown `par[0] != 0` as the node's on/off bit
+/// (`UartMsg::NodeStatus`). The local record is marked online, its change bit is
+/// set, and — when host observations are enabled — one UART observation is
+/// emitted so the host sees the device's own state change.
+pub fn update_local_status(par: [u8; MESH_NODE_ST_PAR_LEN]) {
     let val;
     {
         let mut mesh_node_st = MESH_NODE_ST.lock();
 
-        mesh_node_st[0].val.par.copy_from_slice(val_par);
+        mesh_node_st[0].val.par = par;
         mesh_node_st[0].miss = 1;
 
         // Mark this device for status change reporting (bit 0 = this device).

@@ -58,17 +58,19 @@ trailer, so an ACK is a well-formed 44-byte packet like any other.
 | `0x80`–`0xFE` | Product opcodes | Reserved for product-local commands |
 
 Only this range is forwarded to a product handler: the firmware hands the product
-the 39-byte payload and frames any reply with the same opcode. `0xFF` is the ACK
-code and stays outside the range, as do the platform opcodes `0x01`–`0x07`. No
-product opcode exists yet — this firmware's product rejects one as `Unsupported`,
-so a frame in this range is acknowledged with a zero sequence number and produces
-no reply.
+the opcode it was sent (`UartRequest::op`) and the 39-byte payload, and frames
+any reply with the same opcode. `0xFF` is the ACK code and stays outside the
+range, as do the platform opcodes `0x01`–`0x07`. A product reports "no reply" by
+leaving its response length at zero; there is no result enum to return and no
+`Unsupported` outcome, because a frame outside this range never reaches the
+product and is acknowledged with a zero sequence number instead.
 
 A product reply is queued for the transmit task while the request's ACK takes the
 direct path, so a reply may reach the host **before** the ACK for the same
 request. Correlate them by opcode and by the ACK counter in byte 0, never by
-arrival order. No shipped product replies today, so this is unobservable in
-practice.
+arrival order. The fixture replies to `0x80` with one byte of switch state (`1`
+when the switch is on); the lamp has no product UART opcode and does not reply,
+so for the shipped image this is unobservable in practice.
 
 ## OTA Sub-Commands
 

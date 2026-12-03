@@ -45,9 +45,6 @@ pub mod mesh;
 pub mod storage;
 pub mod uart;
 
-#[cfg(test)]
-pub(crate) mod test_product;
-
 pub use boot::{handle_ota_update, ota_boot_copy, OtaBootConfig};
 pub use engine::{
     finish_and_reboot, is_gatt_ota_in_progress, is_mesh_ota_blocked, is_timeout_expired,
@@ -106,9 +103,9 @@ mod tests {
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
     use tlsr8266_hal::mcu::clock::fake_clock;
 
-    use super::test_product::TestProduct;
     use super::{check_ota_area_startup, engine, gatt, mesh};
     use crate::config::FirmwareIdentity;
+    use crate::test_product::TestProduct;
 
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),

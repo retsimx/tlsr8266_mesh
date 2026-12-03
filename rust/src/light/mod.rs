@@ -21,7 +21,6 @@ pub mod transitions;
 use mesh_protocol::legacy::light::{
     LGT_CMD_LIGHT_ONOFF, LGT_CMD_SET_LIGHT, LIGHT_OFF_PARAM, LIGHT_ON_PARAM,
 };
-use mesh_protocol::platform::MESH_NODE_ST_PAR_LEN;
 
 use transitions::{is_light_off, LIGHT_CMD_CHANNEL, LIGHT_HW};
 
@@ -53,13 +52,12 @@ pub fn device_status_update() {
     // must not run inside the critical section.
     let on = if is_light_off() { 0 } else { 1 };
 
-    // packet
-    let mut st_val_par: [u8; MESH_NODE_ST_PAR_LEN] = [0xff; MESH_NODE_ST_PAR_LEN];
+    // The status parameter block is the advertised on/off byte plus its
+    // reserved companion byte; the publisher's `[u8; MESH_NODE_ST_PAR_LEN]`
+    // signature fixes the length, exactly as the fixture's literal does.
+    let st_val_par = [on, 0xff];
 
-    st_val_par[0] = on;
-    st_val_par[1] = 0xff;
-
-    tlsr8266_platform::mesh::node::update_local_status(&st_val_par);
+    tlsr8266_platform::mesh::node::update_local_status(st_val_par);
 
     #[cfg(test)]
     status_probe::record(&st_val_par);
@@ -67,7 +65,7 @@ pub fn device_status_update() {
 
 /// Queue one decoded frame for [`light_manager_task`].
 ///
-/// Dropped when the queue is full: an IRQ-side caller must never block, and a
+/// Dropped when the queue is full: the mesh callback must never block, and a
 /// lost frame is the pre-existing back-pressure policy.
 pub fn send_light_commands(batch: LightCommandBatch) {
     let _ = LIGHT_CMD_CHANNEL.try_send(batch);
@@ -75,9 +73,9 @@ pub fn send_light_commands(batch: LightCommandBatch) {
 
 /// The one owner of the light command queue.
 ///
-/// Runs in thread mode: the mesh ingress only enqueues, and every lamp effect
-/// (the [`LIGHT_HW`] transition, the PWM writes and the status report) happens
-/// here, outside the interrupt that received the frame.
+/// Runs in its own Embassy task: the mesh ingress only enqueues, and every lamp
+/// effect (the [`LIGHT_HW`] transition, the PWM writes and the status report)
+/// happens here, never in the callback that received the frame.
 #[coverage(off)]
 pub async fn light_manager_task() {
     loop {

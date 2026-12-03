@@ -17,7 +17,7 @@
 
 use mesh_protocol::mesh_types::OtaState;
 
-use crate::api::Product;
+use crate::api::{PlatformEvent, Product};
 use crate::config::FirmwareIdentity;
 use crate::window::{self, OtaClaimant};
 
@@ -52,6 +52,8 @@ pub fn start_ota<P: Product>(
 
     engine::begin_mesh_session();
     tlsr8266_hal::pm::set_reboot_ota_active(true);
+    // The claim succeeded: the product hears about the session exactly once.
+    P::on_event(PlatformEvent::OtaStarted);
     (version, true)
 }
 
@@ -111,7 +113,7 @@ pub fn ota_data<P: Product>(params: &[u8], final_chunk: bool) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ota::test_product::TestProduct;
+    use crate::test_product::TestProduct;
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
     use tlsr8266_hal::mcu::clock::fake_clock;
 
@@ -147,6 +149,41 @@ mod tests {
         assert_eq!(version, 0x1122_3344u32.to_le_bytes());
         assert!(engine::is_mesh_ota_blocked());
         assert_eq!(window::active_ota_claimant(), Some(OtaClaimant::Mesh));
+
+        reset();
+    }
+
+    /// A claimed mesh session delivers exactly one `OtaStarted`; a refused
+    /// start delivers none.
+    ///
+    /// Regression for #145: the session-start event did not exist, so a product
+    /// could not tell a mesh OTA start from any other window activity.
+    #[test]
+    fn mesh_start_emits_ota_started() {
+        reset();
+        crate::test_product::reset();
+
+        assert!(start_ota::<TestProduct>(IDENTITY, || true).1);
+        let events = crate::test_product::take_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| **event == PlatformEvent::OtaStarted)
+                .count(),
+            1,
+            "a claimed session delivers exactly one OtaStarted"
+        );
+
+        // A GATT transfer holds the window: the mesh start is refused and must
+        // not emit anything.
+        reset();
+        crate::test_product::reset();
+        engine::set_in_progress_for_test(true);
+        assert!(!start_ota::<TestProduct>(IDENTITY, || true).1);
+        assert!(
+            crate::test_product::take_events().is_empty(),
+            "a refused start delivers no event"
+        );
 
         reset();
     }

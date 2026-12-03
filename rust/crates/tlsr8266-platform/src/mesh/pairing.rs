@@ -3461,13 +3461,13 @@ mod tests {
 
     // --- Pairing attribute handlers ---
 
-    type Radio = crate::coex::PlatformRadio<crate::ota::test_product::TestProduct>;
+    type Radio = crate::coex::PlatformRadio<crate::test_product::TestProduct>;
 
     /// The GATT backend's pairing-write path: the protocol first, then the
     /// product hears what the peer wrote.
     fn pair_attribute_write(payload: &[u8]) {
         pair_write_payload(payload);
-        crate::mesh::events::deliver::<crate::ota::test_product::TestProduct>();
+        crate::mesh::events::deliver::<crate::test_product::TestProduct>();
     }
 
     #[test]
@@ -3558,7 +3558,7 @@ mod tests {
     #[test]
     fn test_deferred_read_delivers_the_deleted_pairing_event_to_the_product() {
         use crate::api::PlatformEvent;
-        use crate::ota::test_product::take_events;
+        use crate::test_product::take_events;
         use tlsr8266_radio::RadioCoexistence;
 
         reset_host_fakes();
@@ -3584,7 +3584,7 @@ mod tests {
     #[test]
     fn test_pair_write_delivers_the_provisioned_event_to_the_product() {
         use crate::api::PlatformEvent;
-        use crate::ota::test_product::take_events;
+        use crate::test_product::take_events;
 
         reset_host_fakes();
         let _ = take_events();

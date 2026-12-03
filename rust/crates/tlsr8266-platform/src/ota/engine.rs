@@ -23,7 +23,7 @@ use tlsr8266_hal::mcu::irq_i::irq_disable;
 use tlsr8266_hal::pm::mcu_sw_reboot;
 use tlsr8266_radio::ConnectionPlan;
 
-use crate::api::{PlatformEvent, Product, RebootIndication};
+use crate::api::{Product, RebootIndication};
 use crate::window;
 
 use super::fsm::{self, OtaChunkDecision};
@@ -453,19 +453,17 @@ pub fn on_frame_error<P: Product>() {
 /// deliberately leaves the staging area dirty for the next boot's
 /// [`super::check_ota_area_startup`] instead of erasing it here.
 ///
-/// The platform never lights an indicator itself; the product hears
-/// [`PlatformEvent::OtaCompleted`] / [`PlatformEvent::OtaFailed`] and is then
-/// asked for its synchronous pre-reboot indication.
+/// The product is told only through its synchronous pre-reboot indication. A
+/// mesh OTA that times out in the `Continue` state reboots with no event and no
+/// [`Product::on_pre_reboot`] call: that legacy gap is kept on purpose.
 pub fn finish_and_reboot<P: Product>(state: OtaState) {
     match state {
         OtaState::Ok => {
             storage::arm_ready_flag();
-            P::on_event(PlatformEvent::OtaCompleted);
             P::on_pre_reboot(RebootIndication::OtaSuccess);
         }
         OtaState::Error => {
             storage::erase_staging_area();
-            P::on_event(PlatformEvent::OtaFailed);
             P::on_pre_reboot(RebootIndication::OtaFailure);
         }
         _ => {}
@@ -763,7 +761,7 @@ pub fn request_termination() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ota::test_product::TestProduct;
+    use crate::test_product::TestProduct;
     use crate::window::{self, OtaClaimant, StagedOtaSlot};
     use mesh_protocol::crc::crc16;
     use mesh_protocol::platform::START_UP_FLAG;
@@ -879,6 +877,7 @@ mod tests {
     #[test]
     fn terminate_countdown_arms_at_six_and_reboots() {
         reset();
+        let _ = crate::test_product::take_reboots();
         seed_valid_staged_header();
         set_in_progress_for_test(true);
         set_finished_flag_for_test(OtaState::Ok);
@@ -903,6 +902,11 @@ mod tests {
             READY_FLAG,
             "the Ok finish arms the boot-time sentinel"
         );
+        assert_eq!(
+            crate::test_product::take_reboots().as_slice(),
+            &[RebootIndication::OtaSuccess],
+            "the Ok finish delivers one success indication"
+        );
 
         reset();
     }
@@ -910,6 +914,7 @@ mod tests {
     #[test]
     fn four_second_deadline_reboots_without_a_terminate_request() {
         reset();
+        let _ = crate::test_product::take_reboots();
         seed_valid_staged_header();
         set_in_progress_for_test(true);
         set_finished_flag_for_test(OtaState::Ok);
@@ -928,6 +933,11 @@ mod tests {
             ConnectionPlan::Disconnect
         ));
         assert_eq!(ready_flag(), READY_FLAG);
+        assert_eq!(
+            crate::test_product::take_reboots().as_slice(),
+            &[RebootIndication::OtaSuccess],
+            "the forced Ok reboot still indicates success once"
+        );
 
         reset();
     }
@@ -957,6 +967,7 @@ mod tests {
     #[test]
     fn failed_link_disconnect_discards_the_staged_image() {
         reset();
+        let _ = crate::test_product::take_reboots();
         set_in_progress_for_test(true);
         FakeFlash::write_slice(STAGING, &[0x33]);
 
@@ -965,6 +976,11 @@ mod tests {
         let mut staged = [0u8; 1];
         FakeFlash::read_slice(STAGING, &mut staged);
         assert_eq!(staged, [0xff]);
+        assert_eq!(
+            crate::test_product::take_reboots().as_slice(),
+            &[RebootIndication::OtaFailure],
+            "a lost link fails the product indication"
+        );
 
         reset();
     }
@@ -1046,6 +1062,7 @@ mod tests {
     #[test]
     fn unanswered_finish_state_reboots_without_erasing_the_staging_area() {
         reset();
+        let _ = crate::test_product::take_reboots();
         FakeFlash::write_slice(STAGING, &[0x11, 0x22]);
         FakeAnalog::set(REGA_RESET_SENTINEL, SENTINEL_RUNNING);
 
@@ -1060,6 +1077,10 @@ mod tests {
             FakeAnalog::get(REGA_RESET_SENTINEL),
             SENTINEL_CLEAN_REBOOT,
             "the reset latch is written even without a decision"
+        );
+        assert!(
+            crate::test_product::reboots().is_empty(),
+            "the Continue reboot is silent: no event and no pre-reboot indication"
         );
 
         reset();
@@ -1251,7 +1272,7 @@ mod tests {
         use crate::ota::gatt;
 
         reset();
-        let _ = crate::ota::test_product::take_events();
+        let _ = crate::test_product::take_reboots();
         crate::mesh::security::set_paired_login(true);
 
         gatt::on_write::<TestProduct>(23, &gatt_bridge_frame(0, 0xA5));
@@ -1272,9 +1293,7 @@ mod tests {
         assert_eq!(current_flash_address_for_test(), 32);
         assert_eq!(accepted_index_for_test(), 1);
         assert!(
-            !crate::ota::test_product::take_events()
-                .iter()
-                .any(|e| matches!(e, PlatformEvent::OtaFailed)),
+            !crate::test_product::take_reboots().contains(&RebootIndication::OtaFailure),
             "recovered retries must not report a failure"
         );
 
@@ -1288,7 +1307,7 @@ mod tests {
     #[test]
     fn exhausted_attempts_finish_error_without_publishing_the_index() {
         reset();
-        let _ = crate::ota::test_product::take_events();
+        let _ = crate::test_product::take_reboots();
 
         assert_eq!(gatt_chunk(0, &[0xA5; 16]), ChunkOutcome::Continue);
         assert_eq!(accepted_index_for_test(), 0);
@@ -1309,10 +1328,10 @@ mod tests {
         assert_eq!(finish_status(), OtaState::Error);
 
         finish_and_reboot::<TestProduct>(OtaState::Error);
-        let events = crate::ota::test_product::take_events();
-        assert!(
-            events.iter().any(|e| matches!(e, PlatformEvent::OtaFailed)),
-            "the product must observe the failure event"
+        assert_eq!(
+            crate::test_product::take_reboots().as_slice(),
+            &[RebootIndication::OtaFailure],
+            "the product must observe the failure indication"
         );
         assert_eq!(FakeFlash::erase_count(STAGING), 1);
 
@@ -1328,7 +1347,7 @@ mod tests {
         use crate::ota::gatt;
 
         reset();
-        let _ = crate::ota::test_product::take_events();
+        let _ = crate::test_product::take_reboots();
         crate::mesh::security::set_paired_login(true);
         fake_clock::set_ticks(0);
 
@@ -1345,9 +1364,7 @@ mod tests {
         ));
         assert_eq!(finish_status(), OtaState::Error);
         assert!(
-            !crate::ota::test_product::take_events()
-                .iter()
-                .any(|e| matches!(e, PlatformEvent::OtaFailed)),
+            !crate::test_product::take_reboots().contains(&RebootIndication::OtaFailure),
             "the failure is reported by the funnel, not by the retry loop"
         );
 
@@ -1358,11 +1375,10 @@ mod tests {
             ConnectionPlan::Disconnect
         ));
 
-        assert!(
-            crate::ota::test_product::take_events()
-                .iter()
-                .any(|e| matches!(e, PlatformEvent::OtaFailed)),
-            "the product must observe the failure event"
+        assert_eq!(
+            crate::test_product::take_reboots().as_slice(),
+            &[RebootIndication::OtaFailure],
+            "the product must observe the failure indication"
         );
         assert!(FakeFlash::erase_count(STAGING) >= 1);
         assert_eq!(staged_bytes(0), [0xFF; 16], "staging is blank again");
@@ -1406,7 +1422,7 @@ mod tests {
     #[test]
     fn retries_do_not_extend_the_timeout_and_a_silent_peer_still_expires() {
         reset();
-        let _ = crate::ota::test_product::take_events();
+        let _ = crate::test_product::take_reboots();
         set_in_progress_for_test(true);
         set_timeout_for_test(5);
 
@@ -1426,9 +1442,11 @@ mod tests {
             ConnectionPlan::Disconnect
         ));
         assert_eq!(FakeFlash::erase_count(STAGING), 1);
-        assert!(crate::ota::test_product::take_events()
-            .iter()
-            .any(|e| matches!(e, PlatformEvent::OtaFailed)));
+        assert_eq!(
+            crate::test_product::take_reboots().as_slice(),
+            &[RebootIndication::OtaFailure],
+            "an expired silent peer fails the product indication"
+        );
 
         reset();
     }

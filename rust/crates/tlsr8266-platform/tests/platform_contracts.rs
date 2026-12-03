@@ -5,7 +5,7 @@
 //! them (epic #111 audit). A placeholder that no test ever runs is free to rot.
 
 use mesh_protocol::packet_types::PacketL2capHead;
-use tlsr8266_platform::api::{PlatformEvent, Product, RebootIndication};
+use tlsr8266_platform::api::{MeshRequest, MeshResponse, Product};
 use tlsr8266_platform::coex::PlatformRadio;
 use tlsr8266_platform::config::FirmwareIdentity;
 use tlsr8266_radio::{
@@ -21,44 +21,7 @@ impl Product for FixtureProduct {
 
     const PROFILE: &'static [tlsr8266_platform::api::ProductAttribute<Self::GattId>] = &[];
 
-    fn on_mesh(
-        _request: tlsr8266_platform::api::MeshRequest<'_>,
-        _response: &mut tlsr8266_platform::api::MeshResponse,
-    ) -> tlsr8266_platform::api::ProductResult {
-        tlsr8266_platform::api::ProductResult::Ignored
-    }
-
-    fn on_uart(
-        _request: tlsr8266_platform::api::UartRequest<'_>,
-        _response: &mut tlsr8266_platform::api::UartResponse,
-    ) -> tlsr8266_platform::api::ProductResult {
-        tlsr8266_platform::api::ProductResult::Ignored
-    }
-
-    fn on_gatt_read(
-        id: Self::GattId,
-        _request: tlsr8266_radio::GattReadRequest<'_>,
-    ) -> tlsr8266_radio::GattReadOutcome {
-        match id {}
-    }
-
-    fn on_gatt_write(
-        id: Self::GattId,
-        _request: tlsr8266_radio::GattWriteRequest<'_>,
-    ) -> tlsr8266_radio::GattWriteOutcome {
-        match id {}
-    }
-
-    fn on_status(
-        _request: tlsr8266_platform::api::StatusRequest,
-        _response: &mut tlsr8266_platform::api::StatusResponse,
-    ) -> tlsr8266_platform::api::ProductResult {
-        tlsr8266_platform::api::ProductResult::Ignored
-    }
-
-    fn on_event(_event: PlatformEvent) {}
-
-    fn on_pre_reboot(_indication: RebootIndication) {}
+    fn on_mesh(_request: MeshRequest, _response: &mut MeshResponse) {}
 }
 
 fn packet() -> mesh_protocol::packet_types::Packet {

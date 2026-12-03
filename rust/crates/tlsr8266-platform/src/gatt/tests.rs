@@ -20,11 +20,8 @@ use tlsr8266_hal::common::sync::SimplifyLS;
 use tlsr8266_radio::{AttrPermissions, AttrRole, AttrUuid, CompiledAttr, GattServer};
 
 use super::{AttrBinding, PlatformGatt};
-use crate::api::{
-    MeshRequest, MeshResponse, PlatformEvent, Product, ProductAttribute, ProductResult,
-    RebootIndication, StatusRequest, StatusResponse, UartRequest, UartResponse,
-};
-use crate::ota::test_product::TestProduct;
+use crate::api::{MeshRequest, MeshResponse, Product, ProductAttribute};
+use crate::test_product::TestProduct;
 
 static GATT_SERIAL: Mutex<()> = Mutex::new(());
 
@@ -680,13 +677,7 @@ impl Product for AppendedProduct {
     type GattId = AppendedGattId;
     const PROFILE: &'static [ProductAttribute<Self::GattId>] = &APPENDED_PROFILE;
 
-    fn on_mesh(_request: MeshRequest<'_>, _response: &mut MeshResponse) -> ProductResult {
-        ProductResult::Ignored
-    }
-
-    fn on_uart(_request: UartRequest<'_>, _response: &mut UartResponse) -> ProductResult {
-        ProductResult::Ignored
-    }
+    fn on_mesh(_request: MeshRequest, _response: &mut MeshResponse) {}
 
     fn on_gatt_read(
         _id: Self::GattId,
@@ -703,14 +694,6 @@ impl Product for AppendedProduct {
         APPENDED_WRITES.fetch_add(1, Ordering::Relaxed);
         tlsr8266_radio::GattWriteOutcome::Accepted
     }
-
-    fn on_status(_request: StatusRequest, _response: &mut StatusResponse) -> ProductResult {
-        ProductResult::Ignored
-    }
-
-    fn on_event(_event: PlatformEvent) {}
-
-    fn on_pre_reboot(_indication: RebootIndication) {}
 }
 
 #[test]

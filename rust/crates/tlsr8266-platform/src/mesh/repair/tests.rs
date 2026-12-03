@@ -10,7 +10,7 @@ use crate::mesh::addressing::{set_device_address, set_validation_pending, valida
 use crate::mesh::persistence::PAIR_CONFIG_VALID_FLAG;
 use crate::mesh::queues;
 use crate::mesh::security::set_current_access_code;
-use crate::ota::test_product::{take_events, TestProduct};
+use crate::test_product::{take_events, TestProduct};
 use crate::{
     current_access_code, is_mesh_pair_enabled, pair_credentials_snapshot,
     reset_radio_state_for_test, set_mesh_pair_enabled, set_pair_config_mesh_credentials,
@@ -173,46 +173,11 @@ impl Product for ProbeProduct {
 
     const PROFILE: &'static [crate::api::ProductAttribute<Self::GattId>] = &[];
 
-    fn on_mesh(
-        _request: crate::api::MeshRequest<'_>,
-        _response: &mut crate::api::MeshResponse,
-    ) -> crate::api::ProductResult {
-        crate::api::ProductResult::Ignored
-    }
-
-    fn on_uart(
-        _request: crate::api::UartRequest<'_>,
-        _response: &mut crate::api::UartResponse,
-    ) -> crate::api::ProductResult {
-        crate::api::ProductResult::Ignored
-    }
-
-    fn on_gatt_read(
-        _id: Self::GattId,
-        _request: tlsr8266_radio::GattReadRequest<'_>,
-    ) -> tlsr8266_radio::GattReadOutcome {
-        tlsr8266_radio::GattReadOutcome::Value(0)
-    }
-
-    fn on_gatt_write(
-        _id: Self::GattId,
-        _request: tlsr8266_radio::GattWriteRequest<'_>,
-    ) -> tlsr8266_radio::GattWriteOutcome {
-        tlsr8266_radio::GattWriteOutcome::Accepted
-    }
-
-    fn on_status(
-        _request: crate::api::StatusRequest,
-        _response: &mut crate::api::StatusResponse,
-    ) -> crate::api::ProductResult {
-        crate::api::ProductResult::Ignored
-    }
+    fn on_mesh(_request: crate::api::MeshRequest, _response: &mut crate::api::MeshResponse) {}
 
     fn on_event(event: PlatformEvent) {
         unlocked_event::record(event);
     }
-
-    fn on_pre_reboot(_indication: crate::api::RebootIndication) {}
 }
 
 // --- mesh_pair_init Tests ---

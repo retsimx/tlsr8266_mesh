@@ -60,10 +60,6 @@ pub enum AttrBinding<Id: Copy + 'static> {
 pub struct PlatformGatt<P: Product>(PhantomData<P>);
 
 impl<P: Product> PlatformGatt<P> {
-    pub const fn new() -> Self {
-        Self(PhantomData)
-    }
-
     /// The deployed 28-entry platform slice, built once per product id type.
     const LEGACY_ATTRS: [CompiledAttr<AttrBinding<P::GattId>>; 28] = legacy_attrs!();
 
@@ -90,12 +86,6 @@ impl<P: Product> PlatformGatt<P> {
             platform: platform_attrs,
             product: P::PROFILE,
         }
-    }
-}
-
-impl<P: Product> Default for PlatformGatt<P> {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

@@ -1042,7 +1042,7 @@ fn test_update_local_status_stores_the_parameters() {
     reset_node_state();
     observations::set_enabled(true);
 
-    update_local_status(&[0x01, 0x02]);
+    update_local_status([0x01, 0x02]);
 
     let self_node = node_at(0);
     assert_eq!(self_node.val.par, [0x01, 0x02]);
@@ -1064,7 +1064,7 @@ fn test_update_local_status_disabled_sends_nothing() {
     reset_node_state();
     observations::set_enabled(false);
 
-    update_local_status(&[0x00, 0x00]);
+    update_local_status([0x00, 0x00]);
 
     assert_eq!(uart_frames(), 0);
     assert_eq!(node_at(0).val.par, [0, 0]);

@@ -1,74 +1,66 @@
 //! Mesh ingress for the light product.
 //!
-//! The platform hands over the canonical payload `[op, params0..params15]`: the
-//! decoded operation byte followed by its sixteen parameters. Only the lamp
-//! decodes it here. Administration opcodes (group tables, device address, MAC,
-//! kick-out, pairing) belong to the composition root, so this adapter never
-//! inspects one — a frame whose opcode is not a lamp opcode is simply not ours.
+//! The platform hands over a [`MeshRequest`]: the vendor operation byte it
+//! already masked to `0..=0x3f`, plus the sixteen zero-padded parameter bytes.
+//! Only the lamp decodes it here. Administration opcodes (group tables, device
+//! address, MAC, kick-out, pairing) belong to the composition root, so this
+//! adapter never inspects one — a frame whose opcode is not a lamp opcode is
+//! simply not ours.
 //!
-//! Decoding happens here; execution does not. The mesh callback runs in IRQ
-//! state, so the batch is queued for the lamp task, which is the only context
-//! that takes the lamp lock and drives the PWM.
+//! Decoding happens here; execution does not. The callback runs in the Embassy
+//! `mesh_rx` task, in thread mode, so it is not an interrupt — but it still only
+//! queues the batch for the lamp task, because that task is the sole owner of
+//! the lamp lock and the PWM. Applying a batch from any other context would race
+//! the transition controller and its persistence decision.
 //!
-//! The status query is the one request answered in place: its reply is a
-//! command selector plus six payload bytes read from the current lamp state, and
-//! the platform envelopes and transmits it. This module never writes a frame
-//! header, source, destination or sequence number.
+//! The status query is the one request answered in place: its reply is an
+//! operation selector plus six payload bytes read from the current lamp state,
+//! and the platform envelopes and transmits it. This module never writes a
+//! frame header, source, destination or sequence number.
 
 use mesh_protocol::legacy::light::{LGT_CMD_LIGHT_READ_STATUS, LGT_CMD_LIGHT_STATUS};
-use tlsr8266_platform::api::{MeshRequest, MeshResponse, ProductResult};
+use tlsr8266_platform::api::{MeshRequest, MeshResponse};
 
 use crate::light;
 
-/// The canonical payload: one operation byte plus the 16 parameter bytes.
-const PAYLOAD_LEN: usize = 17;
-
-pub(super) fn on_mesh(request: MeshRequest<'_>, response: &mut MeshResponse) -> ProductResult {
-    if request.payload.len() < PAYLOAD_LEN {
-        return ProductResult::Unsupported;
-    }
-
-    // The parser has already validated the frame; the low six bits are the
-    // operation, exactly as the lamp has always read them.
-    let op = request.payload[0] & 0x3f;
+pub(super) fn on_mesh(request: MeshRequest, response: &mut MeshResponse) {
+    // The platform has already validated the frame and masked the operation;
+    // the byte is used exactly as the lamp has always read it.
+    let op = request.op;
 
     // A status query is answered, not applied: no lamp command is queued and no
     // transition starts.
     if op == LGT_CMD_LIGHT_READ_STATUS {
-        return build_status_reply(response);
+        build_status_reply(response);
+        return;
     }
 
-    let mut params = [0_u8; 16];
-    params.copy_from_slice(&request.payload[1..PAYLOAD_LEN]);
-
     // `None` is an opcode this product does not own, so nothing reaches the
-    // queue. `Some(batch)` is a lamp frame and is enqueued even when every slot
+    // queue and the response stays empty (`len == 0` is the platform's "no
+    // reply"). `Some(batch)` is a lamp frame and is enqueued even when every slot
     // is `None`: a `SET_LIGHT` frame with no mask bit still re-applies the lamp
     // level in one transition, exactly as it always has.
-    let Some(batch) = light::decode_light_command(op, &params) else {
-        return ProductResult::Unsupported;
+    let Some(batch) = light::decode_light_command(op, &request.params) else {
+        return;
     };
 
     light::send_light_commands(batch);
-    ProductResult::Handled
 }
 
 /// Fill the status answer from the lamp's current state.
 ///
 /// The six payload bytes are the legacy `val[3..9]` body: little-endian
 /// cool-white, warm-white and brightness, each the 16-bit fixed-point value.
-/// `command` only selects the operation — the platform stamps the vendor frame,
+/// `op` only selects the operation — the platform stamps the vendor frame,
 /// source, destination, sequence, ACK and retry.
-fn build_status_reply(response: &mut MeshResponse) -> ProductResult {
+fn build_status_reply(response: &mut MeshResponse) {
     let state = light::transitions::get_current_light_state();
 
-    response.command = [LGT_CMD_LIGHT_STATUS, 0, 0];
+    response.op = LGT_CMD_LIGHT_STATUS;
     response.payload[0..2].copy_from_slice(&state.cw.to_num::<u16>().to_le_bytes());
     response.payload[2..4].copy_from_slice(&state.ww.to_num::<u16>().to_le_bytes());
     response.payload[4..6].copy_from_slice(&state.brightness.to_num::<u16>().to_le_bytes());
     response.len = 6;
-
-    ProductResult::Reply
 }
 
 #[cfg(test)]
@@ -81,12 +73,9 @@ mod tests {
     };
     use mesh_protocol::legacy::platform::LGT_CMD_LIGHT_CONFIG_GRP;
 
-    /// A canonical payload with `op` and a parameter block.
-    fn payload(op: u8, params: [u8; 16]) -> [u8; 17] {
-        let mut payload = [0_u8; 17];
-        payload[0] = op;
-        payload[1..].copy_from_slice(&params);
-        payload
+    /// A request with `op` and a parameter block.
+    fn request(op: u8, params: [u8; 16]) -> MeshRequest {
+        MeshRequest { op, params }
     }
 
     /// How many lamp transitions the fake device saw started.
@@ -105,29 +94,17 @@ mod tests {
             .count()
     }
 
-    #[test]
-    fn mesh_rejects_short_payload() {
-        let mut response = MeshResponse::new();
-        let result = super::on_mesh(MeshRequest::new(&[0]), &mut response);
-
-        assert_eq!(result, ProductResult::Unsupported);
-    }
-
-    /// A dark lamp answers with all three 16-bit fields zero. The reply is a
-    /// command plus payload only: no frame header, and no lamp command queued.
+    /// A dark lamp answers with all three 16-bit fields zero. The reply is an
+    /// operation plus payload only: no frame header, and no lamp command queued.
     #[test]
     fn mesh_answers_a_dark_lamp_status_query() {
         crate::light::reset_for_test();
         crate::light::transitions::begin_transition(0, 0, 0);
         let mut response = MeshResponse::new();
 
-        let result = super::on_mesh(
-            MeshRequest::new(&payload(LGT_CMD_LIGHT_READ_STATUS, [0u8; 16])),
-            &mut response,
-        );
+        super::on_mesh(request(LGT_CMD_LIGHT_READ_STATUS, [0u8; 16]), &mut response);
 
-        assert_eq!(result, ProductResult::Reply);
-        assert_eq!(response.command, [LGT_CMD_LIGHT_STATUS, 0, 0]);
+        assert_eq!(response.op, LGT_CMD_LIGHT_STATUS);
         assert_eq!(response.len, 6);
         assert_eq!(
             &response.payload[..6],
@@ -136,7 +113,7 @@ mod tests {
         );
         assert_eq!(
             &response.payload[6..],
-            &[0u8; 26],
+            &[0u8; 2],
             "the reply carries no trailing bytes"
         );
         assert!(
@@ -156,13 +133,12 @@ mod tests {
         tlsr8266_pac::fake_mmio::FakeMmio::clear_writes();
         let mut response = MeshResponse::new();
 
-        let result = super::on_mesh(
-            MeshRequest::new(&payload(LGT_CMD_LIGHT_READ_STATUS, [0xffu8; 16])),
+        super::on_mesh(
+            request(LGT_CMD_LIGHT_READ_STATUS, [0xffu8; 16]),
             &mut response,
         );
 
-        assert_eq!(result, ProductResult::Reply);
-        assert_eq!(response.command, [LGT_CMD_LIGHT_STATUS, 0, 0]);
+        assert_eq!(response.op, LGT_CMD_LIGHT_STATUS);
         assert_eq!(response.len, 6);
         assert_eq!(&response.payload[0..2], &8767u16.to_le_bytes(), "cw");
         assert_eq!(&response.payload[2..4], &24000u16.to_le_bytes(), "ww");
@@ -173,7 +149,7 @@ mod tests {
         );
         assert_eq!(
             &response.payload[6..],
-            &[0u8; 26],
+            &[0u8; 2],
             "the request parameters never leak into the reply"
         );
         assert_eq!(
@@ -188,13 +164,14 @@ mod tests {
         crate::light::reset_for_test();
         let mut params = [0_u8; 16];
         params[0] = LIGHT_ON_PARAM;
+        let mut response = MeshResponse::new();
 
-        let result = super::on_mesh(
-            MeshRequest::new(&payload(LGT_CMD_LIGHT_ONOFF, params)),
-            &mut MeshResponse::new(),
+        super::on_mesh(request(LGT_CMD_LIGHT_ONOFF, params), &mut response);
+
+        assert_eq!(
+            response.len, 0,
+            "a lamp command is applied by the task, never answered"
         );
-
-        assert_eq!(result, ProductResult::Handled);
         assert_eq!(
             crate::light::transitions::LIGHT_CMD_CHANNEL
                 .try_receive()
@@ -204,7 +181,7 @@ mod tests {
         );
         assert!(
             is_light_off(),
-            "decoding happens in IRQ state, so the lamp must not be driven here"
+            "the mesh callback only queues, so the lamp must not be driven here"
         );
     }
 
@@ -218,12 +195,11 @@ mod tests {
         tlsr8266_pac::fake_mmio::FakeMmio::clear_writes();
 
         // params[8] == 0: the frame sets no mask bit.
-        let result = super::on_mesh(
-            MeshRequest::new(&payload(LGT_CMD_SET_LIGHT, [0_u8; 16])),
+        super::on_mesh(
+            request(LGT_CMD_SET_LIGHT, [0_u8; 16]),
             &mut MeshResponse::new(),
         );
 
-        assert_eq!(result, ProductResult::Handled);
         let batch = crate::light::transitions::LIGHT_CMD_CHANNEL
             .try_receive()
             .expect("a mask-0 lamp frame must be queued");
@@ -234,7 +210,7 @@ mod tests {
                 .is_err(),
             "exactly one batch is enqueued"
         );
-        assert_eq!(transition_starts(), 0, "the IRQ path only enqueues");
+        assert_eq!(transition_starts(), 0, "the mesh callback only enqueues");
 
         crate::light::apply(batch);
 
@@ -246,7 +222,7 @@ mod tests {
     }
 
     /// An administration frame is not a lamp operation: it must decode to
-    /// `None`, report `Unsupported`, enqueue nothing and start no transition.
+    /// `None`, write no reply, enqueue nothing and start no transition.
     #[test]
     fn mesh_leaves_administration_opcodes_alone() {
         crate::light::reset_for_test();
@@ -256,13 +232,12 @@ mod tests {
         params[1] = 0x34;
         params[2] = 0x12;
         tlsr8266_pac::fake_mmio::FakeMmio::clear_writes();
+        let mut response = MeshResponse::new();
 
-        let result = super::on_mesh(
-            MeshRequest::new(&payload(LGT_CMD_LIGHT_CONFIG_GRP, params)),
-            &mut MeshResponse::new(),
-        );
+        super::on_mesh(request(LGT_CMD_LIGHT_CONFIG_GRP, params), &mut response);
 
-        assert_eq!(result, ProductResult::Unsupported);
+        assert_eq!(response.len, 0, "a foreign opcode is not answered");
+        assert_eq!(response.op, 0, "and no reply operation is selected");
         assert!(
             crate::light::transitions::LIGHT_CMD_CHANNEL
                 .try_receive()
@@ -329,11 +304,7 @@ mod tests {
             );
 
             crate::light::reset_for_test();
-            let result = super::on_mesh(
-                MeshRequest::new(&payload(op, params)),
-                &mut MeshResponse::new(),
-            );
-            assert_eq!(result, ProductResult::Handled);
+            super::on_mesh(request(op, params), &mut MeshResponse::new());
 
             let queued = crate::light::transitions::LIGHT_CMD_CHANNEL
                 .try_receive()

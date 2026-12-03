@@ -2349,6 +2349,41 @@ Mesh opcodes are partitioned by owner in `rust/crates/mesh-protocol/src/`: the d
 | `LGT_CMD_DEL_PAIR` | `0xC1` | App → Node | Delete pairing, revert to default mesh |
 | `LGT_CMD_MESH_CMD_NOTIFY` | `0x05` | Internal | Internal notification relay |
 
+The platform reserves the 24 opcodes in `RESERVED_MESH_OPS`
+(`legacy/platform.rs`). `Product::on_mesh` never receives one, and a product
+reply carrying one is refused:
+
+| Opcode | Owner | Meaning |
+|--------|-------|---------|
+| `0x00` | platform | Malformed bridge command / re-pair confirm broadcast |
+| `0x02` | platform | Mesh notification |
+| `0x09` | platform | Mesh re-pair |
+| `0x0A` | platform | Mesh command notify |
+| `0x14` | platform | Group query response 1 |
+| `0x15` | platform | Group query response 2 |
+| `0x16` | platform | Group query response 3 |
+| `0x17` | platform | Group add/remove |
+| `0x1D` | platform | Group query |
+| `0x20` | platform | Device address assign |
+| `0x21` | platform | Device address response |
+| `0x23` | platform | Kick-out (factory reset) |
+| `0x24` | platform | OTA start request |
+| `0x25` | platform | OTA start response |
+| `0x26` | platform | OTA data request |
+| `0x27` | platform | OTA data response |
+| `0x28` | platform | OTA end request |
+| `0x29` | platform | OTA end response |
+| `0x2A` | platform | User-notify request |
+| `0x2B` | platform | User-notify response |
+| `0x31` | platform | Set MAC |
+| `0x32` | platform | Power-on report |
+| `0x34` | platform | Panic report |
+| `0x35` | platform | Acknowledgement |
+
+`0x1A` (status read) and `0x1B` (status reply) are not reserved: they stay
+product opcodes, and a product must use different opcodes for a request and its
+reply. Every other value in `0x00..=0x3F` is free for products.
+
 Commands directed at `dst_adr = 0xFFFF` target all nodes (broadcast). Commands with a specific `dst_adr` are still flooded by intermediate nodes but only acted upon by the matching node.
 
 ---

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::uart::queues::TX_CHANNEL;
-use mesh_protocol::uart::UART_DATA_LEN;
+use mesh_protocol::uart::{UartMsg, UART_DATA_LEN};
 use tlsr8266_hal::mcu::clock::fake_clock;
 use tlsr8266_radio::host_mmio::FakeMmio;
 
@@ -59,6 +59,21 @@ fn uart_frames() -> usize {
 
 fn drain_uart() {
     while TX_CHANNEL.try_receive().is_ok() {}
+}
+
+/// The single `NodeStatus` entry the UART TX channel holds for self.
+///
+/// The frame layout is `[tag at 2, node_id, online, on_off]`; one entry means
+/// the bytes after it stay zero, which also pins the batch size.
+fn self_observation() -> (u8, u8, u8) {
+    let msg = TX_CHANNEL.try_receive().expect("one self NodeStatus frame");
+    assert_eq!(
+        msg.data[2],
+        u8::from(UartMsg::NodeStatus),
+        "the frame carries the NodeStatus tag"
+    );
+    assert_eq!(msg.data[6], 0, "exactly one observation entry");
+    (msg.data[3], msg.data[4], msg.data[5])
 }
 
 /// Seed one remote at `index` with `miss` as its sweep age.
@@ -1101,10 +1116,80 @@ fn test_init_table_clears_the_table_and_registers_self() {
     assert_eq!(self_node.val.dev_adr, 0x34, "lower byte of the address");
     assert_eq!(self_node.val.sn, 0x56);
     assert_eq!(self_node.miss, 1, "self starts online");
-    assert_eq!(self_node.val.par, [0; MESH_NODE_ST_PAR_LEN]);
+    assert_eq!(
+        self_node.val.par, [0xAA; 2],
+        "the published parameters survive the rebuild"
+    );
     drop(st);
 
     assert_eq!(MESH_NODE_MAX.get(), 1);
+}
+
+/// A rebuild on its own keeps the last published parameters and republishes
+/// nothing: the boot-time `init_table` call must not emit a host frame.
+#[test]
+fn init_table_keeps_self_par() {
+    reset_node_state();
+    observations::set_enabled(true);
+    seed_remote(0, 1, node(0x10, 7, [1, 0xff]));
+    MESH_NODE_MAX.set(4);
+
+    init_table();
+
+    let self_node = node_at(0);
+    assert_eq!(self_node.val.par, [1, 0xff]);
+    assert_eq!(self_node.val.dev_adr, 0x10);
+    assert_eq!(self_node.miss, 1);
+    assert_eq!(uart_frames(), 0, "a rebuild alone publishes nothing");
+    assert_eq!(MESH_NODE_MAX.get(), 1, "only self is known again");
+}
+
+/// The platform's rebuild paths republish self before the product event, and a
+/// boot-time rebuild does not: exactly one self `NodeStatus` frame carrying the
+/// last published on/off byte, plus the self report bit.
+#[test]
+fn rebuild_republishes_self() {
+    use crate::test_product::TestProduct;
+    use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
+
+    reset_node_state();
+    observations::set_enabled(true);
+
+    // Boot: rebuilding the table is not a status change.
+    init_table();
+    assert_eq!(uart_frames(), 0, "a boot-time rebuild publishes nothing");
+
+    // AddressAssigned: the admin path rebuilds and republishes before the event.
+    {
+        FakeFlash::reset();
+        MESH_NODE_ST.lock()[0].val.par = [1, 0xff];
+        drain_uart();
+        MESH_NODE_MASK.lock().fill(0);
+
+        crate::mesh::admin::execute::<TestProduct>(
+            crate::mesh::legacy::AdminCommand::AssignAddress {
+                addr: 0x1234,
+                params: [0; 16],
+            },
+        );
+
+        assert_eq!(MESH_NODE_MASK.lock()[0] & 1, 1, "self is flagged");
+        assert_eq!(self_observation(), (0x34, 1, 1), "on survives the rebuild");
+    }
+
+    // Provisioned and Reloaded: the repair paths run the same rebuild and
+    // republish (pinned at their call sites by the repair and pairing tests).
+    for (par, on_off) in [([0u8, 0xff], 0u8), ([0xAA, 0x01], 1u8)] {
+        MESH_NODE_ST.lock()[0].val.par = par;
+        drain_uart();
+        MESH_NODE_MASK.lock().fill(0);
+
+        init_table();
+        republish_self();
+
+        assert_eq!(MESH_NODE_MASK.lock()[0] & 1, 1, "self is flagged");
+        assert_eq!(self_observation(), (0x34, 1, on_off));
+    }
 }
 
 // --- update -> report pipelines ----------------------------------------

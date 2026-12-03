@@ -80,6 +80,46 @@ pub const LGT_CMD_NOTIFY_MESH: u8 = 0x02;
 pub const LGT_POWER_ON: u8 = 0x32;
 pub const LGT_PANIC_MSG: u8 = 0x34;
 
+// --- Reserved namespace ---------------------------------------------------
+
+/// Mesh operations the platform owns. `Product::on_mesh` never receives one,
+/// and `mesh::send` (#148) refuses one.
+pub const RESERVED_MESH_OPS: [u8; 24] = [
+    0x00, // malformed bridge command area (the bridge maps a non-3-byte form to op 0)
+    // and the re-pair confirm broadcast (`repair/fsm.rs` `PairSetMeshTxDone`
+    // sends op 0, self-delivered; it reaches `on_mesh` today)
+    0x02, // mesh notify
+    0x09, // mesh re-pair
+    0x0a, // mesh command notify
+    0x14, 0x15, 0x16, // group query responses 1..3
+    0x17, // group add/remove
+    0x1d, // group query
+    0x20, // device address assign
+    0x21, // device address response
+    0x23, // kick-out
+    0x24, 0x25, 0x26, 0x27, 0x28, 0x29, // mesh OTA start/data/end request and response
+    0x2a, 0x2b, // user-notify request and response
+    0x31, // set MAC
+    0x32, // power-on report
+    0x34, // panic report
+    0x35, // acknowledgement
+];
+
+/// Whether `op` belongs to the platform rather than the product.
+///
+/// `slice::contains` is not `const`-callable, so the scan is a plain loop over
+/// [`RESERVED_MESH_OPS`].
+pub const fn is_reserved_mesh_op(op: u8) -> bool {
+    let mut index = 0;
+    while index < RESERVED_MESH_OPS.len() {
+        if RESERVED_MESH_OPS[index] == op {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

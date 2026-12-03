@@ -574,20 +574,36 @@ pub fn report_status(params: &mut [u8], len: usize) -> usize {
 /// Rebuild the node table for a freshly resolved device address.
 ///
 /// Every slot is cleared and index 0 registered as this device, online, with the
-/// current sequence number. `MESH_NODE_MAX` collapses to 1: only self is known.
-/// This only rewrites the in-RAM table; a caller that wants the new identity
-/// reported must call [`update_local_status`] afterwards so the report carries
-/// the registered address rather than a zeroed one.
+/// current sequence number. The status parameters the product last published
+/// are carried across the rebuild, so a node keeps advertising its on/off state
+/// instead of a zeroed one. `MESH_NODE_MAX` collapses to 1: only self is known.
 pub fn init_table() {
     let mut mesh_node_st = MESH_NODE_ST.lock();
 
+    let self_par = mesh_node_st[0].val.par;
     mesh_node_st.fill(EMPTY_NODE);
 
     mesh_node_st[0].val.dev_adr = device_address() as u8;
     mesh_node_st[0].val.sn = DEVICE_NODE_SN.get();
+    mesh_node_st[0].val.par = self_par;
     // Self starts online (miss >= 1) and is never swept (sweep starts at index 1).
     mesh_node_st[0].miss = 1;
     MESH_NODE_MAX.set(1);
+}
+
+/// Republish this device's status after a table rebuild.
+///
+/// Equivalent to [`update_local_status`] with the parameters the table already
+/// holds: the self record is marked online, its change bit is set and one UART
+/// self observation is emitted. The platform calls it after rebuilding the table
+/// for a new identity, so the host learns self is still alive without the
+/// product reading or republishing anything.
+pub fn republish_self() {
+    let par = {
+        let st = MESH_NODE_ST.lock();
+        st[0].val.par
+    };
+    update_local_status(par);
 }
 
 /// Replace this device's advertised status parameters.

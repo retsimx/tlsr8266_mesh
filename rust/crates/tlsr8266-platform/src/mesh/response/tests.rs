@@ -8,6 +8,8 @@ use tlsr8266_hal::mcu::clock::fake_clock;
 const CMD_READ_STATUS: u8 = 0x1a;
 const RSP_STATUS: u8 = 0x1b;
 const CMD_SET_LEVEL: u8 = 0x30;
+/// The platform's acknowledgement opcode: reserved, so never a product reply.
+const RSP_ACK: u8 = 0x35;
 
 /// Reset the process-wide fakes, tables, queues and response statics.
 fn reset_response_state() {
@@ -577,6 +579,56 @@ fn product_reply_never_touches_envelope() {
         0,
         "a rejected reply queues nothing"
     );
+}
+
+/// A reply opcode from the platform's reserved namespace is refused before it
+/// can become a frame, exactly like an over-long payload or an opcode above
+/// `0x3f`: nothing is queued on the RF mesh and nothing enters the status
+/// window.
+#[test]
+fn reserved_reply_op_is_refused() {
+    reset_response_state();
+
+    let request = status_packet(0x1f, 0x0010, [0xAA, 0xBB, 0xCC]);
+    let request_value = request.att_cmd().value;
+
+    let mut response = MeshResponse::new();
+    response.op = RSP_ACK;
+    response.payload[0] = 0x5a;
+    response.len = 1;
+    assert!(
+        build_product_reply(&request_value, &response).is_none(),
+        "the acknowledgement opcode can never be a product reply"
+    );
+
+    for op in mesh_protocol::legacy::platform::RESERVED_MESH_OPS {
+        let mut reserved = response;
+        reserved.op = op;
+
+        assert!(
+            build_product_reply(&request_value, &reserved).is_none(),
+            "op {op:#04x} is reserved and must be refused"
+        );
+        assert!(
+            !enqueue_product_reply_with_retry(&request_value, 0, &reserved),
+            "op {op:#04x} must not queue a mesh frame"
+        );
+        assert_eq!(
+            crate::mesh::queues::tx_len_for_test(),
+            0,
+            "op {op:#04x} leaves the RF mesh queue empty"
+        );
+        assert!(
+            crate::window::peek_status_response().is_none(),
+            "op {op:#04x} leaves the status window empty"
+        );
+    }
+
+    // A free reply opcode is still accepted, so the gate is the namespace and
+    // not the whole space above it.
+    let mut free = response;
+    free.op = 0x3e;
+    assert!(build_product_reply(&request_value, &free).is_some());
 }
 
 #[test]

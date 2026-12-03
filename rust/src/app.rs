@@ -333,12 +333,10 @@ mod tests {
     use tlsr8266_platform::flash::luminance::LUMINANCE_SECTOR;
     // The pairing types are only named by the event-path tests below: the
     // composition root no longer owns that handler.
-    use tlsr8266_hal::common::sync::SimplifyLS;
     use tlsr8266_platform::api::{
         AdminAction, CredentialChange, PairingEvent, PairingPhase, PlatformEvent, Product,
     };
     use tlsr8266_platform::mesh::addressing::{set_device_address, set_mac_id};
-    use tlsr8266_platform::mesh::node::MESH_NODE_MAX;
     use tlsr8266_platform::mesh::queues as mesh_queues;
     use tlsr8266_platform::uart::queues as uart_queues;
     use tlsr8266_platform::uart::queues::TX_CHANNEL;
@@ -368,9 +366,9 @@ mod tests {
         LightProduct::on_event(PlatformEvent::Pairing(event));
     }
 
-    /// Credential provisioning rebuilds the node table, republishes status and
-    /// flashes the indicator.
-    fn assert_node_table_and_status_rebuilt(act: impl FnOnce()) {
+    /// Credential provisioning is indicated by the product; the platform has
+    /// already rebuilt the node table and republished self.
+    fn assert_provisioning_indicated(act: impl FnOnce()) {
         reset_led_controller();
         status_probe::reset();
         set_device_address(0x0034);
@@ -380,8 +378,11 @@ mod tests {
         act();
 
         assert_eq!(pending_event(), LED_EVENT_FLASH_1HZ_4S);
-        assert_eq!(status_probe::calls(), 1);
-        assert_eq!(MESH_NODE_MAX.get(), 1, "the node table holds self again");
+        assert_eq!(
+            status_probe::calls(),
+            0,
+            "the product no longer republishes; the platform does"
+        );
     }
 
     /// `reg_irq_en`: the global interrupt enable register.
@@ -724,7 +725,7 @@ mod tests {
 
     #[test]
     fn test_pairing_event_credentials_provisioned() {
-        assert_node_table_and_status_rebuilt(|| {
+        assert_provisioning_indicated(|| {
             deliver_pairing_event(PairingEvent::CredentialsChanged(
                 CredentialChange::Provisioned,
             ))
@@ -732,13 +733,17 @@ mod tests {
     }
 
     #[test]
-    fn test_pairing_event_credentials_reloaded_republishes_status_only() {
+    fn test_pairing_event_credentials_reloaded_indicates_nothing() {
         reset_led_controller();
         status_probe::reset();
 
         deliver_pairing_event(PairingEvent::CredentialsChanged(CredentialChange::Reloaded));
 
-        assert_eq!(status_probe::calls(), 1);
+        assert_eq!(
+            status_probe::calls(),
+            0,
+            "the platform republishes; the product does not"
+        );
         assert_eq!(pending_event(), 0, "a reload is not indicated");
     }
 

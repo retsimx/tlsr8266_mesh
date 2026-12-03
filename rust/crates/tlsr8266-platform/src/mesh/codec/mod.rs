@@ -3,9 +3,8 @@
 //! One mesh command frame carries a 24-bit sequence number, source and
 //! destination addresses, a 1- or 3-byte command and up to 16 parameter bytes.
 //! This module owns that layout: [`parse_frame`] turns a received [`Packet`] into
-//! a typed [`ParsedFrame`], [`construct_packet`] builds one, [`classify`] decides
-//! whether the platform or the product owns an opcode, and the [`RC_PKT_BUF`]
-//! FIFO suppresses duplicates.
+//! a typed [`ParsedFrame`], [`construct_packet`] builds one, and the
+//! [`RC_PKT_BUF`] FIFO suppresses duplicates.
 //!
 //! The protocol predates the platform split, so the wire opcodes are repeated
 //! here as numeric constants ([`legacy`]) instead of being named from
@@ -19,17 +18,21 @@ use mesh_protocol::packet_types::{
 use tlsr8266_hal::common::sync::CriticalSectionMutex;
 use tlsr8266_radio::types::{INTERNAL_PAR_RETRANSMIT_COUNT, INTERNAL_PAR_SEND_ACK};
 
-/// The legacy wire opcodes this module classifies, as raw numeric values.
+/// The legacy wire opcodes this module names, as raw numeric values.
 ///
 /// `sdk/check_layering.py` keeps concrete product identifiers out of this crate,
 /// so the mesh protocol's constants are not named here. Each value is pinned to
-/// its `mesh_protocol::legacy` counterpart by the unit tests.
+/// its `mesh_protocol::legacy` counterpart by the unit tests, which is why the
+/// entries marked `#[allow(dead_code)]` have no production reader.
 mod legacy {
     // Administration and pairing.
+    #[allow(dead_code)]
     pub const CMD_MESH_PAIR: u8 = 0x09;
     pub const CMD_CONFIG_GROUP: u8 = 0x17;
     pub const CMD_CONFIG_DEV_ADDR: u8 = 0x20;
+    #[allow(dead_code)]
     pub const CMD_KICK_OUT: u8 = 0x23;
+    #[allow(dead_code)]
     pub const CMD_SET_MAC_ADDR: u8 = 0x31;
 
     // OTA request/response pairs.
@@ -54,8 +57,11 @@ mod legacy {
     pub const RSP_DEV_ADDR: u8 = 0x21;
 
     // Link-level reports.
+    #[allow(dead_code)]
     pub const CMD_ACK: u8 = 0x35;
+    #[allow(dead_code)]
     pub const CMD_POWER_ON: u8 = 0x32;
+    #[allow(dead_code)]
     pub const CMD_PANIC: u8 = 0x34;
 
     // Response-type indicators carried in `val[15]`.
@@ -81,17 +87,6 @@ pub struct ParsedFrame {
     pub params_len: u8,
     pub retransmit: u8,
     pub send_ack: bool,
-}
-
-/// Who owns a command opcode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrameClass {
-    /// Administration, OTA, acknowledgement, power-on, panic or status framing.
-    Platform,
-    /// A vendor opcode the product layer answers.
-    Product,
-    /// Not representable in the 6-bit command space.
-    Invalid,
 }
 
 /// Bytes of the L2CAP header that precede the command area.
@@ -175,41 +170,6 @@ fn parse_frame_with_header_len(pkt: &Packet, header_len: u16) -> Option<ParsedFr
         retransmit: internal[INTERNAL_PAR_RETRANSMIT_COUNT],
         send_ack: internal[INTERNAL_PAR_SEND_ACK] != 0,
     })
-}
-
-/// Decide who owns `op`.
-///
-/// Values outside the 6-bit command space are [`FrameClass::Invalid`]; every
-/// recognised opcode is [`FrameClass::Platform`] and every other vendor opcode
-/// belongs to the product.
-pub fn classify(op: u8) -> FrameClass {
-    match op {
-        legacy::CMD_MESH_PAIR
-        | legacy::CMD_CONFIG_GROUP
-        | legacy::CMD_CONFIG_DEV_ADDR
-        | legacy::CMD_KICK_OUT
-        | legacy::CMD_SET_MAC_ADDR
-        | legacy::CMD_START_OTA_REQ
-        | legacy::CMD_OTA_DATA_REQ
-        | legacy::CMD_END_OTA_REQ
-        | legacy::CMD_READ_STATUS
-        | legacy::CMD_GROUP_REQ
-        | legacy::CMD_USER_NOTIFY_REQ
-        | legacy::RSP_STATUS
-        | legacy::RSP_GROUP1
-        | legacy::RSP_GROUP2
-        | legacy::RSP_GROUP3
-        | legacy::RSP_DEV_ADDR
-        | legacy::RSP_USER_NOTIFY
-        | legacy::RSP_START_OTA
-        | legacy::RSP_OTA_DATA
-        | legacy::RSP_END_OTA
-        | legacy::CMD_ACK
-        | legacy::CMD_POWER_ON
-        | legacy::CMD_PANIC => FrameClass::Platform,
-        0..=0x3f => FrameClass::Product,
-        _ => FrameClass::Invalid,
-    }
 }
 
 /// Capacity of the duplicate-detection FIFO.

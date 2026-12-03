@@ -637,6 +637,10 @@ pub(crate) fn pair_write_payload(payload: &[u8]) {
 ///
 /// Unknown opcodes are ignored. Every key block is read from the fixed value
 /// buffer, so no opcode can read past it.
+///
+/// Runs in the RF RX interrupt. Both LTK `Provisioned` arms therefore rebuild
+/// the node table and republish self here: a few short critical sections plus
+/// one UART `try_send`; no lock is held across another and nothing blocks.
 #[inline(never)]
 fn pair_write(data: &Packet) {
     let pktdata = &data.att_val().value;
@@ -783,6 +787,8 @@ fn pair_write(data: &Packet) {
                 }
                 pair_save_key();
                 set_pair_setting_flag(PairAuthState::PairSetted);
+                crate::mesh::node::init_table();
+                crate::mesh::node::republish_self();
                 events::raise(PairingEvent::CredentialsChanged(
                     CredentialChange::Provisioned,
                 ));
@@ -815,6 +821,8 @@ fn pair_write(data: &Packet) {
                     .copy_from_slice(&src[0..KEY_SIZE]);
                 pair_save_key();
                 set_pair_setting_flag(PairAuthState::PairSetted);
+                crate::mesh::node::init_table();
+                crate::mesh::node::republish_self();
                 events::raise(PairingEvent::CredentialsChanged(
                     CredentialChange::Provisioned,
                 ));
@@ -916,6 +924,7 @@ mod tests {
         SECURITY_ENABLE,
     };
     use mesh_protocol::packet_types::PacketL2capData;
+    use mesh_protocol::uart::UartMsg;
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
     use tlsr8266_hal::mcu::clock::fake_clock;
     use tlsr8266_radio::{access_code, flash_config_index, set_flash_config_index};
@@ -2167,6 +2176,93 @@ mod tests {
         // ...and the "pair OK" event reached the registered handler.
         assert_eq!(recorded_event_count(), 1);
         assert_eq!(recorded_last_event(), EVENT_PAIR_COMPLETE as usize);
+    }
+
+    /// A regular (no mesh flag) LTK write with security enabled rebuilds the node
+    /// table and republishes self before the `Provisioned` event is delivered.
+    ///
+    /// This runs on the RF RX interrupt path, so the snapshot is taken before
+    /// `deliver` to pin the order: the platform work is done, the event is still
+    /// queued.
+    #[test]
+    fn regular_ltk_write_rebuilds_table_before_provisioned() {
+        use crate::mesh::node;
+        use crate::uart::queues::TX_CHANNEL;
+
+        // Arrange: a stale table (self with a published byte, one remote) and a
+        // host listening for observations.
+        reset_host_fakes();
+        install_event_recorder();
+        crate::uart::queues::reset_for_test();
+        node::reset_for_test();
+        crate::mesh::observations::set_enabled(true);
+        crate::mesh::addressing::set_device_address(0x0007);
+        {
+            let mut st = node::MESH_NODE_ST.lock();
+            st[0].val.dev_adr = 0x07;
+            st[0].val.par = [1, 0xff];
+            st[1].val.dev_adr = 0x33;
+        }
+        node::MESH_NODE_MAX.store(2, Ordering::Relaxed);
+
+        set_flash_config_index(-1); // No configuration stored yet
+        setup_proc_state(
+            PairState::ReceivingMeshPassword,
+            false,
+            true,
+            false,
+            false,
+            false,
+        );
+
+        let mut pkt = Packet {
+            att_val: PacketAttRawValue {
+                head: PacketL2capHead {
+                    l2cap_len: 0x13,
+                    chan_id: 0,
+                    _type: 0,
+                    dma_len: 0,
+                    rf_len: 0,
+                },
+                opcode: 0,
+                handle: 0,
+                handle1: 0,
+                value: [0; 30],
+            },
+        };
+
+        const PAIR_OP_SET_MESH_LTK: u8 = 0x06;
+        let decrypted_ltk = b"DecryptedLTK1234";
+        let session_sk = PAIR_STATE.lock().pair_sk;
+        let encrypted_ltk = aes_att_encryption(&session_sk, decrypted_ltk);
+        pkt.att_val_mut().value[0] = PAIR_OP_SET_MESH_LTK;
+        pkt.att_val_mut().value[1..1 + encrypted_ltk.len()].copy_from_slice(&encrypted_ltk);
+
+        // Act
+        pair_write(&pkt);
+
+        // Assert: the table has already collapsed to self, with its parameters
+        // preserved, and the host has exactly one self observation frame.
+        assert_eq!(
+            node::MESH_NODE_MAX.load(Ordering::Relaxed),
+            1,
+            "the rebuild runs before the event is delivered"
+        );
+        {
+            let st = node::MESH_NODE_ST.lock();
+            assert_eq!(st[0].val.dev_adr, 0x07);
+            assert_eq!(st[0].val.par, [1, 0xff], "par is unchanged");
+        }
+        assert_eq!(TX_CHANNEL.len(), 1);
+        let msg = TX_CHANNEL.try_receive().expect("one self observation");
+        assert_eq!(msg.data[2], u8::from(UartMsg::NodeStatus));
+        assert_eq!(&msg.data[3..6], &[0x07, 1, 1]);
+        assert_eq!(msg.data[6], 0, "exactly one observation entry");
+
+        // The event was only raised: delivery happens at the seam, afterwards.
+        assert_eq!(recorded_event_count(), 1);
+        events::deliver::<crate::test_product::TestProduct>();
+        assert_eq!(recorded_event_count(), 0);
     }
 
     #[test]

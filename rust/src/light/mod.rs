@@ -171,10 +171,11 @@ pub fn decode_light_command(op: u8, params: &[u8; 16]) -> Option<LightCommandBat
 /// Apply one decoded batch to the lamp.
 ///
 /// [`LIGHT_HW`] is taken exactly once for the whole batch, so a combined-mask
-/// frame is one transition and one persistence decision. An `OnOff` in the
-/// batch publishes the new state once, after the guard is dropped: the
-/// publisher touches the mesh node table and the UART bridge, and the critical
-/// section must not cover either.
+/// frame is one transition and one persistence decision. The status is
+/// published once, after the guard is dropped, when the batch carries an
+/// `OnOff` **or** the on/off state changed: a `SET_LIGHT` level of zero really
+/// turns the lamp off and must be reported. The publisher touches the mesh node
+/// table and the UART bridge, and the critical section must not cover either.
 ///
 /// A batch with no on/off command re-applies the level, even when every slot is
 /// `None`: that is what a `SET_LIGHT` frame without a mask bit has always done.
@@ -187,9 +188,11 @@ pub fn apply(batch: LightCommandBatch) {
         .flatten()
         .any(|command| matches!(command, LightCommand::OnOff(_)));
 
+    let was_off = is_light_off();
     LIGHT_HW.lock().apply_batch(&batch);
+    let now_off = is_light_off();
 
-    if reports {
+    if reports || was_off != now_off {
         device_status_update();
     }
 }
@@ -244,9 +247,17 @@ mod tests {
     use super::*;
     use crate::config::MAX_LUM_BRIGHTNESS_VALUE;
     use crate::light::transitions::get_current_light_state;
+    use mesh_protocol::uart::UartMsg;
     use tlsr8266_hal::mcu::clock::fake_clock;
     use tlsr8266_pac::fake_mmio::FakeMmio;
+    use tlsr8266_platform::mesh::{node, observations};
+    use tlsr8266_platform::uart::queues::TX_CHANNEL;
     use transitions::light_onoff_hw;
+
+    /// Drop every queued UART frame, so a later count starts from zero.
+    fn drain_tx() {
+        while TX_CHANNEL.try_receive().is_ok() {}
+    }
 
     // --- device_status_update ---
 
@@ -567,6 +578,71 @@ mod tests {
             "the dark lamp is off"
         );
         assert!(is_light_off());
+    }
+
+    /// A `SET_LIGHT` level of zero really turns the lamp off, so the state change
+    /// is published even though the batch carries no `OnOff` command.
+    #[test]
+    fn set_level_zero_publishes_off() {
+        reset_for_test();
+        fake_clock::set_ticks(1000);
+        // Start from a lit lamp; the reset below clears the recorder and table.
+        light_onoff_hw(true);
+        status_probe::reset();
+        observations::set_enabled(true);
+        node::MESH_NODE_ST.lock()[0].val.dev_adr = 0x21;
+        drain_tx();
+
+        let params = [
+            0x00, 0x00, // brightness = 0
+            0, 0, // temperature
+            0, 0, // independent ww
+            0, 0,   //
+            0x1, // brightness flag
+            0, 0, 0, 0, 0, 0, 0,
+        ];
+        apply(decode_light_command(LGT_CMD_SET_LIGHT, &params).expect("lamp opcode"));
+
+        assert!(is_light_off(), "level 0 turns the lamp off");
+        assert_eq!(status_probe::calls(), 1, "the off change is published once");
+        assert_eq!(status_probe::last(), Some([0, 0xff]));
+        assert_eq!(
+            node::MESH_NODE_ST.lock()[0].val.par[0],
+            0,
+            "self advertises off"
+        );
+
+        assert_eq!(TX_CHANNEL.len(), 1, "one self observation");
+        let msg = TX_CHANNEL.try_receive().expect("self observation");
+        assert_eq!(msg.data[2], u8::from(UartMsg::NodeStatus));
+        assert_eq!(&msg.data[3..6], &[0x21, 1, 0], "self is online and off");
+        assert_eq!(msg.data[6], 0, "exactly one observation entry");
+    }
+
+    /// A level update while the lamp is off changes nothing observable, so the
+    /// lamp publishes nothing and stays off.
+    #[test]
+    fn set_level_while_off_publishes_nothing() {
+        reset_for_test();
+        fake_clock::set_ticks(1000);
+        status_probe::reset();
+        observations::set_enabled(true);
+        assert!(is_light_off(), "the default core starts off");
+        drain_tx();
+
+        let params = [
+            0x40, 0x06, // brightness = 0x0640
+            0, 0, // temperature
+            0, 0, // independent ww
+            0, 0,   //
+            0x1, // brightness flag
+            0, 0, 0, 0, 0, 0, 0,
+        ];
+        apply(decode_light_command(LGT_CMD_SET_LIGHT, &params).expect("lamp opcode"));
+
+        assert!(is_light_off(), "a dark lamp stays dark");
+        assert_eq!(status_probe::calls(), 0, "no state change, no publish");
+        assert_eq!(TX_CHANNEL.len(), 0, "no UART observation");
     }
 
     #[test]

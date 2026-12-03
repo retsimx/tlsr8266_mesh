@@ -27,6 +27,7 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
+use mesh_protocol::legacy::platform::is_reserved_mesh_op;
 use mesh_protocol::mesh_types::MeshNodeStValT;
 use mesh_protocol::packet_types::{Packet, PacketAttValue};
 use mesh_protocol::platform::{MESH_NODE_ST_PAR_LEN, MESH_NODE_ST_VAL_LEN, MESH_STATUS_VALUE_LEN};
@@ -160,6 +161,22 @@ fn route_aux<P: Product>(mut packet: Packet, context: RouteContext) {
     // 3-byte form carries a vendor id; a 1-byte frame still participates in
     // acknowledgement and relay exactly as the deployed router did.
     if command_len(&parsed) == 3 && vendor_id_of(&parsed) != radio_config().vendor_id {
+        return;
+    }
+
+    // A peer's reply to a bridged product request: addressed to this node, not
+    // reserved, not a platform notify response, and matching the awaited
+    // sequence. It belongs to the phone, so it skips the duplicate cache, the
+    // host observation, the acknowledgement and the link-state update below.
+    if command_len(&parsed) == 3
+        && !is_reserved_mesh_op(parsed.op)
+        && !codec::rf_link_is_notify_rsp(parsed.op)
+        && packet.mesh().dst_adr == addressing::device_address()
+        && response::is_awaited_bridged_reply(&packet)
+    {
+        if context.connected {
+            response::deliver_bridged_status(&packet);
+        }
         return;
     }
 
@@ -351,6 +368,9 @@ fn route_bridge<P: Product>(frame: RadioFrame, context: RouteContext) {
             response::read_status_stop();
         }
 
+        // The phone is now waiting for this sequence's answer: this node
+        // answers it from `dispatch_local`, a peer answers it on the aux path.
+        response::await_bridged_reply(sno, clock_time());
         queue_bridge_product_reply(product_reply, &request);
         let needs_bridge = bridge_needs_forwarding(device_match, dst_addr);
         response::BRIDGE_DATA_VALID.store(
@@ -457,13 +477,14 @@ fn update_remote_status(packet: &Packet) {
 }
 
 /// Dispatch one locally addressed request: legacy administration first, then
-/// the product (which never sees a decoded legacy administration command; which
-/// reserved opcodes reach it is issue #146's problem).
+/// the product, which never sees a platform opcode.
 ///
-/// An auxiliary RF request sends a product reply on RF immediately, inheriting
-/// the request's retransmit budget. A bridged request returns it to the caller,
-/// which delivers it through the BLE status window after the status read has
-/// opened that window.
+/// [`is_reserved_mesh_op`] is the platform's ownership gate: administration,
+/// OTA, ACK, the link reports and their responses are answered by their own
+/// paths above and never reach `P::on_mesh`. An auxiliary RF request sends a
+/// product reply on RF immediately, inheriting the request's retransmit budget.
+/// A bridged request returns it to the caller, which delivers it through the
+/// BLE status window after the status read has opened that window.
 fn dispatch_local<P: Product>(
     parsed: &ParsedFrame,
     request: &PacketAttValue,
@@ -471,6 +492,10 @@ fn dispatch_local<P: Product>(
 ) -> Option<MeshResponse> {
     if let Some(command) = legacy::decode_admin(parsed.op, &parsed.params) {
         admin::execute::<P>(command);
+        return None;
+    }
+
+    if is_reserved_mesh_op(parsed.op) {
         return None;
     }
 
@@ -502,13 +527,15 @@ fn dispatch_local<P: Product>(
 ///
 /// A bridged request is answered to the connected central as the same
 /// `0x1d`/`0x12` notification the mesh status readers use; it must never be
-/// queued on the RF mesh transmit queue.
+/// queued on the RF mesh transmit queue. The first reply of an awaited sequence
+/// opens the window (see [`response::deliver_bridged_status`]); a notify request
+/// that already opened one keeps it, so its queued answers are not lost.
 fn queue_bridge_product_reply(reply: Option<MeshResponse>, request: &PacketAttValue) {
     let Some(reply) = reply else {
         return;
     };
     if let Some(packet) = response::build_product_reply(request, &reply) {
-        response::add_status(&packet);
+        response::deliver_bridged_status(&packet);
     }
 }
 

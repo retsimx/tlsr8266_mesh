@@ -26,7 +26,11 @@ All UART packets are exactly **44 bytes** long and have the following layout:
 
 An ACK frame sets `0xFF` in byte 1, and byte 0 mirrors the counter of the frame it
 answers. Bytes 2–4 carry the 3-byte mesh sequence number the mesh assigned to a
-`0x02` (mesh-bridge send); for every other host frame the ACK carries a zero
+`0x02` (mesh-bridge send), except that they are `00 00 00` when the frame never
+reached a queue: the mesh transmit queue was full, or, for a frame addressed to
+this device itself (its own address or `0`), the local receive queue was full. A
+refused local copy of a group or broadcast frame that was transmitted still
+carries its sequence number. For every other host frame the ACK carries a zero
 sequence number. The remaining payload bytes are zero and the CRC is a normal
 trailer, so an ACK is a well-formed 44-byte packet like any other.
 
@@ -72,6 +76,13 @@ arrival order. The fixture replies to `0x80` with one byte of switch state (`1`
 when the switch is on); the lamp has no product UART opcode and does not reply,
 so for the shipped image this is unobservable in practice.
 
+The same range also runs the other way. A product can send an unsolicited
+device-to-host frame with `uart::send_product(op, payload)`: `op` must be in
+`0x80`–`0xFE`, the payload is at most 39 bytes, and the platform stamps the
+counter and CRC. The frame waits in the same shared transmit channel as log and
+observation frames, so `send_product` returns `QueueFull` and drops the frame
+when that channel is full.
+
 ## OTA Sub-Commands
 
 OTA update commands are transported inside `LIGHT_CTRL` (`0x02`) packets. The sub-command code is embedded in the payload along with the target mesh node address.
@@ -99,8 +110,14 @@ around it:
 | 16 | 1 | ACK-request flag | Non-zero asks the mesh for an acknowledgement |
 
 The ACK for this opcode carries the 3-byte mesh sequence number the mesh assigned
-to the relayed command (see [Packet Structure](#packet-structure)). For OTA, the
-13-byte mesh payload starts with the sub-command and its flags described below.
+to the relayed command (see [Packet Structure](#packet-structure)). When the
+frame never reached the queue that carries it — the mesh transmit queue was full,
+or the local receive queue was full for a frame addressed to this device — those
+bytes are `00 00 00`, so a host can tell "queued" from "dropped" without reading
+any other field. In-repo host tools match ACKs by the counter byte in byte 0 only,
+so nothing in `utilities/` reads the sequence and nothing there changes. For OTA,
+the 13-byte mesh payload starts with the sub-command and its flags described
+below.
 
 ## OTA Update Flow
 

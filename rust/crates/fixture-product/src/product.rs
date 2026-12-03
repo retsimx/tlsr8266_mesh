@@ -32,6 +32,22 @@
 //! that races the flag clear is still published on the next loop because the
 //! state is read after the flag is cleared.
 //!
+//! ## Outbound reports
+//!
+//! [`report`] is the fixture's one publication path, and it exercises all four
+//! outbound directions a product has:
+//!
+//! | Direction | What it sends |
+//! |---|---|
+//! | node record | `update_local_status([state, 0])`, what the platform advertises and reports over BLE |
+//! | mesh | [`OP_STATUS`] `0x3e` broadcast to `0xffff` |
+//! | UART | [`OP_STATE_REPORT`] `0x81`, one byte of switch state, device to host |
+//! | GATT | one notification of the state characteristic, only when the central subscribed |
+//!
+//! `0x3e` is a report, not a request: the fixture and its peers ignore it as an
+//! incoming command, so the broadcast cannot toggle anything. Every port error
+//! is ignored — a dropped state report is not fatal for a switch.
+//!
 //! ## Mesh command set
 //!
 //! The platform hands over the [`MeshRequest`] it already decoded: the 6-bit
@@ -58,15 +74,16 @@
 //! ## UART command set
 //!
 //! The bridge runs the platform opcodes itself and forwards only the reserved
-//! `0x80..=0xFE` range here. One opcode is ours:
+//! `0x80..=0xFE` range here. Two opcodes are ours:
 //!
-//! | Request | Reply |
-//! |---|---|
-//! | [`OP_READ_STATE`] `0x80` | one byte: `1` when on, `0` when off |
+//! | Direction | Opcode | Payload |
+//! |---|---|---|
+//! | host → device request | [`OP_READ_STATE`] `0x80` | empty; the reply is one byte: `1` when on, `0` when off |
+//! | device → host report | [`OP_STATE_REPORT`] `0x81` | one byte of switch state, sent by [`report`] |
 //!
-//! Every other opcode leaves the response empty (no reply). The platform frames
-//! a reply with the request's own opcode, so the payload is the state byte and
-//! nothing else.
+//! Every other request opcode leaves the response empty (no reply). The platform
+//! frames a reply with the request's own opcode, so the reply payload is the
+//! state byte and nothing else.
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -89,6 +106,8 @@ pub const OP_STATUS: u8 = 0x3e;
 
 /// Read the switch state over UART: replies one byte, `1` for on.
 pub const OP_READ_STATE: u8 = 0x80;
+/// Report the switch state over UART: one byte, device to host.
+pub const OP_STATE_REPORT: u8 = 0x81;
 
 /// The one-byte answer to [`OP_QUERY`]: "a switch is here".
 pub const PRESENT: u8 = 0x01;
@@ -215,12 +234,42 @@ fn set_state(on: bool) {
     REPORT_DUE.store(true, Ordering::Relaxed);
 }
 
-/// Publish the current switch state to the platform's node record.
+/// Whether the central subscribed to state notifications.
+///
+/// The platform does not check subscriptions, so this is the product's own
+/// check: bit `0x0001` of the fixture's CCCD, read from its low byte. The high
+/// byte is zero for every subscription value this descriptor serves.
+fn cccd_notify_enabled() -> bool {
+    CCCD_LO.load(Ordering::Relaxed) & 0x01 != 0
+}
+
+/// Publish the latched state to every outbound direction the fixture proves.
+///
+/// The node record first, then the GATT notification when the central
+/// subscribed, then the UART `0x81` report and the mesh `0x3e` broadcast.
+/// Every port error is ignored on purpose: a dropped state report is not fatal
+/// for a switch, and the platform already counts each drop in the queue's
+/// counter.
+///
+/// With no UART host attached the `0x81` frames wait in the shared 12-slot TX
+/// channel until the host's first frame and, once it is full, further sends
+/// return `QueueFull`. The fixture treats that like any other drop.
+fn publish(state: u8) {
+    tlsr8266_platform::mesh::node::update_local_status([state, 0x00]);
+    if cccd_notify_enabled() {
+        // Subscription is the product's own decision; the platform only queues.
+        let _ = tlsr8266_platform::gatt::notify::<FixtureProduct>(FixtureAttr::State, &[state]);
+    }
+    let _ = tlsr8266_platform::uart::send_product(OP_STATE_REPORT, &[state]);
+    let _ = tlsr8266_platform::mesh::send(OP_STATUS, &[state], 0xffff, 0, false);
+}
+
+/// Publish the current switch state to every outbound direction.
 ///
 /// The one publication path. Only the main task calls it: once at boot to seed
 /// the record and then from the loop for each latched change.
 pub fn report() {
-    tlsr8266_platform::mesh::node::update_local_status([u8::from(is_on()), 0x00]);
+    publish(u8::from(is_on()));
 }
 
 /// Publish the node record if a state change latched since the last report.

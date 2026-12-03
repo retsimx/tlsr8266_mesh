@@ -6,7 +6,9 @@
 //!
 //! - the first valid frame latches host-attached and enables the reporting the
 //!   host expects (`0x03` re-runs the same policy on demand);
-//! - `0x02` relays one 13-byte command into the mesh, echo-suppressed;
+//! - `0x02` relays one 13-byte command into the mesh, echo-suppressed; the ACK
+//!   carries `00 00 00` when the frame never reached the queue that carries it
+//!   off this node (see [`crate::mesh::send`] for the rule);
 //! - `0x80..=0xFE` is the product-local range and the **only** arm that reaches
 //!   [`Product::on_uart`]; a reply comes back as a frame with the same opcode;
 //! - every other opcode is acknowledged with a zero sequence number and ignored.
@@ -18,8 +20,7 @@
 //! and is returned untouched before any of the above runs.
 
 use mesh_protocol::uart::{
-    compute_crc, is_product_opcode, UartData, UartMsg, UART_CRC_OFFSET, UART_DATA_LEN,
-    UART_PAYLOAD_OFFSET,
+    is_product_opcode, UartData, UartMsg, UART_CRC_OFFSET, UART_PAYLOAD_OFFSET,
 };
 
 use crate::api::{Product, UartRequest, UartResponse};
@@ -75,10 +76,8 @@ pub fn dispatch<P: Product>(frame: &UartData) -> Dispatch {
             // Record what we are about to relay before the mesh can echo it back
             // through `observations::observe_frame`.
             transport::record_sent_fingerprint(protocol::fingerprint(frame));
-            Dispatch {
-                sno: tx::send_message(&payload, dst, retransmit, ack),
-                reply: None,
-            }
+            let sno = tx::send_message(&payload, dst, retransmit, ack).unwrap_or([0; 3]);
+            Dispatch { sno, reply: None }
         }
         Some(BridgeCommand::RefreshStatus) => {
             enable_reporting();
@@ -120,18 +119,12 @@ fn product<P: Product>(frame: &UartData) -> Dispatch {
 
     // The response buffer bounds the reply: a product that reports more bytes
     // than it filled cannot overrun the frame. The product "replied" iff it left
-    // a non-zero length behind.
+    // a non-zero length behind. The shared builder frames it so `send_product`
+    // and this reply cannot drift apart; it also stamps the CRC, which the
+    // transport recomputes on TX.
     let len = usize::from(response.len).min(response.payload.len());
     let reply = if len != 0 {
-        let mut reply = UartData {
-            len: UART_DATA_LEN as u32,
-            data: [0; UART_DATA_LEN],
-        };
-        reply.data[MSG_TYPE_INDEX] = op;
-        reply.data[UART_PAYLOAD_OFFSET..UART_PAYLOAD_OFFSET + len]
-            .copy_from_slice(&response.payload[..len]);
-        compute_crc(&mut reply);
-        Some(reply)
+        Some(protocol::build_product_frame(op, &response.payload[..len]))
     } else {
         None
     };

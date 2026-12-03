@@ -15,7 +15,10 @@ mod validate;
 
 use core::marker::PhantomData;
 
-use crate::api::Product;
+use mesh_protocol::packet_types::{Packet, PacketAttCmd, PacketAttValue, PacketL2capHead};
+use tlsr8266_hal::common::sync::CriticalSectionMutex;
+
+use crate::api::{PlatformError, Product};
 use crate::coex::PlatformRadio;
 use legacy_telink::legacy_attrs;
 use tlsr8266_radio::rf::drv_8266::rf_link_slave_data_write_payload;
@@ -302,4 +305,189 @@ impl<P: Product> GattBackend for PlatformGatt<P> {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Product outbound notification port
+// ---------------------------------------------------------------------------
+
+/// Longest product notification value, in bytes.
+///
+/// The notification is one 20-byte ATT value slot: the radio's connection-event
+/// drain builds a single 0x1d-class packet around it, so a wider value could not
+/// be framed. There are no long (21..=512 byte) notifications.
+const NOTIFICATION_VALUE_MAX: usize = 20;
+
+/// How many product notifications the mailbox holds.
+///
+/// Two entries are enough for a product that publishes a value and its
+/// consequence back to back, and small enough that a central that stops reading
+/// costs the platform two 23-byte copies rather than an unbounded backlog.
+const NOTIFICATION_CAPACITY: usize = 2;
+
+/// One product notification the connection-event drain still owes the central.
+///
+/// `handle` is already resolved from the product profile, and `value[..len]` is
+/// exactly the ATT value the central must receive. Nothing else is retained.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PendingNotification {
+    handle: u16,
+    value: [u8; NOTIFICATION_VALUE_MAX],
+    len: u8,
+}
+
+/// Product notifications queued by [`notify`] and not yet drained.
+///
+/// The oldest entry is drained first by [`take_pending_notification`]; the
+/// connection-reset hook empties the mailbox so a queued notification never
+/// reaches the next central.
+static PENDING_NOTIFICATIONS: CriticalSectionMutex<
+    heapless::Vec<PendingNotification, NOTIFICATION_CAPACITY>,
+> = CriticalSectionMutex::new(heapless::Vec::new());
+
+/// Queue one GATT handle-value notification for the connected central.
+///
+/// `id` names one of the product's own attributes; the handle is resolved from
+/// `P::PROFILE` on every call, so the product never carries a handle number:
+///
+/// * the first [`AttrRole::CharacteristicValue`] row whose binding is
+///   [`AttrBinding::Product`] with that id fixes the handle as
+///   [`PRODUCT_FIRST_HANDLE`] plus the row's index;
+/// * that handle must be named by an [`AttrRole::CharacteristicDecl`] row whose
+///   properties carry [`CHAR_PROP_NOTIFY`]; otherwise the send is refused with
+///   [`PlatformError::UnknownAttribute`]. Scanning stops at the first matching
+///   value row, so a value row whose declaration lacks NOTIFY is refused rather
+///   than skipped in favour of a later row for the same id.
+///
+/// The value is copied into the two-entry mailbox and drained by the
+/// connection-event path in [`crate::mesh::response::poll_status_notification`].
+///
+/// # Context and cost
+///
+/// Callable from task and interrupt context, including the RF RX interrupt
+/// inside [`Product::on_gatt_write`]. It takes one short critical section around
+/// the mailbox push, never blocks, never allocates, and retains nothing beyond
+/// the two mailbox entries. The ATT packet is built later, by
+/// `take_pending_notification`, outside the lock.
+///
+/// # Encryption bound
+///
+/// Product notifications are unencrypted for handles below 274. The platform's
+/// session-encryption gate applies only to the mesh-status notification for
+/// handle `0x12` and compares the handle's low byte alone, so a product handle
+/// whose low byte is `0x12` (handle `0x0112` = 274, i.e. a product slice of 246
+/// or more rows) would be encrypted. No realistic product slice is that long,
+/// so the platform gate is unchanged and the bound is stated here instead.
+///
+/// # Subscriptions
+///
+/// The platform does not check subscriptions. The product keeps its own CCCD (a
+/// [`AttrRole::Descriptor`] row bound to [`AttrBinding::Product`]) and calls
+/// this only when its notify bit (`0x0001`) is set.
+pub fn notify<P: Product>(id: P::GattId, value: &[u8]) -> Result<(), PlatformError> {
+    if value.len() > NOTIFICATION_VALUE_MAX {
+        return Err(PlatformError::TooLong);
+    }
+    if !tlsr8266_radio::is_ble_connected() {
+        return Err(PlatformError::NotConnected);
+    }
+    let handle = resolve_notify_handle::<P>(id).ok_or(PlatformError::UnknownAttribute)?;
+
+    let mut entry = PendingNotification {
+        handle,
+        value: [0; NOTIFICATION_VALUE_MAX],
+        len: value.len() as u8,
+    };
+    entry.value[..value.len()].copy_from_slice(value);
+
+    if PENDING_NOTIFICATIONS.lock().push(entry).is_err() {
+        return Err(PlatformError::QueueFull);
+    }
+    Ok(())
+}
+
+/// Resolve the notify handle for one product attribute id.
+///
+/// The first matching value row decides; a value row without a NOTIFY
+/// declaration, or no matching value row at all, is `None`.
+fn resolve_notify_handle<P: Product>(id: P::GattId) -> Option<u16> {
+    let profile = P::PROFILE;
+    let mut handle = None;
+    for (index, row) in profile.iter().enumerate() {
+        if let AttrRole::CharacteristicValue { .. } = row.role {
+            if let AttrBinding::Product { id: row_id, .. } = row.binding {
+                if row_id == id {
+                    handle = Some(PRODUCT_FIRST_HANDLE + index as u16);
+                    break;
+                }
+            }
+        }
+    }
+    let handle = handle?;
+
+    for row in profile {
+        if let AttrRole::CharacteristicDecl {
+            properties,
+            value_handle,
+        } = row.role
+        {
+            if value_handle == handle {
+                return (properties & CHAR_PROP_NOTIFY != 0).then_some(handle);
+            }
+        }
+    }
+    None
+}
+
+/// Take the oldest queued product notification as an ATT notification packet.
+///
+/// The connection-event drain calls this once per poll, after the status window
+/// and before the node-status report. The mailbox lock is released before the
+/// packet is built, so no interrupt mask outlives this call.
+///
+/// Packet layout (`n` = value length): `_type = 2`, `chan_id = 0x0004`,
+/// `dma_len = 9 + n`, `rf_len = 7 + n`, `l2cap_len = 3 + n`, ATT opcode `0x1b`,
+/// the handle little-endian, then the `n` value bytes. The bytes after the value
+/// stay zero.
+pub(crate) fn take_pending_notification() -> Option<Packet> {
+    let entry = {
+        let mut mailbox = PENDING_NOTIFICATIONS.lock();
+        if mailbox.is_empty() {
+            None
+        } else {
+            Some(mailbox.remove(0))
+        }
+    }?;
+
+    let len = entry.len;
+    let mut pkt = Packet {
+        att_cmd: PacketAttCmd {
+            head: PacketL2capHead {
+                dma_len: 9 + u32::from(len),
+                _type: 2,
+                rf_len: 7 + len,
+                l2cap_len: 3 + u16::from(len),
+                chan_id: 0x0004,
+            },
+            opcode: 0x1b,
+            handle: entry.handle as u8,
+            handle1: (entry.handle >> 8) as u8,
+            value: PacketAttValue::default(),
+        },
+    };
+    // The raw value view is the same 30-byte span as `PacketAttCmd::value`; it
+    // is the byte-oriented way to lay the ATT value down (as `send_online_status`
+    // does), and the default value already zeroed every byte past the value.
+    let n = usize::from(len);
+    pkt.att_val_mut().value[..n].copy_from_slice(&entry.value[..n]);
+    Some(pkt)
+}
+
+/// Drop every queued product notification.
+///
+/// Called on link reset, next to the status-window reset, so a notification
+/// queued for the previous central is never delivered to the next one. Host
+/// tests also use it to start from a known mailbox.
+pub(crate) fn clear_pending_notifications() {
+    PENDING_NOTIFICATIONS.lock().clear();
 }

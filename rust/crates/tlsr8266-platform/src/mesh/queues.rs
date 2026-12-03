@@ -24,6 +24,8 @@ use tlsr8266_hal::common::sync::CriticalSectionMutex;
 use tlsr8266_radio::coex::{FrameIngressTag, RadioFrame};
 use tlsr8266_radio::types::INTERNAL_PAR_RETRANSMIT_COUNT;
 
+use crate::api::PlatformError;
+
 /// Raw mutex backing the channel and the wake signal: masks interrupts for the
 /// short, allocation-free critical sections inside `embassy-sync`.
 type CsRawMutex = CriticalSectionRawMutex;
@@ -160,23 +162,44 @@ pub fn reset_for_test() {
 /// A packet this node matches itself is handed to the receive side as well, so a
 /// locally generated command runs through the same decoder; the transmit half
 /// is skipped only for a device-addressed packet, which has nowhere to go.
-pub fn queue_mesh_packet(pkt: &Packet) {
+///
+/// The result reports the queue that carries the frame off this node: the
+/// transmit queue whenever the frame is transmitted, and the local receive queue
+/// only for a device-addressed frame, which is delivered locally and never
+/// transmitted. A refused local copy of a transmitted group or broadcast frame
+/// does not change the result; it is already counted by
+/// [`dropped_mesh_rx`].
+pub fn queue_mesh_packet(pkt: &Packet) -> Result<(), PlatformError> {
     let send_count = pkt.mesh().internal_par1[INTERNAL_PAR_RETRANSMIT_COUNT];
     let (group_match, device_match) = crate::mesh::addressing::match_destination(pkt);
 
-    if group_match || device_match {
-        // Locally constructed and already trusted: not a GATT bridge frame, so
-        // the router must not run it through the SPP session/auth path.
-        submit_frame(RadioFrame {
-            tag: FrameIngressTag::RfValidatedAux,
-            rf_validated: true,
-            packet: *pkt,
-        });
-        if !device_match {
-            enqueue_mesh_tx(pkt, 0, send_count);
-        }
+    // Locally constructed and already trusted: not a GATT bridge frame, so the
+    // router must not run it through the SPP session/auth path.
+    let frame = RadioFrame {
+        tag: FrameIngressTag::RfValidatedAux,
+        rf_validated: true,
+        packet: *pkt,
+    };
+
+    if device_match {
+        // Delivered locally and never transmitted: this queue carries it.
+        return if submit_frame(frame) {
+            Ok(())
+        } else {
+            Err(PlatformError::QueueFull)
+        };
+    }
+
+    if group_match {
+        // A refused local copy is counted by the RX drop counter and does not
+        // change the result: the transmit queue still carries the frame.
+        let _ = submit_frame(frame);
+    }
+
+    if enqueue_mesh_tx(pkt, 0, send_count) {
+        Ok(())
     } else {
-        enqueue_mesh_tx(pkt, 0, send_count);
+        Err(PlatformError::QueueFull)
     }
 }
 
@@ -364,7 +387,7 @@ mod tests {
         crate::mesh::addressing::set_device_address(0x1234);
 
         let pkt = test_packet(0x10, 0x1234, 1);
-        queue_mesh_packet(&pkt);
+        assert_eq!(queue_mesh_packet(&pkt), Ok(()));
 
         assert_eq!(MESH_RX_CHANNEL.len(), 1);
         assert_eq!(tx_len_for_test(), 0);
@@ -377,7 +400,7 @@ mod tests {
 
         // Broadcast matches every group and no single device.
         let pkt = test_packet(0x10, 0xffff, 1);
-        queue_mesh_packet(&pkt);
+        assert_eq!(queue_mesh_packet(&pkt), Ok(()));
 
         assert_eq!(MESH_RX_CHANNEL.len(), 1);
         assert_eq!(tx_len_for_test(), 1);
@@ -390,9 +413,42 @@ mod tests {
         crate::mesh::addressing::set_device_address(0x1234);
 
         let pkt = test_packet(0x10, 0x0100, 1);
-        queue_mesh_packet(&pkt);
+        assert_eq!(queue_mesh_packet(&pkt), Ok(()));
 
         assert_eq!(MESH_RX_CHANNEL.len(), 0);
         assert_eq!(tx_len_for_test(), 1);
+    }
+
+    /// A full transmit queue is reported for every transmitted packet, including
+    /// a group frame whose local copy was refused too.
+    #[test]
+    fn test_queue_mesh_packet_reports_the_transmit_queue() {
+        reset_all();
+        crate::mesh::addressing::set_group_addresses([0x8001, 0, 0, 0, 0, 0, 0, 0]);
+
+        let filler = test_packet(0x10, 0x0100, 1);
+        for _ in 0..MESH_TX_QUEUE_CAPACITY {
+            assert!(enqueue_mesh_tx(&filler, 0, 0));
+        }
+
+        let pkt = test_packet(0x10, 0x8001, 2);
+        assert_eq!(queue_mesh_packet(&pkt), Err(PlatformError::QueueFull));
+    }
+
+    /// A device-addressed packet that the local receive queue refuses is
+    /// reported, because no transmit queue carries it.
+    #[test]
+    fn test_queue_mesh_packet_reports_the_local_receive_queue() {
+        reset_all();
+        crate::mesh::addressing::set_device_address(0x1234);
+
+        let frame = test_frame(0x10, 0x1234, 1);
+        for _ in 0..rx_capacity() {
+            assert!(submit_frame(frame));
+        }
+
+        let pkt = test_packet(0x10, 0x1234, 2);
+        assert_eq!(queue_mesh_packet(&pkt), Err(PlatformError::QueueFull));
+        assert_eq!(tx_len_for_test(), 0, "a device frame is never transmitted");
     }
 }

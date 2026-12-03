@@ -7,6 +7,23 @@ use tlsr8266_radio::{
 
 use crate::gatt::AttrBinding;
 
+/// One product-facing send failure.
+///
+/// A port either accepts the send or returns one of these; no port blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlatformError {
+    /// The queue or mailbox the send needed was full; nothing was sent.
+    QueueFull,
+    /// The payload is longer than the port carries.
+    TooLong,
+    /// The opcode is outside the product range or reserved by the platform.
+    ReservedOpcode,
+    /// No BLE central is connected; GATT notify only.
+    NotConnected,
+    /// `id` is not a product characteristic value with the NOTIFY property.
+    UnknownAttribute,
+}
+
 /// A compiled product attribute binding.
 ///
 /// A product's profile is a slice of these. The slice starts at
@@ -200,7 +217,7 @@ pub enum RebootIndication {
 
 /// A product implemented as a static zero-sized type.
 pub trait Product: 'static {
-    type GattId: Copy + 'static;
+    type GattId: Copy + PartialEq + 'static;
 
     /// The product's own attributes, served from handle 29 onwards.
     ///

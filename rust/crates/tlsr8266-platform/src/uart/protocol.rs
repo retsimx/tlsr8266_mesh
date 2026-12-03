@@ -25,7 +25,10 @@
 
 use core::ops::Range;
 
-use mesh_protocol::uart::{compute_crc, UartData, UartMsg, UART_CRC_OFFSET, UART_DATA_LEN};
+use mesh_protocol::uart::{
+    compute_crc, UartData, UartMsg, UART_CRC_OFFSET, UART_DATA_LEN, UART_PAYLOAD_MAX_SIZE,
+    UART_PAYLOAD_OFFSET,
+};
 
 /// Wire opcode of the mesh-bridge send command.
 ///
@@ -119,9 +122,10 @@ pub fn decode_command(frame: &UartData) -> Option<BridgeCommand> {
 /// command handler returned at [`SNO_RANGE`].
 ///
 /// Mirrors the host's ack counter (`data[0]`), sets the ack marker
-/// (`data[1] == 0xff`) and stamps a fresh CRC trailer. The `sno` is the real
-/// number the mesh assigned, not zeros, so the host can correlate the ack with
-/// the mesh traffic it caused.
+/// (`data[1] == 0xff`) and stamps a fresh CRC trailer. The `sno` is the mesh
+/// sequence number the mesh assigned, or `[0, 0, 0]` when the frame never
+/// reached a queue; the host can correlate a non-zero sequence with the mesh
+/// traffic the command caused.
 pub fn build_ack(frame: &UartData, sno: [u8; 3]) -> UartData {
     let mut ack = UartData {
         len: UART_DATA_LEN as u32,
@@ -140,6 +144,35 @@ pub fn build_ack(frame: &UartData, sno: [u8; 3]) -> UartData {
     compute_crc(&mut ack);
 
     ack
+}
+
+/// Builds one device-to-host product frame carrying `op` and up to
+/// [`UART_PAYLOAD_MAX_SIZE`] payload bytes.
+///
+/// The frame is `data[MSG_TYPE_INDEX] = op`, `payload` at
+/// [`UART_PAYLOAD_OFFSET`] and zero everywhere else; bytes past the payload cap
+/// are dropped, not truncated with a length that claims more than was copied.
+/// The opcode is not validated here — the caller owns that policy.
+///
+/// The counter is stamped by the transport on TX and the CRC is recomputed
+/// there anyway ([`crate::uart::transport::prepare_outgoing_message`]), but the
+/// builder still computes it so a frame inspected before TX — the bridge's
+/// product reply — is well formed. That keeps the reply byte-identical to the
+/// frame the bridge used to build by hand.
+pub(crate) fn build_product_frame(op: u8, payload: &[u8]) -> UartData {
+    let mut frame = UartData {
+        len: UART_DATA_LEN as u32,
+        data: [0; UART_DATA_LEN],
+    };
+
+    frame.data[MSG_TYPE_INDEX] = op;
+
+    let len = payload.len().min(UART_PAYLOAD_MAX_SIZE);
+    frame.data[UART_PAYLOAD_OFFSET..UART_PAYLOAD_OFFSET + len].copy_from_slice(&payload[..len]);
+
+    compute_crc(&mut frame);
+
+    frame
 }
 
 /// Stamps the next retry counter into a copy of `frame` and recomputes the CRC.

@@ -150,6 +150,9 @@ impl<P: Product> RadioCoexistence for PlatformRadio<P> {
         crate::mesh::node::report_enable(false);
         crate::mesh::response::read_status_stop();
         crate::mesh::response::clear_awaited_bridged_reply();
+        // A product notification queued for the old central must never reach
+        // the next one.
+        crate::gatt::clear_pending_notifications();
     }
 
     fn access_code() -> u32 {

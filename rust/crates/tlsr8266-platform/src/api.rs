@@ -8,6 +8,22 @@ use tlsr8266_radio::{
 use crate::gatt::AttrBinding;
 
 /// A compiled product attribute binding.
+///
+/// A product's profile is a slice of these. The slice starts at
+/// [`crate::gatt::PRODUCT_FIRST_HANDLE`] (29), directly after the 28 platform
+/// handles, and must pass the profile validator: an invalid profile fails the
+/// build when the product is served, instead of mis-serving an attribute at run
+/// time.
+///
+/// Each product row's [`AttrBinding::Product`] declares `read` and `write`
+/// access; [`crate::gatt::Access::LoginRequired`] is the default, and a refused
+/// access is answered without calling the product.
+///
+/// `len` and `max_len` are not enforced by the server; the validator only
+/// checks their relationship (`len <= max_len <= 20`).
+///
+/// A product callback runs in the RF RX interrupt: no flash, no blocking, no
+/// logging.
 pub type ProductAttribute<Id> = tlsr8266_radio::CompiledAttr<AttrBinding<Id>>;
 
 /// One locally addressed mesh command handed to the product.
@@ -186,6 +202,11 @@ pub enum RebootIndication {
 pub trait Product: 'static {
     type GattId: Copy + 'static;
 
+    /// The product's own attributes, served from handle 29 onwards.
+    ///
+    /// A slice of [`ProductAttribute`]s placed directly after the platform's 28
+    /// handles. It must pass the profile validator: an invalid profile fails the
+    /// build when the product is served.
     const PROFILE: &'static [ProductAttribute<Self::GattId>];
 
     /// Handle one locally addressed mesh command.
@@ -219,18 +240,25 @@ pub trait Product: 'static {
 
     /// Read one product GATT attribute.
     ///
-    /// Runs in the RF RX interrupt. No flash work and no blocking: this executes
-    /// on the IRQ stack, which the stack gate measures. The default refuses the
-    /// read with [`AttError::ReadNotPermitted`].
+    /// Runs in the RF RX interrupt. No flash work, no blocking and no logging:
+    /// this executes on the IRQ stack, which the stack gate measures. The read
+    /// has already been refused with [`AttError::InsufficientAuthorization`] if
+    /// the row declares [`crate::gatt::Access::LoginRequired`] and no session is
+    /// authenticated. A returned [`GattReadOutcome::Deferred`] is answered as
+    /// [`AttError::ReadNotPermitted`]: a product cannot complete a deferred
+    /// read. The default refuses the read with [`AttError::ReadNotPermitted`].
     fn on_gatt_read(_id: Self::GattId, _request: GattReadRequest<'_>) -> GattReadOutcome {
         GattReadOutcome::Error(AttError::ReadNotPermitted)
     }
 
     /// Write one product GATT attribute.
     ///
-    /// Runs in the RF RX interrupt. No flash work and no blocking: this executes
-    /// on the IRQ stack, which the stack gate measures. The default refuses the
-    /// write with [`AttError::WriteNotPermitted`].
+    /// Runs in the RF RX interrupt. No flash work, no blocking and no logging:
+    /// this executes on the IRQ stack, which the stack gate measures. The write
+    /// has already been refused with [`AttError::InsufficientAuthorization`] if
+    /// the row declares [`crate::gatt::Access::LoginRequired`] and no session is
+    /// authenticated. The default refuses the write with
+    /// [`AttError::WriteNotPermitted`].
     fn on_gatt_write(_id: Self::GattId, _request: GattWriteRequest<'_>) -> GattWriteOutcome {
         GattWriteOutcome::Error(AttError::WriteNotPermitted)
     }

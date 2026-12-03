@@ -13,6 +13,10 @@ pub enum AttError {
     InvalidHandle = 0x01,
     ReadNotPermitted = 0x02,
     WriteNotPermitted = 0x03,
+    /// The application refuses this access, e.g. a missing mesh login. Stock
+    /// centrals treat `0x05`/`0x0f` as "raise link security and retry"; `0x08`
+    /// means "the application said no".
+    InsufficientAuthorization = 0x08,
     InvalidAttributeValueLength = 0x0d,
 }
 
@@ -51,7 +55,6 @@ pub struct GattWriteRequest<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GattWriteOutcome {
     Accepted,
-    NoWriteResponse,
     Error(AttError),
 }
 
@@ -231,5 +234,12 @@ mod tests {
 
         assert!(!READ_ONLY.allows(GattWriteKind::Request));
         assert!(!READ_ONLY.allows(GattWriteKind::Command));
+    }
+
+    /// A central treats 0x08 as an application refusal, unlike 0x05/0x0f, which
+    /// it answers by raising link security (SMP pairing) and retrying.
+    #[test]
+    fn insufficient_authorization_is_the_application_refusal_byte() {
+        assert_eq!(AttError::InsufficientAuthorization as u8, 0x08);
     }
 }

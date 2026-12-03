@@ -11,6 +11,7 @@ mod base;
 mod legacy_telink;
 #[cfg(test)]
 mod tests;
+mod validate;
 
 use core::marker::PhantomData;
 
@@ -19,13 +20,46 @@ use crate::coex::PlatformRadio;
 use legacy_telink::legacy_attrs;
 use tlsr8266_radio::rf::drv_8266::rf_link_slave_data_write_payload;
 use tlsr8266_radio::{
-    AttError, CompiledAttr, GattBackend, GattReadKind, GattReadOutcome, GattReadRequest,
-    GattWriteKind, GattWriteOutcome, GattWriteRequest, ProfileView, RadioCoexistence,
+    AttError, CompiledAttr, GattBackend, GattReadOutcome, GattReadRequest, GattWriteOutcome,
+    GattWriteRequest, ProfileView, RadioCoexistence,
 };
 
 pub use base::seed_identity;
 #[cfg(not(target_os = "none"))]
 pub use base::set_spp_command_for_test;
+
+pub use crate::api::ProductAttribute;
+pub use legacy_telink::{
+    CHAR_PROP_NOTIFY, CHAR_PROP_READ, CHAR_PROP_WRITE, CHAR_PROP_WRITE_WITHOUT_RSP,
+    GATT_UUID_CHARACTER, GATT_UUID_CLIENT_CHAR_CFG, GATT_UUID_PRIMARY_SERVICE,
+};
+pub use tlsr8266_radio::{AttrPermissions, AttrRole, AttrUuid, GattReadKind, GattWriteKind};
+pub use validate::product_profile_is_valid;
+
+/// The first handle a product's own attributes may use.
+///
+/// The platform table occupies handles 1..=28, so a product slice starts here;
+/// the profile validator anchors every product handle on this value.
+pub const PRODUCT_FIRST_HANDLE: u16 = 29;
+
+/// Whether a central must be logged in to touch a product attribute.
+///
+/// Declared per direction on [`AttrBinding::Product`]. The product callback is
+/// reached from the RF RX interrupt: no flash, no blocking, no logging.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Access {
+    /// Any central in range may read or write the attribute.
+    Open,
+    /// Only a central with an authenticated mesh session may read or write it.
+    /// This is the recommended default.
+    ///
+    /// A refusal is ATT `0x08` (Insufficient Authorization), not `0x05`
+    /// (Insufficient Authentication) or `0x0f` (Insufficient Encryption): stock
+    /// centrals read those as "raise link security and retry", which this link
+    /// layer does not implement. `0x08` is passed to the application.
+    #[default]
+    LoginRequired,
+}
 
 /// Identity of a platform-owned GATT attribute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +86,12 @@ pub enum AttrBinding<Id: Copy + 'static> {
     /// A value the platform owns and reads or writes directly.
     Platform(PlatformAttrId),
     /// A product characteristic, dispatched to `P::on_gatt_*`.
-    Product(Id),
+    ///
+    /// `read` and `write` declare, per direction, whether a central must be
+    /// logged in. A refused access is answered with ATT `0x08` and the product
+    /// is not called. The callback runs in the RF RX interrupt: no flash, no
+    /// blocking, no logging.
+    Product { id: Id, read: Access, write: Access },
 }
 
 /// Generic GATT backend that dispatches product bindings directly.
@@ -70,8 +109,20 @@ impl<P: Product> PlatformGatt<P> {
     /// here, once per product id type.
     const LEGACY_ATTRS_REF: &'static [CompiledAttr<AttrBinding<P::GattId>>] = &Self::LEGACY_ATTRS;
 
+    /// Asserts that `P::PROFILE` passes [`product_profile_is_valid`].
+    ///
+    /// Evaluated after monomorphisation, so it fails `cargo build`, `cargo test`
+    /// and the firmware build — not `cargo check`, which collects no
+    /// monomorphisations.
+    const PRODUCT_PROFILE_OK: () = assert!(
+        product_profile_is_valid(P::PROFILE),
+        "invalid Product::PROFILE"
+    );
+
     /// The composed profile: platform handles 1..=28, then the product slice.
     pub const fn legacy_profile() -> ProfileView<AttrBinding<P::GattId>> {
+        // Reading the const is what forces the assert to be evaluated for `P`.
+        let () = Self::PRODUCT_PROFILE_OK;
         ProfileView {
             platform: Self::LEGACY_ATTRS_REF,
             product: P::PROFILE,
@@ -79,6 +130,8 @@ impl<P: Product> PlatformGatt<P> {
     }
 
     /// A profile over an arbitrary platform slice, for dummy products and tests.
+    #[cfg(not(target_os = "none"))]
+    #[doc(hidden)]
     pub const fn profile_view(
         platform_attrs: &'static [CompiledAttr<AttrBinding<P::GattId>>],
     ) -> ProfileView<AttrBinding<P::GattId>> {
@@ -96,17 +149,26 @@ fn copy_read_value(out: &mut [u8], value: &[u8]) -> GattReadOutcome {
     GattReadOutcome::Value(len as u8)
 }
 
-fn write_ack(kind: GattWriteKind) -> GattWriteOutcome {
-    match kind {
-        GattWriteKind::Request => GattWriteOutcome::Accepted,
-        GattWriteKind::Command => GattWriteOutcome::NoWriteResponse,
+/// Whether the current central has an authenticated mesh session.
+///
+/// The one login predicate: the platform's own mesh-status write and a product's
+/// [`Access::LoginRequired`] gate both call it, so the two cannot drift.
+fn session_authenticated<P: Product>() -> bool {
+    PlatformRadio::<P>::session_authenticated()
+}
+
+/// Whether the declared access admits the current session.
+fn access_allowed<P: Product>(access: Access) -> bool {
+    match access {
+        Access::Open => true,
+        Access::LoginRequired => session_authenticated::<P>(),
     }
 }
 
 /// Apply a mesh-status write: gated by the authenticated session, then either a
 /// single enable flag or a selective node mask, exactly as the radio did.
 fn mesh_status_write<P: Product>(l2cap_len: u16, payload: &[u8]) {
-    if !PlatformRadio::<P>::session_authenticated() {
+    if !session_authenticated::<P>() {
         return;
     }
 
@@ -166,7 +228,18 @@ impl<P: Product> GattBackend for PlatformGatt<P> {
                     GattReadKind::ReadByType => copy_read_value(request.out, &base::PAIR_VALUE),
                 },
             },
-            AttrBinding::Product(id) => P::on_gatt_read(id, request),
+            AttrBinding::Product { id, read, .. } => {
+                if !access_allowed::<P>(read) {
+                    return GattReadOutcome::Error(AttError::InsufficientAuthorization);
+                }
+                match P::on_gatt_read(id, request) {
+                    // Only the pair path can complete a deferred read; a
+                    // product cannot, so refuse instead of leaving the central
+                    // waiting for a response that never comes.
+                    GattReadOutcome::Deferred => GattReadOutcome::Error(AttError::ReadNotPermitted),
+                    outcome => outcome,
+                }
+            }
         }
     }
 
@@ -183,7 +256,7 @@ impl<P: Product> GattBackend for PlatformGatt<P> {
                     return GattWriteOutcome::Error(AttError::InvalidAttributeValueLength);
                 }
                 base::store_cccd(&request.payload[..2]);
-                write_ack(request.kind)
+                GattWriteOutcome::Accepted
             }
             AttrBinding::Platform(id) => match id {
                 PlatformAttrId::DeviceName
@@ -194,7 +267,7 @@ impl<P: Product> GattBackend for PlatformGatt<P> {
                 }
                 PlatformAttrId::MeshStatus => {
                     mesh_status_write::<P>(request.l2cap_len, request.payload);
-                    write_ack(request.kind)
+                    GattWriteOutcome::Accepted
                 }
                 PlatformAttrId::SppCommand => {
                     rf_link_slave_data_write_payload::<PlatformRadio<P>>(
@@ -205,23 +278,28 @@ impl<P: Product> GattBackend for PlatformGatt<P> {
                         request.l2cap_len,
                         request.payload,
                     );
-                    write_ack(request.kind)
+                    GattWriteOutcome::Accepted
                 }
                 PlatformAttrId::Ota => {
                     // Hand the ATT payload straight over: no 48-byte `Packet` is
                     // built on the ATT path, and no OTA policy lives here.
                     crate::ota::gatt::on_write::<P>(request.l2cap_len, request.payload);
-                    write_ack(request.kind)
+                    GattWriteOutcome::Accepted
                 }
                 PlatformAttrId::Pair => {
                     crate::mesh::pairing::pair_write_payload(request.payload);
                     // The reply is built; only now does the product hear what
                     // the peer wrote.
                     crate::mesh::events::deliver::<P>();
-                    write_ack(request.kind)
+                    GattWriteOutcome::Accepted
                 }
             },
-            AttrBinding::Product(id) => P::on_gatt_write(id, request),
+            AttrBinding::Product { id, write, .. } => {
+                if !access_allowed::<P>(write) {
+                    return GattWriteOutcome::Error(AttError::InsufficientAuthorization);
+                }
+                P::on_gatt_write(id, request)
+            }
         }
     }
 }

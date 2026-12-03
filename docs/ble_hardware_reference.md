@@ -1489,6 +1489,12 @@ pub struct CompiledAttr<B: 'static> {
 }
 ```
 
+`len` and `max_len` are declarative, not enforced: the server never consults
+them when serving a row, so a backend that returns more than `max_len` bytes is
+not stopped. They are asserted only by the compatibility fixture
+(`tests/fixtures/gatt_compat.txt`, read by `sdk/tests/test_compat_fixtures.py`);
+the profile validator uses them only as a static bound (`len <= max_len <= 20`).
+
 `AttrRole` is the row's type; the server derives discovery responses from it:
 
 | Role | Carries | Used for |
@@ -1499,9 +1505,10 @@ pub struct CompiledAttr<B: 'static> {
 | `Descriptor { permissions }` | Read/write/command permissions | 0x2901 / 0x2902 rows |
 
 The profile is a `ProfileView { platform, product }` holding two `'static` slices.
-Handles are one-based: handles 1..=28 are the platform slice and the product slice
-starts at handle 29. `ProfileView::get(0)` returns `None`, and an empty product
-slice (`LightProduct::PROFILE`, today) leaves only the 28 platform handles.
+Handles are one-based: handles 1..=28 are the platform slice and the product
+slice starts at `PRODUCT_FIRST_HANDLE` (29). `ProfileView::get(0)` returns
+`None`, and an empty product slice (`LightProduct::PROFILE`, today) leaves only
+the 28 platform handles.
 
 All dispatch data is one typed enum. There are no raw value pointers and no
 read/write function pointers in the profile:
@@ -1510,9 +1517,16 @@ read/write function pointers in the profile:
 pub enum AttrBinding<Id: Copy + 'static> {
     Static,                    // characteristic declaration
     ConstValue(&'static [u8]), // service UUIDs, appearance, user descriptions
-    Cccd,                      // the one mutable CCCD
-    Platform(PlatformAttrId),  // platform value, matched directly
-    Product(Id),               // dispatched to P::on_gatt_*
+    Cccd,                      // the one mutable CCCD (platform slice only)
+    Platform(PlatformAttrId),  // platform value, matched directly (platform slice only)
+    Product { id: Id, read: Access, write: Access }, // dispatched to P::on_gatt_*
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Access {
+    Open,
+    #[default]
+    LoginRequired,
 }
 
 pub enum PlatformAttrId {
@@ -1527,12 +1541,32 @@ pub enum PlatformAttrId {
 }
 ```
 
+`Cccd` and `Platform(_)` are legal only in the platform slice; a product profile
+that binds either is rejected. `Product { .. }` also declares the access each
+direction needs. `LoginRequired` is the default: with no mesh login the platform
+answers ATT error `0x08` (Insufficient Authorization) from `read`/`write` and
+never calls the product; `Open` calls it either way. `0x08` is used rather than
+`0x05`/`0x0f` because stock centrals treat those as "raise link security and
+retry", which this link layer does not implement.
+
+Two ordering facts decide what a central actually sees. The server's
+`AttrPermissions` gate runs first, so an operation the row's permissions do not
+allow is refused by the radio without reaching the access gate: a Write Request
+is acknowledged without calling the backend, a Write Command is silent, and
+`0x08` appears only where the ATT permissions already allow the operation. And
+Read By Type *skips* a gated row: a later matching row may still be returned, and
+if none matches the central gets ATT error `0x0a` for the request's start handle,
+not `0x08`.
+
 The 28 rows are written once in `legacy_telink.rs` as a literal array (expanded
 by `legacy_attrs!`, so the table stays generic over the product id type) and
 referenced as `PlatformGatt::<P>::LEGACY_ATTRS`, a promoted const in `.rodata`.
-The profile adds no GATT SRAM; the only mutable GATT bytes are the identity,
-CCCD, status and SPP buffers in `tlsr8266-platform/src/gatt/base.rs`, seeded by
+The platform profile adds no GATT SRAM; its only mutable GATT bytes are the
+identity, CCCD, status and SPP buffers in
+`tlsr8266-platform/src/gatt/base.rs`, seeded by
 `tlsr8266_platform::install_config` from the `FirmwareIdentity` and `RadioConfig`.
+A product's rows may own their own statics: the fixture keeps its CCCD's two
+bytes in `fixture-product`, not in the platform.
 
 There is no sentinel row at runtime. `tests/fixtures/gatt_compat.txt` keeps 29
 rows because F-3 pins the legacy table including row 0; row 0's `span = 28` is a
@@ -1571,6 +1605,18 @@ attribute the device serves.
 | 26 | 0x2803 | Characteristic | 1/1 | Pair (R\|W) | `Static` | — |
 | 27 | 128-bit | Char Value | 16/16 | Pairing data buffer (read deferred) | `Platform(Pair)` | `Platform(Pair)` |
 | 28 | 0x2901 | User Desc | 4/4 | "Pair" | `ConstValue` | — |
+
+**Product slice.** The table above is the platform slice, handles 1..=28. A
+product appends its own rows from `PRODUCT_FIRST_HANDLE` (29) upwards, with
+handles assigned consecutively. Its `PROFILE` must pass
+`product_profile_is_valid`: row 0 is a primary service, each declaration is
+followed by its value row, `NOTIFY` is paired with a CCCD descriptor, service
+and declaration UUIDs are the mandated ones, product rows bind only
+`ConstValue`/`Static`/`Product`, and every row satisfies `len <= max_len <= 20`.
+`PlatformGatt::<P>::legacy_profile()` asserts it, so an invalid profile is a
+build failure; the assert runs post-monomorphisation, so `cargo check` and
+clippy alone do not see it. Per-direction access on a `Product` binding defaults
+to `LoginRequired`.
 
 Declarations are synthesised by the server, and a write to a declaration or
 service row never mutates anything: write requests are acknowledged without
@@ -1630,10 +1676,10 @@ request.
 |------------|------|------------------|
 | 0x02 | Exchange MTU Request | `AttResponse::ExchangeMtu` → server MTU 23 (`0x17 0x00`) |
 | 0x04 | Find Information Request | Walks both profile slices, 16- or 128-bit UUID format; stamps the discovery timeout; start 0, start > end or no match → ATT error `0x0a` |
-| 0x06 | Find By Type Value Request | Matches the service UUID plus target value and returns the matching handles; no match → ATT error `0x0a` |
+| 0x06 | Find By Type Value Request | Matches the service UUID plus target value and returns the matching handles; only 16-bit UUID rows can match and the value is compared as a 16-bit word, so a 128-bit service is never found this way (Read By Group Type still discovers it); no match → ATT error `0x0a` |
 | 0x08 | Read By Type Request | `0x2803` synthesises declarations from `AttrRole::CharacteristicDecl` (properties, value handle, value UUID); other UUIDs call `B::read(..., ReadByType)`; deferred/error rows are skipped; no match → ATT error `0x0a` |
 | 0x0A | Read Request | Permission gate; a declaration returns its property byte; value/descriptor rows call `B::read(..., Read)`; `Deferred` → no response; `Error` → ATT error; handle 0, high byte or unknown handle → silent |
-| 0x10 | Read By Group Type Request | `AttrRole::PrimaryService` rows only; the value comes from the binding (service UUIDs); end handles 6 / 9 / 28; no match → ATT error `0x0a` |
+| 0x10 | Read By Group Type Request | `AttrRole::PrimaryService` rows only; the value comes from the binding (service UUIDs); the platform rows end at 6 / 9 / 28 and a product service reports its own end handle; no match → ATT error `0x0a` |
 | 0x12 / 0x52 | Write Request / Write Command | Permission gate (`0x12` runs on `write \|\| write_without_rsp`, `0x52` needs `write_without_rsp`), then `B::write`; `Accepted` → `0x13` for a request and no response for a command, `Error` → ATT error for a request and silent for a command |
 
 LL Control packets (type=3) are handled by `handle_ll_control_pdu` before the ATT

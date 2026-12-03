@@ -10,7 +10,8 @@
 //! There is no product work beyond that: the switch has no lamp to restore, no
 //! transition to step and no indicator to blink. Where the lamp's `user_init`
 //! programs PWM channels and starts a TMR1 tick, this root only brings the
-//! mesh link up.
+//! mesh link up and, once the loop runs, publishes the state a GATT write or a
+//! mesh toggle latched.
 
 #![coverage(off)]
 
@@ -26,7 +27,7 @@ use tlsr8266_radio::mesh_ll::adv::RfPower;
 use tlsr8266_radio::rf::drv_8266::{rf_drv_init, rf_link_slave_init, rf_set_power_level_index};
 
 use crate::config::{FIRMWARE_IDENTITY, LOOP_INTERVAL_US, RADIO_CONFIG};
-use crate::product::{is_on, FixturePlatformRadio, FixtureProduct};
+use crate::product::{report, report_if_due, FixturePlatformRadio, FixtureProduct};
 use crate::version::BUILD_VERSION;
 
 /// The application's single root task.
@@ -67,7 +68,7 @@ pub async fn main_task(spawner: Spawner) {
     // The node table starts empty; publish the switch's real state once so this
     // device's node record is truthful from boot instead of advertising [0, 0]
     // until the first toggle.
-    tlsr8266_platform::mesh::node::update_local_status([u8::from(is_on()), 0x00]);
+    report();
 
     // Start the mesh packet sender / receiver, both UART tasks and the panic
     // report. Every boot spawn reports a spawn-graph wiring bug and reboots.
@@ -80,6 +81,10 @@ pub async fn main_task(spawner: Spawner) {
         Timer::after(Duration::from_micros(LOOP_INTERVAL_US)).await;
 
         tlsr8266_platform::runtime::main_loop_iteration();
+        // The GATT write and the mesh toggle only latch the state; this is the
+        // one place the node record is published, so changes inside one loop
+        // coalesce and nothing publishes from an interrupt.
+        report_if_due();
         rf_link_slave_proc::<FixturePlatformRadio>();
     }
 }

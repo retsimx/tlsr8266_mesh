@@ -1,12 +1,36 @@
-//! The fixture product: a two-command switch.
+//! The fixture product: a two-command switch with a real GATT service.
 //!
 //! [`FixtureProduct`] is the whole product: one [`Product`] implementation and
-//! nothing else. It owns no GATT attribute (`GattId = Infallible`, empty
-//! profile), no lamp surface (no PWM, no transition, no vendor advertisement
-//! payload) and no command outside the tables below. Platform lifecycle events
-//! and the pre-reboot hook keep their default empty bodies: a switch has no
+//! nothing else. It owns a four-row product service at handles 29–32, no lamp
+//! surface (no PWM, no transition, no vendor advertisement payload) and no
+//! command outside the tables below. Platform lifecycle events and the
+//! pre-reboot hook keep their default empty bodies: a switch has no
 //! acknowledgement to indicate, no lamp to restore and no indication LED to
 //! drive.
+//!
+//! ## GATT service (handles 29–32)
+//!
+//! | Handle | Row | UUID | Binding |
+//! |---|---|---|---|
+//! | 29 | `PrimaryService { end_handle: 32 }` | `0x2800` | [`FIXTURE_SERVICE_UUID`] |
+//! | 30 | `CharacteristicDecl { properties: 0x1a, value_handle: 31 }` | `0x2803` | `Static` |
+//! | 31 | `CharacteristicValue { read, write, NOTIFY }` | [`FIXTURE_STATE_UUID`] | [`FixtureAttr::State`] |
+//! | 32 | `Descriptor` | `0x2902` | [`FixtureAttr::StateCccd`] |
+//!
+//! The value row and the descriptor row both declare [`Access::LoginRequired`]
+//! in both directions, so a central must be logged in; the platform answers ATT
+//! `0x08` and never calls this product while the session is anonymous.
+//!
+//! ## Latch, then report
+//!
+//! A GATT write runs in the RF RX interrupt and [`on_mesh`] runs in the mesh
+//! task, so neither may publish a node record. Both share one write path:
+//! [`set_state`] stores the new state and sets a report flag, and nothing else.
+//! The fixture main loop calls [`report_if_due`] after the platform's iteration,
+//! and that is the one place that publishes. Two changes inside one 10 ms loop
+//! therefore coalesce into a single report of the latest state, and a change
+//! that races the flag clear is still published on the next loop because the
+//! state is read after the flag is cleared.
 //!
 //! ## Mesh command set
 //!
@@ -19,7 +43,8 @@
 //! | [`OP_TOGGLE`] `0x3d` | command [`OP_STATUS`], one byte of switch state |
 //!
 //! Every other opcode leaves the response empty, so the platform sends nothing
-//! and keeps ownership of it. A toggle also publishes the new state through
+//! and keeps ownership of it. A toggle also latches the new state through the
+//! same [`set_state`] path a GATT write uses; the main loop publishes it through
 //! [`tlsr8266_platform::mesh::node::update_local_status`], so the node record
 //! this device advertises carries the real switch state.
 //!
@@ -43,10 +68,17 @@
 //! a reply with the request's own opcode, so the payload is the state byte and
 //! nothing else.
 
-use core::convert::Infallible;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use tlsr8266_platform::api::{MeshRequest, MeshResponse, Product, UartRequest, UartResponse};
+use tlsr8266_platform::gatt::{
+    Access, AttrBinding, AttrPermissions, AttrRole, AttrUuid, ProductAttribute, CHAR_PROP_NOTIFY,
+    CHAR_PROP_READ, CHAR_PROP_WRITE, GATT_UUID_CHARACTER, GATT_UUID_CLIENT_CHAR_CFG,
+    GATT_UUID_PRIMARY_SERVICE,
+};
+use tlsr8266_platform::{
+    AttError, GattReadOutcome, GattReadRequest, GattWriteOutcome, GattWriteRequest,
+};
 
 /// Query the switch: answered with [`PRESENT`], never applied.
 pub const OP_QUERY: u8 = 0x3c;
@@ -61,22 +93,156 @@ pub const OP_READ_STATE: u8 = 0x80;
 /// The one-byte answer to [`OP_QUERY`]: "a switch is here".
 pub const PRESENT: u8 = 0x01;
 
+/// This product's own GATT attributes, addressed by row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixtureAttr {
+    /// Handle 31: the switch state, one byte, `1` for on.
+    State,
+    /// Handle 32: the state characteristic's client configuration, two bytes.
+    StateCccd,
+}
+
+/// The fixture service UUID in the LSB-first form the stack stores.
+///
+/// Canonical display order: `8f3e0001-5a1d-4c3b-9e2f-6b7a1c0d2e3f`.
+static FIXTURE_SERVICE_UUID: [u8; 16] = [
+    0x3f, 0x2e, 0x0d, 0x1c, 0x7a, 0x6b, 0x2f, 0x9e, 0x3b, 0x4c, 0x1d, 0x5a, 0x01, 0x00, 0x3e, 0x8f,
+];
+
+/// The state characteristic UUID, LSB-first.
+///
+/// Canonical display order: `8f3e0002-5a1d-4c3b-9e2f-6b7a1c0d2e3f`.
+static FIXTURE_STATE_UUID: [u8; 16] = [
+    0x3f, 0x2e, 0x0d, 0x1c, 0x7a, 0x6b, 0x2f, 0x9e, 0x3b, 0x4c, 0x1d, 0x5a, 0x02, 0x00, 0x3e, 0x8f,
+];
+
+/// The state characteristic is readable, writable with response and notifiable.
+const STATE_PROPERTIES: u8 = CHAR_PROP_READ | CHAR_PROP_WRITE | CHAR_PROP_NOTIFY;
+
+/// Read and write with response; the value carries no write-command property.
+const STATE_PERMISSIONS: AttrPermissions = AttrPermissions {
+    read: true,
+    write: true,
+    write_without_rsp: false,
+};
+
+/// A client configuration descriptor is read and written with response.
+const CCCD_PERMISSIONS: AttrPermissions = AttrPermissions {
+    read: true,
+    write: true,
+    write_without_rsp: false,
+};
+
+/// The product service, served from handle 29.
+///
+/// The profile validator checks the whole contract at build time: the service
+/// opens the slice, its `end_handle` closes it, every declaration precedes its
+/// value, the declaration's property bits match the value's permissions, the
+/// `NOTIFY` property has this `0x2902` descriptor, and no row aliases platform
+/// state.
+static FIXTURE_PROFILE: [ProductAttribute<FixtureAttr>; 4] = [
+    ProductAttribute {
+        role: AttrRole::PrimaryService { end_handle: 32 },
+        uuid: AttrUuid::Uuid16(GATT_UUID_PRIMARY_SERVICE),
+        len: 16,
+        max_len: 16,
+        binding: AttrBinding::ConstValue(&FIXTURE_SERVICE_UUID),
+    },
+    ProductAttribute {
+        role: AttrRole::CharacteristicDecl {
+            properties: STATE_PROPERTIES,
+            value_handle: 31,
+        },
+        uuid: AttrUuid::Uuid16(GATT_UUID_CHARACTER),
+        len: 1,
+        max_len: 1,
+        binding: AttrBinding::Static,
+    },
+    ProductAttribute {
+        role: AttrRole::CharacteristicValue {
+            permissions: STATE_PERMISSIONS,
+        },
+        uuid: AttrUuid::Uuid128(&FIXTURE_STATE_UUID),
+        len: 1,
+        max_len: 1,
+        binding: AttrBinding::Product {
+            id: FixtureAttr::State,
+            read: Access::LoginRequired,
+            write: Access::LoginRequired,
+        },
+    },
+    ProductAttribute {
+        role: AttrRole::Descriptor {
+            permissions: CCCD_PERMISSIONS,
+        },
+        uuid: AttrUuid::Uuid16(GATT_UUID_CLIENT_CHAR_CFG),
+        len: 2,
+        max_len: 2,
+        binding: AttrBinding::Product {
+            id: FixtureAttr::StateCccd,
+            read: Access::LoginRequired,
+            write: Access::LoginRequired,
+        },
+    },
+];
+
 /// The switch state. `AtomicBool` is load/store only — no read-modify-write,
 /// which TC32 does not have.
 static SWITCH_ON: AtomicBool = AtomicBool::new(false);
+
+/// Set when the state changed and the advertised node record is stale.
+///
+/// Plain load/store, for the same reason as [`SWITCH_ON`].
+static REPORT_DUE: AtomicBool = AtomicBool::new(false);
+
+/// The fixture's own client configuration value, low byte.
+static CCCD_LO: AtomicU8 = AtomicU8::new(0);
+/// The fixture's own client configuration value, high byte.
+static CCCD_HI: AtomicU8 = AtomicU8::new(0);
 
 /// Whether the switch is currently on.
 pub fn is_on() -> bool {
     SWITCH_ON.load(Ordering::Relaxed)
 }
 
-/// The one product: a switch with no product-specific GATT profile.
+/// Latch a new switch state and mark the node record stale.
+///
+/// Two plain stores and no publication: this runs in the RF RX interrupt (GATT
+/// write) and in the mesh task (the `0x3d` toggle), and the main loop owns
+/// reporting.
+fn set_state(on: bool) {
+    SWITCH_ON.store(on, Ordering::Relaxed);
+    REPORT_DUE.store(true, Ordering::Relaxed);
+}
+
+/// Publish the current switch state to the platform's node record.
+///
+/// The one publication path. Only the main task calls it: once at boot to seed
+/// the record and then from the loop for each latched change.
+pub fn report() {
+    tlsr8266_platform::mesh::node::update_local_status([u8::from(is_on()), 0x00]);
+}
+
+/// Publish the node record if a state change latched since the last report.
+///
+/// Load the flag, clear it, then read the state: a change that latches between
+/// the two stores is still the value reported here, and one that latches after
+/// the read leaves the flag set for the next loop.
+pub fn report_if_due() {
+    if !REPORT_DUE.load(Ordering::Relaxed) {
+        return;
+    }
+    REPORT_DUE.store(false, Ordering::Relaxed);
+    report();
+}
+
+/// The one product: a switch with its own four-row GATT service.
 pub struct FixtureProduct;
 
 impl Product for FixtureProduct {
-    type GattId = Infallible;
+    type GattId = FixtureAttr;
 
-    const PROFILE: &'static [tlsr8266_platform::api::ProductAttribute<Self::GattId>] = &[];
+    const PROFILE: &'static [ProductAttribute<Self::GattId>] = &FIXTURE_PROFILE;
 
     fn on_mesh(request: MeshRequest, response: &mut MeshResponse) {
         match request.op {
@@ -87,9 +253,8 @@ impl Product for FixtureProduct {
                 response.len = 1;
             }
             OP_TOGGLE => {
-                let next = !SWITCH_ON.load(Ordering::Relaxed);
-                SWITCH_ON.store(next, Ordering::Relaxed);
-                tlsr8266_platform::mesh::node::update_local_status([u8::from(next), 0x00]);
+                let next = !is_on();
+                set_state(next);
 
                 response.op = OP_STATUS;
                 response.payload[0] = u8::from(next);
@@ -106,6 +271,56 @@ impl Product for FixtureProduct {
             response.len = 1;
         }
     }
+
+    fn on_gatt_read(id: FixtureAttr, request: GattReadRequest<'_>) -> GattReadOutcome {
+        match id {
+            FixtureAttr::State => {
+                if request.out.is_empty() {
+                    return GattReadOutcome::Value(0);
+                }
+                request.out[0] = u8::from(is_on());
+                GattReadOutcome::Value(1)
+            }
+            FixtureAttr::StateCccd => {
+                if request.out.len() < 2 {
+                    return GattReadOutcome::Value(0);
+                }
+                // The high byte is zero for every subscription value this
+                // descriptor serves, so the two byte loads cannot tear in a way
+                // that matters.
+                request.out[0] = CCCD_LO.load(Ordering::Relaxed);
+                request.out[1] = CCCD_HI.load(Ordering::Relaxed);
+                GattReadOutcome::Value(2)
+            }
+        }
+    }
+
+    fn on_gatt_write(id: FixtureAttr, request: GattWriteRequest<'_>) -> GattWriteOutcome {
+        match id {
+            FixtureAttr::State => match request.payload {
+                [0] => {
+                    set_state(false);
+                    GattWriteOutcome::Accepted
+                }
+                [1] => {
+                    set_state(true);
+                    GattWriteOutcome::Accepted
+                }
+                // One byte, but not a switch state.
+                [_] => GattWriteOutcome::Error(AttError::WriteNotPermitted),
+                // Empty or more than one byte: the value has a fixed width.
+                _ => GattWriteOutcome::Error(AttError::InvalidAttributeValueLength),
+            },
+            FixtureAttr::StateCccd => match request.payload {
+                [lo, hi] => {
+                    CCCD_LO.store(*lo, Ordering::Relaxed);
+                    CCCD_HI.store(*hi, Ordering::Relaxed);
+                    GattWriteOutcome::Accepted
+                }
+                _ => GattWriteOutcome::Error(AttError::InvalidAttributeValueLength),
+            },
+        }
+    }
 }
 
 pub type FixturePlatformRadio = tlsr8266_platform::coex::PlatformRadio<FixtureProduct>;
@@ -113,157 +328,4 @@ pub type FixturePlatformRadio = tlsr8266_platform::coex::PlatformRadio<FixturePr
 tlsr8266_platform::define_platform_tasks!(fixture_platform_tasks, FixtureProduct);
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Mutex;
-    use tlsr8266_platform::mesh::node;
-    use tlsr8266_platform::mesh::observations;
-
-    /// The switch state is one process-wide static, so the tests that move it
-    /// serialize on this lock instead of depending on `--test-threads=1`.
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    /// Put the process-wide node table and observation path back to their
-    /// power-on state so the suite does not depend on test order.
-    fn reset_published_status() {
-        node::reset_for_test();
-        observations::set_enabled(false);
-    }
-
-    /// The status pair the node table holds for this device (index 0): what the
-    /// platform advertises, reports over BLE and forwards to the UART host.
-    fn published_status() -> [u8; 2] {
-        node::MESH_NODE_ST.lock()[0].val.par
-    }
-
-    fn mesh_response(op: u8) -> MeshResponse {
-        let mut response = MeshResponse::new();
-        FixtureProduct::on_mesh(
-            MeshRequest {
-                op,
-                params: [0; 16],
-            },
-            &mut response,
-        );
-        response
-    }
-
-    #[test]
-    fn query_replies_present_and_leaves_the_switch_alone() {
-        let _guard = TEST_LOCK.lock();
-        SWITCH_ON.store(false, Ordering::Relaxed);
-
-        let response = mesh_response(OP_QUERY);
-
-        assert_eq!(response.op, OP_STATUS);
-        assert_eq!(response.len, 1);
-        assert_eq!(&response.payload[..1], &[PRESENT]);
-        assert_eq!(
-            &response.payload[1..],
-            &[0u8; 7],
-            "the reply carries no trailing bytes"
-        );
-        assert!(!is_on(), "a query must not apply anything");
-    }
-
-    #[test]
-    fn toggle_flips_the_state_and_answers_with_it() {
-        let _guard = TEST_LOCK.lock();
-        SWITCH_ON.store(false, Ordering::Relaxed);
-
-        let first = mesh_response(OP_TOGGLE);
-
-        assert_eq!(first.op, OP_STATUS);
-        assert_eq!(first.len, 1);
-        assert_eq!(&first.payload[..1], &[1], "off -> on");
-        assert!(is_on());
-
-        let second = mesh_response(OP_TOGGLE);
-
-        assert_eq!(&second.payload[..1], &[0], "on -> off");
-        assert!(!is_on());
-    }
-
-    /// The regression this migration exists for: the fixture must publish its
-    /// state, not leave the node advertising `[0, 0]` forever.
-    #[test]
-    fn toggle_publishes_status_to_the_node_table() {
-        let _guard = TEST_LOCK.lock();
-        SWITCH_ON.store(false, Ordering::Relaxed);
-        reset_published_status();
-        assert_eq!(published_status(), [0, 0], "power-on record");
-
-        mesh_response(OP_TOGGLE);
-        assert_eq!(published_status(), [1, 0], "on");
-
-        mesh_response(OP_TOGGLE);
-        assert_eq!(published_status(), [0, 0], "off");
-    }
-
-    #[test]
-    fn foreign_opcodes_are_ignored() {
-        let _guard = TEST_LOCK.lock();
-        SWITCH_ON.store(false, Ordering::Relaxed);
-
-        // The lamp's own on/off opcode, an administration opcode and the OTA
-        // start opcode are all somebody else's.
-        for op in [
-            0x10u8, // LGT_CMD_LIGHT_ONOFF
-            0x17,   // LGT_CMD_LIGHT_CONFIG_GRP
-            0x24,   // LGT_CMD_START_OTA_REQ
-            0x00,   // the platform's status-poll opcode
-        ] {
-            let response = mesh_response(op);
-
-            assert_eq!(response.len, 0, "op {op:#04x} must not answer");
-        }
-        assert!(!is_on(), "a foreign opcode must not move the state");
-    }
-
-    #[test]
-    fn uart_read_state_replies_one_byte() {
-        let _guard = TEST_LOCK.lock();
-
-        SWITCH_ON.store(true, Ordering::Relaxed);
-        let mut response = UartResponse::new();
-        FixtureProduct::on_uart(
-            UartRequest {
-                op: OP_READ_STATE,
-                payload: &[],
-            },
-            &mut response,
-        );
-        assert_eq!(response.len, 1);
-        assert_eq!(&response.payload[..1], &[1]);
-
-        SWITCH_ON.store(false, Ordering::Relaxed);
-        let mut response = UartResponse::new();
-        FixtureProduct::on_uart(
-            UartRequest {
-                op: OP_READ_STATE,
-                payload: &[],
-            },
-            &mut response,
-        );
-        assert_eq!(response.len, 1);
-        assert_eq!(&response.payload[..1], &[0]);
-    }
-
-    #[test]
-    fn other_uart_opcodes_are_not_answered() {
-        let _guard = TEST_LOCK.lock();
-        SWITCH_ON.store(true, Ordering::Relaxed);
-
-        for op in [0x81u8, 0xfe, 0x00] {
-            let mut response = UartResponse::new();
-            FixtureProduct::on_uart(UartRequest { op, payload: &[] }, &mut response);
-
-            assert_eq!(response.len, 0, "op {op:#04x} must not answer");
-        }
-    }
-
-    #[test]
-    fn profile_is_empty() {
-        assert_eq!(FixtureProduct::PROFILE.len(), 0);
-    }
-}
+mod tests;

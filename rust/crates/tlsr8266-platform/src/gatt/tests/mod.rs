@@ -16,6 +16,8 @@ mod legacy_dispatch;
 #[cfg(test)]
 mod legacy_matrix;
 #[cfg(test)]
+mod notify;
+#[cfg(test)]
 mod product_access;
 #[cfg(test)]
 mod product_service;
@@ -27,7 +29,9 @@ use std::sync::Mutex;
 use mesh_protocol::packet_types::{Packet, PacketAttRawValue, PacketL2capHead};
 use tlsr8266_radio::GattServer;
 
-use super::{base, seed_identity, set_spp_command_for_test, PlatformGatt};
+use super::{
+    base, clear_pending_notifications, seed_identity, set_spp_command_for_test, PlatformGatt,
+};
 use crate::test_product::TestProduct;
 
 static GATT_SERIAL: Mutex<()> = Mutex::new(());
@@ -41,6 +45,8 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 /// Restore every GATT-owned global, then serve the power-on defaults.
 fn reset_gatt() {
     super::base::reset_identity_for_test();
+    // A notification queued by an earlier test must not reach the next one.
+    clear_pending_notifications();
 }
 
 fn att_packet(opcode: u8, l2cap_len: u16, handle: u16, value: &[u8]) -> Packet {

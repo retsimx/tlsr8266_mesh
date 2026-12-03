@@ -309,17 +309,20 @@ appliance.
 |---|---|
 | its own `Product` impl, entry points, identity, `RadioConfig` and `OtaBootConfig` | PWM channels, light transitions or any lamp behaviour |
 | two mesh opcodes: `0x3c` query and `0x3d` toggle, answered with `0x3e` plus one byte of state | a product GATT profile larger than its one four-row service |
-| a four-row product GATT service at handles 29–32 (`GattId = FixtureAttr`): a 16-byte service UUID, a read/write state characteristic (`0x1a`) and its CCCD descriptor | a notification path: the CCCD is stored and served, but nothing is sent yet (F-20, #148) |
-| one UART opcode: `0x80` read-state, answered with one byte of switch state | a vendor advertisement payload |
+| a four-row product GATT service at handles 29–32 (`GattId = FixtureAttr`): a 16-byte service UUID, a read/write state characteristic (`0x1a`), its CCCD descriptor and a state notification when the central has subscribed | indications, or notifications longer than 20 bytes |
+| two UART opcodes: `0x80` read-state, answered with one byte of switch state, and `0x81` state reports sent to the host | a vendor advertisement payload |
 | a status publish through `update_local_status`, on every state change and once after the boot sequence | a release path, a CI artifact or a default `make` target |
 | its own vendor id `0x02A5`, identity strings, mesh credentials, `BUILD_VERSION` file, image ceiling, a 10 ms loop cadence and one peripheral claim (TMR1, proved by `claims_are_valid`) | support as a shipped product |
 
 The state characteristic and the mesh toggle share one latch: `set_state` stores
 the state and raises `REPORT_DUE`, and a one-byte `0`/`1` write to `State` does
-the same from the RF interrupt. Nothing publishes from the interrupt. After
-`main_loop_iteration` the loop runs `report_if_due`, which clears the latch and
-calls `update_local_status([state, 0])`; two writes in one 10 ms loop coalesce
-into one report of the latest state.
+the same from the RF interrupt. Nothing publishes from the interrupt — the GATT
+write only latches the state. After `main_loop_iteration` the loop runs
+`report_if_due`, which clears the latch and publishes the latest state in all
+four outbound directions: the node record (`update_local_status([state, 0])`), a
+mesh state report (`0x3e` to `0xffff`), a UART state frame (`0x81`) and, when the
+central has subscribed, a notification of the state characteristic. Two writes in
+one 10 ms loop coalesce into one report of the latest state.
 
 The non-shipping status is enforced, not just documented. `sdk/check_layering.py`
 keeps `NON_SHIPPING_CRATES = {"fixture-product": "fixture_switch"}` and fails

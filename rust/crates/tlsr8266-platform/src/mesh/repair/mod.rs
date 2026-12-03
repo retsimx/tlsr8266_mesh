@@ -461,9 +461,10 @@ pub fn mesh_pair_proc<P: Product>() {
         return;
     };
 
-    // 13 bytes always fit; a failure would only skip this pairing broadcast.
-    if let Ok(msg) = Vec::from_slice(&op_para[..13]) {
-        let pkt = slave_tx_command(&msg, 0xFFFF, 0, false);
-        queue_mesh_packet(&pkt);
-    }
+    // The pairing broadcast carries the first 13 bytes of the command block.
+    let mut command = [0u8; 13];
+    command.copy_from_slice(&op_para[..13]);
+    let pkt = slave_tx_command(&command, 0xFFFF, 0, false);
+    // The pairing broadcast is best effort: a full TX queue drops it silently.
+    let _ = queue_mesh_packet(&pkt);
 }

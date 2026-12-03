@@ -362,8 +362,8 @@ pub fn send_panic_end() {
 
 /// Build and queue one 13-byte command frame.
 ///
-/// A 13-byte array always fits the builder's buffer; the `Err` arm is defence
-/// in depth, not a routine branch, and skips the frame silently.
+/// The boot and panic reports are best effort: a full transmit queue drops the
+/// frame silently, exactly as the rest of the platform queue policy does.
 fn send_command(data: &[u8; 13], dst: u16, retransmit: u8, send_ack: bool) {
     let _ = tx::send_message(data, dst, retransmit, send_ack);
 }

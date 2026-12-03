@@ -3,11 +3,26 @@
 //!
 //! Two response paths leave this node and neither is the radio's business:
 //!
-//! * a GATT central waiting for mesh status answers, drained one packet per
-//!   connection event through [`poll_status_notification`], which falls back to
-//!   the BLE node-status report when the window is empty; and
+//! * a GATT central waiting for responses, drained one packet per connection
+//!   event through [`poll_status_notification`], which picks a status-window
+//!   response, then a product notification, then the BLE node-status report; and
 //! * a locally owned mesh command relayed from the BLE bridge, paced by the
 //!   countdown in [`app_bridge_cmd_handle`].
+//!
+//! # Drain order
+//!
+//! [`poll_status_notification`] returns at most one packet per call and picks,
+//! in this order:
+//!
+//! 1. a queued status-window response, so a query the central sent is answered
+//!    as fast as the link allows;
+//! 2. the oldest product notification queued by [`crate::gatt::notify`]; and
+//! 3. the node-status report, which is periodic background state.
+//!
+//! The radio calls the poll in a `while is_add_packet_buf_ready()` loop for
+//! every connection event, so several packets may go per event. The order is
+//! what bounds product latency: a product notification only waits behind pending
+//! query replies and cannot be starved by a continuous stream of node reports.
 //!
 //! The status-read window state ([`SLAVE_READ_STATUS_BUSY`], unicast mode, tick
 //! counter, notification mask index and busy timestamp) lives here because it is
@@ -407,15 +422,25 @@ pub fn service_bridge<P: Product>(tick: u32) {
     app_bridge_cmd_handle(tick);
 }
 
-/// The next status packet the central owes, if any.
+/// The next notification the central owes, if any.
 ///
-/// One queued status-window response is returned and its slot released. When the
-/// window is empty, one BLE node-status report is built from the pending table
-/// changes instead: the same `0x1d`/`0x12` notification with the `0xdc` report
-/// marker, the configured vendor id and up to two record bytes.
+/// One packet is returned per call, picked in this order:
+///
+/// 1. one queued status-window response, whose slot is released;
+/// 2. the oldest product notification from [`crate::gatt::notify`]; and
+/// 3. one BLE node-status report built from the pending table changes: the same
+///    `0x1d`/`0x12` notification with the `0xdc` report marker, the configured
+///    vendor id and up to two record bytes.
+///
+/// A product notification therefore waits behind pending query replies and
+/// cannot be starved by continuous node reports.
 pub fn poll_status_notification<P: Product>() -> Option<AttTxPacket> {
     if let Some(packet) = window::peek_status_response() {
         window::advance_status_response();
+        return Some(AttTxPacket { packet });
+    }
+
+    if let Some(packet) = crate::gatt::take_pending_notification() {
         return Some(AttTxPacket { packet });
     }
 

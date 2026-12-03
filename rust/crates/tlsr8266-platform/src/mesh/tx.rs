@@ -7,12 +7,11 @@
 //! Mesh routing, relay and status stay in [`crate::mesh::queues`] and
 //! [`crate::mesh::router`].
 
-use heapless::Vec;
-
 use mesh_protocol::packet_types::Packet;
 use tlsr8266_hal::mcu::clock::clock_time;
 use tlsr8266_radio::radio_config;
 
+use crate::api::PlatformError;
 use crate::mesh::addressing::device_address;
 
 use crate::mesh::codec::construct_packet;
@@ -25,7 +24,7 @@ use crate::mesh::queues;
 /// first byte gets the `0xc0` command marker and bytes 1-2 are overwritten with
 /// the configured vendor id.
 pub fn slave_tx_command(
-    command: &Vec<u8, 13>,
+    command: &[u8; 13],
     dst: u16,
     retransmit_count: u8,
     send_ack: bool,
@@ -34,7 +33,7 @@ pub fn slave_tx_command(
     let cmd_sno = clock_time() + device_address() as u32;
     let vendor_id = radio_config().vendor_id;
 
-    cmd_op_para[0..13].copy_from_slice(&command[0..13]);
+    cmd_op_para.copy_from_slice(&command[0..13]);
 
     cmd_op_para[0] |= 0xc0;
     cmd_op_para[1] = (vendor_id & 0xFF) as u8;
@@ -47,9 +46,10 @@ pub fn slave_tx_command(
 ///
 /// The delivery rule (a packet this node matches is also handed to the receive
 /// side; a device-addressed packet is never transmitted) lives with the queues,
-/// so every platform producer uses exactly one copy of it.
-pub fn queue_mesh_packet(pkt: &Packet) {
-    queues::queue_mesh_packet(pkt);
+/// so every platform producer uses exactly one copy of it. The result reports
+/// the queue that carries the frame off this node.
+pub fn queue_mesh_packet(pkt: &Packet) -> Result<(), PlatformError> {
+    queues::queue_mesh_packet(pkt)
 }
 
 /// Build and queue one 13-byte command frame.
@@ -58,16 +58,17 @@ pub fn queue_mesh_packet(pkt: &Packet) {
 /// command, power-on, panic report): the frame layout, vendor stamp and
 /// delivery rule stay identical to the historical path.
 ///
-/// Returns the sequence number stamped on the queued frame ([`0; 3`] when the
-/// 13-byte build fails), so the host ACK can carry the sequence number of the
-/// command it asked for.
-pub fn send_message(data: &[u8; 13], dst: u16, retransmit: u8, send_ack: bool) -> [u8; 3] {
-    match Vec::from_slice(data) {
-        Ok(command) => {
-            let pkt = slave_tx_command(&command, dst, retransmit, send_ack);
-            queue_mesh_packet(&pkt);
-            pkt.mesh().sno
-        }
-        Err(_) => [0; 3],
-    }
+/// Returns the sequence number stamped on the queued frame, so the host ACK can
+/// carry the sequence number of the command it asked for. `QueueFull` means the
+/// frame did not reach the queue that carries it off this node; see
+/// [`crate::mesh::send`] for the rule.
+pub(crate) fn send_message(
+    data: &[u8; 13],
+    dst: u16,
+    retransmit: u8,
+    send_ack: bool,
+) -> Result<[u8; 3], PlatformError> {
+    let pkt = slave_tx_command(data, dst, retransmit, send_ack);
+    queue_mesh_packet(&pkt)?;
+    Ok(pkt.mesh().sno)
 }

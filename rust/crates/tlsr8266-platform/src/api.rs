@@ -15,7 +15,7 @@ pub type ProductAttribute<Id> = tlsr8266_radio::CompiledAttr<AttrBinding<Id>>;
 /// `op` is the vendor opcode the platform already masked to `0..=0x3f` and
 /// `params` is its zero-padded parameter block. The product never sees a
 /// decoded legacy administration command and never builds the RF envelope;
-/// which reserved opcodes reach it is issue #146's problem.
+/// reserved opcodes never reach it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeshRequest {
     /// Vendor opcode, already masked to `0..=0x3f`.
@@ -29,7 +29,9 @@ pub struct MeshRequest {
 /// A product answers a locally addressed mesh request by filling this. `op`
 /// selects the reply's operation (at most `0x3f`) and `payload[..len]` carries
 /// its bytes; `len == 0` means "no reply", so a product that only wants to
-/// handle the request fills nothing.
+/// handle the request fills nothing. A reserved opcode
+/// (`legacy::platform::RESERVED_MESH_OPS`) is refused: no frame is sent on RF
+/// and nothing reaches the phone.
 ///
 /// The platform replies iff `len != 0`. The payload cap is 8 bytes for every
 /// reply origin: the RF envelope reserves `val[13..18]` for TTC, hop count,
@@ -111,10 +113,12 @@ pub enum PairingPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CredentialChange {
     /// A new network was provisioned or switched to and persisted. The node
-    /// table is stale and the device should indicate the change.
+    /// table is already rebuilt and self republished; the device should
+    /// indicate the change.
     Provisioned,
     /// The stored credentials were re-read after an abandoned switch. The
-    /// node table is already rebuilt; the product only republishes its status.
+    /// node table is already rebuilt and self republished; the product only
+    /// indicates the change.
     Reloaded,
 }
 
@@ -195,6 +199,14 @@ pub trait Product: 'static {
     /// `request.op` is already masked to `0..=0x3f` and `request.params` is
     /// zero padded. Leave `response.len` at zero for no reply; the platform
     /// replies iff `response.len != 0` after this returns.
+    ///
+    /// The platform owns the reserved mesh opcode namespace
+    /// (`mesh_protocol::legacy::platform::RESERVED_MESH_OPS`), so `on_mesh`
+    /// never receives one of those opcodes. Product opcodes therefore live in
+    /// the free ranges `0x01`, `0x03..=0x08`, `0x0b..=0x13`, `0x18..=0x1c`,
+    /// `0x1e`, `0x1f`, `0x22`, `0x2c..=0x30`, `0x33` and `0x36..=0x3f`;
+    /// `0x1a` and `0x1b` stay product opcodes. Use different opcodes for a
+    /// request and its reply.
     fn on_mesh(request: MeshRequest, response: &mut MeshResponse);
 
     /// Handle one product-owned UART frame.

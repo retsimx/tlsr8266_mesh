@@ -23,11 +23,31 @@
 //! `val[0]`, the response indicator at `val[15]`, the payload from `val[3]`, and
 //! the request sequence number. The honest payload limit is 8 bytes for every
 //! origin: the RF envelope occupies `val[13..18]` and a bridged reply also loses
-//! two bytes to [`add_status`].
+//! two bytes to [`add_status`]. An opcode from the platform's reserved namespace
+//! is refused outright.
+//!
+//! # Bridged product replies
+//!
+//! A product request that arrives over the GATT SPP bridge is forwarded to the
+//! mesh, and its answer comes back as an ordinary auxiliary RF frame from this
+//! node or from a peer. The platform remembers one awaited sequence
+//! ([`await_bridged_reply`]) and delivers matching replies into the status
+//! window ([`deliver_bridged_status`]) for the phone to drain.
+//!
+//! Three limits of that single slot are deliberate:
+//!
+//! * only one sequence is awaited at a time, so a second bridged request
+//!   replaces the first;
+//! * a reply that arrives while a status read is running shares the read's
+//!   window, which is never restarted: a reply from a node that already
+//!   answered the read is therefore de-duplicated away;
+//! * a window re-armed after [`read_status_stop`] accepts a relayed copy of an
+//!   already-delivered reply a second time.
 
 use core::cmp::min;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
+use mesh_protocol::legacy::platform::is_reserved_mesh_op;
 use mesh_protocol::packet_types::{
     Packet, PacketAttCmd, PacketAttData, PacketAttValue, PacketL2capHead,
 };
@@ -101,6 +121,14 @@ pub static BRIDGE_DATA_VALID: AtomicU32 = AtomicU32::new(0);
 pub static STATUS_MESSAGE_SEQUENCE_NUMBER: CriticalSectionMutex<[u8; 3]> =
     CriticalSectionMutex::new([0; 3]);
 
+/// Sequence number and receipt tick of the bridged product request whose reply
+/// the phone is waiting for. `None` when no bridged product request is awaited.
+static AWAITED_BRIDGED_SEQUENCE: CriticalSectionMutex<Option<([u8; 3], u32)>> =
+    CriticalSectionMutex::new(None);
+
+/// Whether the status window has been armed for the awaited bridged sequence.
+static BRIDGED_WINDOW_ARMED: AtomicBool = AtomicBool::new(false);
+
 /// Clear the status window's sequence number.
 fn read_status_params_reset() {
     *STATUS_MESSAGE_SEQUENCE_NUMBER.lock() = [0; 3];
@@ -124,6 +152,10 @@ pub fn read_status_abort() {
     SLAVE_READ_STATUS_BUSY.set(0);
     DEVICE_STATUS_READ_UNICAST_MODE.set(false);
     BRIDGE_DATA_VALID.set(0);
+    // An aborted read also stops arming the bridged-reply window; the next
+    // awaited bridged sequence opens it again. Every stop path goes through
+    // here, so a disconnect, timeout, OTA start or claim failure all clear it.
+    BRIDGED_WINDOW_ARMED.set(false);
     read_status_params_reset();
 }
 
@@ -134,6 +166,60 @@ pub fn read_status_stop() {
     // Kept explicit for callers and tests that reset sequence state separately
     // from the radio-only abort path.
     read_status_params_reset();
+}
+
+/// Record the bridged product request whose reply the phone is waiting for.
+///
+/// A bridged product request is forwarded to the mesh and answered later by this
+/// node or by a peer; the answer arrives as an ordinary auxiliary RF frame that
+/// carries the request's sequence number. One sequence is awaited at a time: a
+/// second request replaces the first, so a stale reply for the previous request
+/// is no longer recognised.
+pub fn await_bridged_reply(sno: [u8; 3], tick: u32) {
+    *AWAITED_BRIDGED_SEQUENCE.lock() = Some((sno, tick));
+    // A new request starts a new reply window: the first reply must arm it.
+    BRIDGED_WINDOW_ARMED.set(false);
+}
+
+/// Stop awaiting a bridged product reply.
+///
+/// Called when the BLE link goes away: the phone that asked is gone, so a late
+/// reply must not open or feed a status window for the next central.
+pub fn clear_awaited_bridged_reply() {
+    *AWAITED_BRIDGED_SEQUENCE.lock() = None;
+    BRIDGED_WINDOW_ARMED.set(false);
+}
+
+/// Whether `packet` answers the awaited bridged product request.
+///
+/// The sequence number must match the awaited one and the request must be
+/// younger than the status read's own busy timeout, so a reply that arrives long
+/// after its request cannot be attributed to it.
+pub fn is_awaited_bridged_reply(packet: &Packet) -> bool {
+    let awaited = *AWAITED_BRIDGED_SEQUENCE.lock();
+    let Some((sno, tick)) = awaited else {
+        return false;
+    };
+    packet.att_cmd().value.sno == sno
+        && clock_time().wrapping_sub(tick)
+            <= SLAVE_READ_STATUS_BUSY_TIMEOUT * CLOCK_SYS_CLOCK_1US * 1000
+}
+
+/// Deliver one bridged product reply (local or peer) into the status window.
+///
+/// Arms the window once per awaited sequence: the first reply opens the status
+/// window unless a status read is already running. A running read is never
+/// restarted, so the answers it already queued survive. Later replies for the
+/// same sequence land in the open window, where the window's source
+/// de-duplication decides whether each one is new or a repeat.
+pub fn deliver_bridged_status(packet: &Packet) {
+    if !BRIDGED_WINDOW_ARMED.load(Ordering::Relaxed) {
+        if SLAVE_READ_STATUS_BUSY.get() == 0 {
+            let _ = window::start_status_window();
+        }
+        BRIDGED_WINDOW_ARMED.set(true);
+    }
+    add_status(packet);
 }
 
 /// Abort an in-flight status read only when one is running.
@@ -376,11 +462,15 @@ pub fn poll_status_notification<P: Product>() -> Option<AttTxPacket> {
 ///
 /// Returns `None` for no reply (`len == 0`), a reply longer than the honest
 /// 8-byte limit (the RF envelope occupies `val[13..18]` and a bridged reply also
-/// loses two bytes to [`add_status`]), or a reply opcode above `0x3f` (it would
-/// overwrite the command-length marker in `val[0]`).
+/// loses two bytes to [`add_status`]), a reply opcode above `0x3f` (it would
+/// overwrite the command-length marker in `val[0]`), or a reply opcode from the
+/// platform's reserved namespace (`mesh_protocol::legacy::platform::
+/// is_reserved_mesh_op`): those opcodes belong to the platform and are never a
+/// product reply.
 pub fn build_product_reply(request: &PacketAttValue, response: &MeshResponse) -> Option<Packet> {
     let payload_len = usize::from(response.len);
-    if payload_len == 0 || payload_len > 8 || response.op > 0x3f {
+    if payload_len == 0 || payload_len > 8 || response.op > 0x3f || is_reserved_mesh_op(response.op)
+    {
         return None;
     }
 
@@ -448,6 +538,8 @@ pub fn reset_for_test() {
     DEVICE_STATUS_READ_BUSY_TIMESTAMP.set(0);
     BRIDGE_DATA_VALID.set(0);
     STATUS_MESSAGE_SEQUENCE_NUMBER.lock().fill(0);
+    *AWAITED_BRIDGED_SEQUENCE.lock() = None;
+    BRIDGED_WINDOW_ARMED.set(false);
     {
         let mut pkt = PKT_COMMAND.lock();
         pkt.head_mut()._type = 0;

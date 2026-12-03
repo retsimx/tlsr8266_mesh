@@ -131,6 +131,37 @@ payload, len }`, whose `op` must also be `<= 0x3f` and whose payload cap is 8
 bytes for every reply origin. Leaving `response.len == 0` means the platform
 sends nothing, so it keeps ownership of the rest.
 
+The platform owns the reserved mesh opcode namespace,
+`mesh_protocol::legacy::platform::RESERVED_MESH_OPS` (`0x00`, `0x02`, `0x09`,
+`0x0a`, `0x14..=0x17`, `0x1d`, `0x20`, `0x21`, `0x23..=0x29`, `0x2a`, `0x2b`,
+`0x31`, `0x32`, `0x34`, `0x35`). `on_mesh` never receives a reserved op, and a
+product reply whose `op` is reserved is refused: no frame goes on RF and nothing
+reaches the phone. Product opcodes therefore live in the free ranges `0x01`,
+`0x03..=0x08`, `0x0b..=0x13`, `0x18..=0x1c`, `0x1e`, `0x1f`, `0x22`,
+`0x2c..=0x30`, `0x33` and `0x36..=0x3f`; `0x1a` (status read) and `0x1b` (status
+reply) stay product opcodes rather than joining the reserved list.
+
+A product must use different opcodes for a request and its reply. The bridge
+remembers one awaited request sequence, and a reply to a request the product
+itself sent is delivered back to `on_mesh`; reusing the opcode would make that
+reply indistinguishable from a fresh request.
+
+A bridged product reply reaches the phone for any non-reserved op. A remote
+`0x1b`, by contrast, reaches the phone only as the answer to a running `0x1a`
+read, through the platform's status window.
+
+Three limits of that single awaited slot are known and pinned by tests:
+
+- a bridged product reply delivered into a running `0x1a` read can be dropped for
+  a node that already answered that read (duplicate source), or can cause such a
+  node to be told not to answer;
+- only one bridged request is awaited at a time, so a late reply to an earlier
+  request reaches `on_mesh` as a request — which is why a request and its reply
+  must use different opcodes;
+- a relayed copy of a reply that was already delivered can reach the phone again
+  after a status-read stop; it is recognisable by its request sequence and
+  address.
+
 The fixture is the smallest complete example: two mesh opcodes, one UART opcode
 and one byte of state.
 

@@ -6,9 +6,13 @@ use core::sync::atomic::{AtomicBool, AtomicU32};
 use mesh_protocol::legacy::light as wire_light;
 use mesh_protocol::legacy::platform as wire;
 use mesh_protocol::packet_types::{MeshPkt, PacketAttWrite, PacketL2capHead};
+use tlsr8266_hal::common::sync::SimplifyLS;
 use tlsr8266_hal::mcu::clock::fake_clock;
 use tlsr8266_radio::host_mmio::FakeMmio;
-use tlsr8266_radio::types::{INTERNAL_PAR_RETRANSMIT_COUNT, INTERNAL_PAR_SEND_ACK};
+use tlsr8266_radio::types::{
+    INTERNAL_PAR_PACKET_FORMAT_MODE, INTERNAL_PAR_RETRANSMIT_COUNT, INTERNAL_PAR_SEND_ACK,
+    INTERNAL_PAR_STATUS_DATA, MESH_PAR_STATUS_TICK, PACKET_FORMAT_STANDARD_PARAMS,
+};
 
 use crate::api::{MeshRequest, MeshResponse, Product, ProductAttribute};
 use crate::mesh::codec::RC_PKT_BUF;
@@ -228,6 +232,23 @@ fn queued(index: usize) -> crate::mesh::queues::SendPkt {
     *MESH_TX_QUEUE.lock().get(index).expect("queued mesh packet")
 }
 
+/// Drain the BLE status window into `(source, first 20 data bytes)` pairs.
+///
+/// Reading the window is the only observable the bridge path has: the window
+/// owns source de-duplication, so a duplicate reply is a source that is not
+/// added again. Entries come back oldest first and the window is left empty.
+fn drain_status_window() -> std::vec::Vec<(u8, [u8; 20])> {
+    let mut entries = std::vec::Vec::new();
+    while let Some(packet) = crate::window::peek_status_response() {
+        let mut dat = [0u8; 20];
+        dat.copy_from_slice(&packet.att_data().dat[..20]);
+        // `add_status` overwrites `dat[3..5]` with the source address.
+        entries.push((dat[3], dat));
+        crate::window::advance_status_response();
+    }
+    entries
+}
+
 // --- numeric constants -------------------------------------------------
 
 #[test]
@@ -341,6 +362,98 @@ fn one_byte_opcode_frames_are_acked_and_relayed_but_never_dispatched() {
     let relay = queued(0);
     assert_eq!(relay.pkt.mesh().dst_adr, 0x4321);
     assert_ne!(relay.pkt.head()._type & MESH_TX_FLAG, 0);
+}
+
+/// The reserved namespace never reaches the product, on either ingress path.
+///
+/// `0x17` with an unknown group sub-parameter is the interesting case: the
+/// administration decoder refuses it, so without the platform gate it would
+/// fall through to `P::on_mesh` as if it were a product opcode. `0x1a` (the
+/// status read) is a product opcode and must still arrive.
+#[test]
+fn reserved_op_never_reaches_product() {
+    for op in wire::RESERVED_MESH_OPS {
+        let params = [0x05, 0x00];
+
+        reset();
+        route::<RecordingProduct>(
+            aux_frame(aux_packet(op, &params, [1, 2, 3], 0x20, DEVICE, false, 0)),
+            context(false),
+        );
+        assert_eq!(
+            PRODUCT_CALLS.load(Ordering::Relaxed),
+            0,
+            "op {op:#04x} must not reach the product on the auxiliary path"
+        );
+
+        reset();
+        route::<RecordingProduct>(
+            bridge_frame(bridge_packet(op, &params, [1, 2, 3], 0x55, DEVICE)),
+            context(false),
+        );
+        assert_eq!(
+            PRODUCT_CALLS.load(Ordering::Relaxed),
+            0,
+            "op {op:#04x} must not reach the product on the bridge path"
+        );
+    }
+
+    // An unknown group sub-parameter is refused by the administration decoder.
+    reset();
+    route::<RecordingProduct>(
+        aux_frame(aux_packet(
+            CMD_CONFIG_GROUP,
+            &[0x05],
+            [1, 2, 3],
+            0x20,
+            DEVICE,
+            false,
+            0,
+        )),
+        context(false),
+    );
+    assert_eq!(
+        PRODUCT_CALLS.load(Ordering::Relaxed),
+        0,
+        "an unknown group sub-parameter is not a product request"
+    );
+
+    reset();
+    route::<RecordingProduct>(
+        bridge_frame(bridge_packet(
+            CMD_CONFIG_GROUP,
+            &[0x05],
+            [1, 2, 3],
+            0x55,
+            DEVICE,
+        )),
+        context(false),
+    );
+    assert_eq!(
+        PRODUCT_CALLS.load(Ordering::Relaxed),
+        0,
+        "an unknown group sub-parameter is not a product request (bridge)"
+    );
+
+    // A free opcode still reaches the product.
+    reset();
+    route::<RecordingProduct>(
+        aux_frame(aux_packet(
+            CMD_READ_STATUS,
+            &[0x08],
+            [1, 2, 3],
+            0x20,
+            DEVICE,
+            false,
+            0,
+        )),
+        context(false),
+    );
+    assert_eq!(
+        PRODUCT_CALLS.load(Ordering::Relaxed),
+        1,
+        "0x1a stays a product opcode"
+    );
 }
 
 #[test]
@@ -797,4 +910,621 @@ fn bridge_duplicate_sequence_is_ignored() {
     route::<RecordingProduct>(bridge_frame(packet), context(false));
 
     assert_eq!(PRODUCT_CALLS.load(Ordering::Relaxed), 1);
+}
+
+// --- bridged product replies (issue #146) ------------------------------
+
+/// The product opcode of the bridged request in these tests (a lamp command the
+/// platform does not own) and its reply opcode.
+const CMD_BRIDGED_PRODUCT: u8 = 0x3c;
+const RSP_BRIDGED_PRODUCT: u8 = 0x3e;
+
+/// A bridged product request answered by this node becomes the `0x1d`/`0x12`
+/// notification the central drains: one packet, the product payload, and the
+/// template's framing bytes after it.
+#[test]
+fn bridged_product_reply_reaches_central() {
+    reset();
+    fake_clock::set_ticks(1000);
+
+    let payload = [1, 2, 3, 4, 5, 6, 7, 8];
+    let mut response = MeshResponse::new();
+    response.op = RSP_BRIDGED_PRODUCT;
+    response.payload[..payload.len()].copy_from_slice(&payload);
+    response.len = payload.len() as u8;
+    *PRODUCT_RESPONSE.lock() = response;
+    PRODUCT_REPLY.store(true, Ordering::Relaxed);
+
+    let sno = [0xaa, 0xbb, 0xcc];
+    // Seed the reply template's status slot and its `val[13..15]` alias with the
+    // same distinct non-zero pair, so the "carries the template's TTC/hop"
+    // assertion below cannot pass on a zeroed template.
+    {
+        let mut template = PKT_RESPONSE.lock();
+        template.mesh_mut().internal_par1[INTERNAL_PAR_PACKET_FORMAT_MODE] =
+            PACKET_FORMAT_STANDARD_PARAMS;
+        template.mesh_mut().par[MESH_PAR_STATUS_TICK] = 0x5a;
+        template.mesh_mut().internal_par1[INTERNAL_PAR_STATUS_DATA] = 0xa5;
+        template.att_cmd_mut().value.val[PKT_VAL_MAC_APP_TTC] = 0x5a;
+        template.att_cmd_mut().value.val[PKT_VAL_MAC_APP_HOP_COUNT] = 0xa5;
+    }
+    route::<RecordingProduct>(
+        bridge_frame(bridge_packet(
+            CMD_BRIDGED_PRODUCT,
+            &[0x01, 0x02],
+            sno,
+            0x55,
+            DEVICE,
+        )),
+        context(true),
+    );
+
+    assert_eq!(PRODUCT_CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        tx_len_for_test(),
+        0,
+        "a bridged product reply is never queued on the RF mesh"
+    );
+
+    let entries = drain_status_window();
+    assert_eq!(entries.len(), 1, "exactly one status-window packet");
+    let (source, dat) = entries[0];
+    assert_eq!(source, (DEVICE & 0xff) as u8);
+    assert_eq!(&dat[0..3], &sno, "the request sequence is echoed");
+    assert_eq!(dat[7], RSP_BRIDGED_PRODUCT | RESPONSE_MARKER);
+    assert_eq!(&dat[10..18], &payload, "the product payload");
+    // `add_status` overwrites the two bytes after an 8-byte payload with its
+    // status tick/data slot, read from the reply template's `par[9]` and
+    // `internal_par1[0]`. The template's TTC/hop-count pair lands in the same
+    // `val[13..15]` alias, which is why the two pairs agree in this fixture.
+    let template = *PKT_RESPONSE.lock();
+    assert_eq!(
+        dat[18],
+        template.mesh().par[MESH_PAR_STATUS_TICK],
+        "the status tick comes from the template's par slot"
+    );
+    assert_eq!(
+        dat[19],
+        template.mesh().internal_par1[INTERNAL_PAR_STATUS_DATA],
+        "the status data comes from the template's internal slot"
+    );
+    assert_eq!(
+        &dat[18..20],
+        &template.att_cmd().value.val[PKT_VAL_MAC_APP_TTC..=PKT_VAL_MAC_APP_HOP_COUNT],
+        "the reply carries the template's TTC/hop pair"
+    );
+    assert!(
+        crate::window::peek_status_response().is_none(),
+        "advancing drained the only entry"
+    );
+}
+
+/// A peer's answer to a bridged product request belongs to the phone: it is
+/// delivered to the status window and never dispatched to `on_mesh`, relayed or
+/// acknowledged.
+#[test]
+fn peer_reply_to_bridged_request_is_forwarded_not_dispatched() {
+    reset();
+    fake_clock::set_ticks(1000);
+
+    let sno = [0x11, 0x22, 0x33];
+    route::<RecordingProduct>(
+        bridge_frame(bridge_packet(CMD_BRIDGED_PRODUCT, &[0x42], sno, 0x55, 0x05)),
+        context(true),
+    );
+    assert_eq!(
+        PRODUCT_CALLS.load(Ordering::Relaxed),
+        0,
+        "a bridged request for a peer is not dispatched here"
+    );
+    assert!(
+        crate::window::peek_status_response().is_none(),
+        "the request itself is not a reply"
+    );
+
+    fake_clock::set_ticks(2000);
+    route::<RecordingProduct>(
+        aux_frame(aux_packet(
+            RSP_BRIDGED_PRODUCT,
+            &[0x01, 0x02],
+            sno,
+            0x05,
+            DEVICE,
+            false,
+            0,
+        )),
+        context(true),
+    );
+
+    assert_eq!(
+        PRODUCT_CALLS.load(Ordering::Relaxed),
+        0,
+        "the peer reply never reaches on_mesh"
+    );
+    assert_eq!(
+        tx_len_for_test(),
+        0,
+        "the peer reply is neither relayed nor answered"
+    );
+
+    let entries = drain_status_window();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, 0x05, "the peer is the notification source");
+    assert_eq!(&entries[0].1[0..3], &sno);
+    assert_eq!(entries[0].1[7], RSP_BRIDGED_PRODUCT | RESPONSE_MARKER);
+}
+
+/// Two consecutive bridged requests in one connection each produce exactly one
+/// notification. The second request re-arms the window, so its reply is not
+/// de-duplicated against the first (the same node is the source both times).
+#[test]
+fn consecutive_bridged_replies_from_one_node() {
+    // This node answers both requests.
+    reset();
+    fake_clock::set_ticks(1000);
+
+    let mut response = MeshResponse::new();
+    response.op = RSP_BRIDGED_PRODUCT;
+    response.payload[..2].copy_from_slice(&[0xa1, 0xb2]);
+    response.len = 2;
+    *PRODUCT_RESPONSE.lock() = response;
+    PRODUCT_REPLY.store(true, Ordering::Relaxed);
+
+    for sno in [[0x01, 0x01, 0x01], [0x02, 0x02, 0x02]] {
+        route::<RecordingProduct>(
+            bridge_frame(bridge_packet(
+                CMD_BRIDGED_PRODUCT,
+                &[0x01],
+                sno,
+                0x55,
+                DEVICE,
+            )),
+            context(true),
+        );
+
+        let entries = drain_status_window();
+        assert_eq!(
+            entries.len(),
+            1,
+            "request {sno:?} produced one notification"
+        );
+        assert_eq!(&entries[0].1[0..3], &sno);
+    }
+    assert_eq!(PRODUCT_CALLS.load(Ordering::Relaxed), 2);
+
+    // A peer answers both requests.
+    reset();
+    fake_clock::set_ticks(1000);
+
+    for sno in [[0x03, 0x03, 0x03], [0x04, 0x04, 0x04]] {
+        route::<RecordingProduct>(
+            bridge_frame(bridge_packet(CMD_BRIDGED_PRODUCT, &[0x01], sno, 0x55, 0x05)),
+            context(true),
+        );
+        route::<RecordingProduct>(
+            aux_frame(aux_packet(
+                RSP_BRIDGED_PRODUCT,
+                &[0xa1, 0xb2],
+                sno,
+                0x05,
+                DEVICE,
+                false,
+                0,
+            )),
+            context(true),
+        );
+
+        let entries = drain_status_window();
+        assert_eq!(
+            entries.len(),
+            1,
+            "request {sno:?} produced one notification"
+        );
+        assert_eq!(entries[0].0, 0x05);
+    }
+}
+
+/// A peer reply that lands while a status read is running shares that read's
+/// window; the running read is never restarted, so the answer node `0x06`
+/// already queued survives next to the peer's reply.
+#[test]
+fn running_status_read_is_not_restarted() {
+    reset();
+    fake_clock::set_ticks(1000);
+
+    let awaited = [0x0a, 0x0b, 0x0c];
+    route::<RecordingProduct>(
+        bridge_frame(bridge_packet(
+            CMD_BRIDGED_PRODUCT,
+            &[0x01],
+            awaited,
+            0x55,
+            0x05,
+        )),
+        context(true),
+    );
+
+    // The phone now reads status; node 0x06 answers it.
+    let read_sno = [0x0d, 0x0e, 0x0f];
+    route::<RecordingProduct>(
+        bridge_frame(bridge_packet(
+            CMD_READ_STATUS,
+            &[0x08, 0, 0, 0],
+            read_sno,
+            0x55,
+            DEVICE,
+        )),
+        context(true),
+    );
+    assert_ne!(
+        response::SLAVE_READ_STATUS_BUSY.get(),
+        0,
+        "the status read is running"
+    );
+    route::<RecordingProduct>(
+        aux_frame(aux_packet(
+            0x1b,
+            &[0x01, 0x02],
+            read_sno,
+            0x06,
+            DEVICE,
+            false,
+            0,
+        )),
+        context(true),
+    );
+
+    // The awaited peer reply arrives while the read is still busy.
+    fake_clock::set_ticks(2000);
+    route::<RecordingProduct>(
+        aux_frame(aux_packet(
+            RSP_BRIDGED_PRODUCT,
+            &[0x03, 0x04],
+            awaited,
+            0x05,
+            DEVICE,
+            false,
+            0,
+        )),
+        context(true),
+    );
+
+    let entries = drain_status_window();
+    assert_eq!(entries.len(), 2, "the read's answer and the peer reply");
+    assert_eq!(entries[0].0, 0x06, "0x06's queued read answer survives");
+    assert_eq!(entries[0].1[7], 0x1b | RESPONSE_MARKER);
+    assert_eq!(entries[1].0, 0x05);
+    assert_eq!(entries[1].1[7], RSP_BRIDGED_PRODUCT | RESPONSE_MARKER);
+}
+
+/// A group request is answered by several nodes with the same sequence number;
+/// each responder becomes one notification, and a relayed copy of an answer
+/// already in the window is a duplicate source, not a second entry and not a
+/// drop.
+#[test]
+fn group_bridged_request_delivers_every_responder() {
+    reset();
+    fake_clock::set_ticks(1000);
+    addressing::set_group_addresses([0x8010, 0, 0, 0, 0, 0, 0, 0]);
+
+    let sno = [0x21, 0x22, 0x23];
+    route::<RecordingProduct>(
+        bridge_frame(bridge_packet(
+            CMD_BRIDGED_PRODUCT,
+            &[0x01],
+            sno,
+            0x55,
+            0x8010,
+        )),
+        context(true),
+    );
+    assert_eq!(
+        PRODUCT_CALLS.load(Ordering::Relaxed),
+        1,
+        "a group request to this node is dispatched locally too"
+    );
+    assert_eq!(
+        response::BRIDGE_DATA_VALID.load(Ordering::Relaxed),
+        BRIDGE_MAX_CNT + 1,
+        "the group request is forwarded to the mesh"
+    );
+
+    for source in [0x05u16, 0x06] {
+        route::<RecordingProduct>(
+            aux_frame(aux_packet(
+                RSP_BRIDGED_PRODUCT,
+                &[0x31, 0x32],
+                sno,
+                source,
+                DEVICE,
+                false,
+                0,
+            )),
+            context(true),
+        );
+    }
+
+    let entries = drain_status_window();
+    assert_eq!(entries.len(), 2, "one notification per responder");
+    assert_eq!(entries[0].0, 0x05);
+    assert_eq!(entries[1].0, 0x06);
+
+    // A relayed copy of 0x05's reply repeats a source already in the window.
+    let dropped = crate::window::status_dropped_count();
+    let product_calls = PRODUCT_CALLS.load(Ordering::Relaxed);
+    route::<RecordingProduct>(
+        aux_frame(aux_packet(
+            RSP_BRIDGED_PRODUCT,
+            &[0x31, 0x32],
+            sno,
+            0x05,
+            DEVICE,
+            false,
+            0,
+        )),
+        context(true),
+    );
+    assert_eq!(
+        PRODUCT_CALLS.load(Ordering::Relaxed),
+        product_calls,
+        "the duplicate never falls through to `on_mesh`"
+    );
+    assert!(
+        crate::window::peek_status_response().is_none(),
+        "the repeat adds no third entry (`StatusEnqueueOutcome::Duplicate`)"
+    );
+    assert_eq!(
+        crate::window::status_dropped_count(),
+        dropped,
+        "the repeat was a duplicate source, not a rejected slot"
+    );
+}
+
+/// Stopping the read clears the armed flag, so the next reply re-opens the
+/// window. Known limitation 3 is pinned here on purpose: after that re-arm a
+/// relayed copy of an already-delivered reply is accepted a second time.
+#[test]
+fn stopped_read_rearms_bridged_window() {
+    reset();
+    fake_clock::set_ticks(1000);
+
+    let sno = [0x31, 0x32, 0x33];
+    route::<RecordingProduct>(
+        bridge_frame(bridge_packet(CMD_BRIDGED_PRODUCT, &[0x01], sno, 0x55, 0x05)),
+        context(true),
+    );
+    fake_clock::set_ticks(2000);
+    route::<RecordingProduct>(
+        aux_frame(aux_packet(
+            RSP_BRIDGED_PRODUCT,
+            &[0x01],
+            sno,
+            0x05,
+            DEVICE,
+            false,
+            0,
+        )),
+        context(true),
+    );
+    let entries = drain_status_window();
+    assert_eq!(entries.len(), 1, "the first reply is delivered");
+
+    response::read_status_stop();
+
+    // A second reply for the same awaited sequence, from another node.
+    fake_clock::set_ticks(3000);
+    route::<RecordingProduct>(
+        aux_frame(aux_packet(
+            RSP_BRIDGED_PRODUCT,
+            &[0x02],
+            sno,
+            0x06,
+            DEVICE,
+            false,
+            0,
+        )),
+        context(true),
+    );
+    let entries = drain_status_window();
+    assert_eq!(entries.len(), 1, "the stopped window re-armed");
+    assert_eq!(entries[0].0, 0x06);
+
+    // Known limitation 3: the re-armed window no longer remembers that 0x05
+    // already answered, so a relayed copy is delivered again.
+    route::<RecordingProduct>(
+        aux_frame(aux_packet(
+            RSP_BRIDGED_PRODUCT,
+            &[0x01],
+            sno,
+            0x05,
+            DEVICE,
+            false,
+            0,
+        )),
+        context(true),
+    );
+    let entries = drain_status_window();
+    assert_eq!(
+        entries.len(),
+        1,
+        "the relayed copy is delivered a second time"
+    );
+    assert_eq!(entries[0].0, 0x05);
+}
+
+/// A platform notify response (`0x1b`) is never mistaken for a peer reply, even
+/// when its sequence number equals the awaited bridged one: it stays on the
+/// existing status-read interception.
+#[test]
+fn remote_0x1b_with_bridged_sno_is_not_a_peer_reply() {
+    // (a) No read is running: the frame is dropped.
+    reset();
+    fake_clock::set_ticks(1000);
+
+    let awaited = [0x41, 0x42, 0x43];
+    route::<RecordingProduct>(
+        bridge_frame(bridge_packet(
+            CMD_BRIDGED_PRODUCT,
+            &[0x01],
+            awaited,
+            0x55,
+            0x05,
+        )),
+        context(true),
+    );
+    assert_eq!(response::SLAVE_READ_STATUS_BUSY.get(), 0);
+
+    let calls = PRODUCT_CALLS.load(Ordering::Relaxed);
+    route::<RecordingProduct>(
+        aux_frame(aux_packet(0x1b, &[0x01], awaited, 0x05, DEVICE, false, 0)),
+        context(true),
+    );
+    assert_eq!(
+        PRODUCT_CALLS.load(Ordering::Relaxed),
+        calls,
+        "on_mesh is not called"
+    );
+    assert!(
+        crate::window::peek_status_response().is_none(),
+        "no notification without a running read"
+    );
+
+    // (b) A read is running with its own sequence: the existing interception
+    // answers it.
+    let read_sno = [0x51, 0x52, 0x53];
+    route::<RecordingProduct>(
+        bridge_frame(bridge_packet(
+            CMD_READ_STATUS,
+            &[0x08, 0, 0, 0],
+            read_sno,
+            0x55,
+            DEVICE,
+        )),
+        context(true),
+    );
+    let calls = PRODUCT_CALLS.load(Ordering::Relaxed);
+    route::<RecordingProduct>(
+        aux_frame(aux_packet(0x1b, &[0x01], read_sno, 0x05, DEVICE, false, 0)),
+        context(true),
+    );
+    assert_eq!(
+        PRODUCT_CALLS.load(Ordering::Relaxed),
+        calls,
+        "on_mesh is not called"
+    );
+
+    let entries = drain_status_window();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, 0x05);
+    assert_eq!(entries[0].1[7], 0x1b | RESPONSE_MARKER);
+}
+
+/// A group echo of the bridged request is a request, not a reply: it is
+/// dispatched as today and never forwarded into the status window.
+#[test]
+fn group_echo_is_not_a_peer_reply() {
+    reset();
+    fake_clock::set_ticks(1000);
+    addressing::set_group_addresses([0x8010, 0, 0, 0, 0, 0, 0, 0]);
+
+    let sno = [0x61, 0x62, 0x63];
+    route::<RecordingProduct>(
+        bridge_frame(bridge_packet(
+            CMD_BRIDGED_PRODUCT,
+            &[0x01],
+            sno,
+            0x55,
+            0x8010,
+        )),
+        context(true),
+    );
+    assert_eq!(PRODUCT_CALLS.load(Ordering::Relaxed), 1);
+
+    route::<RecordingProduct>(
+        aux_frame(aux_packet(
+            CMD_BRIDGED_PRODUCT,
+            &[0x01],
+            sno,
+            0x05,
+            0x8010,
+            false,
+            0,
+        )),
+        context(true),
+    );
+
+    assert_eq!(
+        PRODUCT_CALLS.load(Ordering::Relaxed),
+        2,
+        "the echo is dispatched as a request"
+    );
+    assert!(
+        crate::window::peek_status_response().is_none(),
+        "the echo is not a bridged reply"
+    );
+}
+
+/// Guard: a bridged command the platform does not answer still forwards with
+/// the same bridge countdown and the same command bytes, and touches no window.
+#[test]
+fn bridged_lamp_command_forwards_unchanged_and_leaves_window_idle() {
+    reset();
+    fake_clock::set_ticks(1000);
+
+    route::<RecordingProduct>(
+        bridge_frame(bridge_packet(
+            0x10,
+            &[0x01, 0x02],
+            [0x71, 0x72, 0x73],
+            0x55,
+            0x4321,
+        )),
+        context(false),
+    );
+
+    assert_eq!(PRODUCT_CALLS.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        response::BRIDGE_DATA_VALID.load(Ordering::Relaxed),
+        BRIDGE_MAX_CNT + 1,
+        "a foreign non-zero destination keeps the maximum bridge delay"
+    );
+    assert!(
+        crate::window::peek_status_response().is_none(),
+        "the status window stays idle"
+    );
+
+    let command = *PKT_COMMAND.lock();
+    let head = command.head();
+    let chan_id = head.chan_id;
+    let dma_len = head.dma_len;
+    let rf_len = head.rf_len;
+    let l2cap_len = head.l2cap_len;
+    assert_eq!(chan_id, MESH_VENDOR_CHANNEL);
+    assert_eq!(dma_len, MESH_COMMAND_DMA_LEN);
+    assert_eq!(rf_len, MESH_COMMAND_RF_LEN);
+    assert_eq!(l2cap_len, MESH_COMMAND_L2CAP_LEN);
+    assert_eq!(command.att_cmd().opcode, DEVICE as u8);
+    let value = command.att_cmd().value;
+    assert_eq!(value.sno, [0x71, 0x72, 0x73]);
+    assert_eq!(value.src, DEVICE.to_le_bytes());
+    assert_eq!(value.dst, 0x4321u16.to_le_bytes());
+    assert_eq!(value.val[0], 0x10 | RESPONSE_MARKER);
+    assert_eq!(&value.val[1..3], &radio_config().vendor_id.to_le_bytes());
+    assert_eq!(&value.val[3..5], &[0x01, 0x02]);
+
+    // The bridge countdown forwards the same frame one slot later.
+    response::app_bridge_cmd_handle(1000);
+    assert_eq!(
+        response::BRIDGE_DATA_VALID.load(Ordering::Relaxed),
+        BRIDGE_MAX_CNT
+    );
+    assert_eq!(tx_len_for_test(), 1, "the bridged command still forwards");
+    let forwarded = queued(0);
+    assert_eq!(forwarded.pkt.mesh().dst_adr, 0x4321);
+    assert_ne!(forwarded.pkt.head()._type & MESH_TX_FLAG, 0);
+    assert_eq!(forwarded.pkt.att_cmd().value.val[0], 0x10 | RESPONSE_MARKER);
+    assert!(
+        crate::window::peek_status_response().is_none(),
+        "forwarding never opens the status window"
+    );
 }

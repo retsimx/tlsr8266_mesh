@@ -24,10 +24,11 @@
 //! this device advertises carries the real switch state.
 //!
 //! Both opcodes sit at the top of the 6-bit range: the lamp's plan sketch named
-//! `0x40`/`0x41`, but the deployed protocol reserves `0x00..=0x3f` for product
-//! opcodes (a command byte with the `0xc0` marker set carries a three-byte
-//! opcode), so the fixture uses the top of that range instead of a byte outside
-//! it.
+//! `0x40`/`0x41`, but `0x00..=0x3f` is the product command space (a command byte
+//! with the `0xc0` marker set carries a three-byte opcode), minus the platform's
+//! `RESERVED_MESH_OPS`. `0x3c`, `0x3d` and `0x3e` are free, so the fixture uses
+//! the top of that range instead of a byte outside it. A reserved op is never
+//! delivered to `on_mesh` and is refused as a reply.
 //!
 //! ## UART command set
 //!

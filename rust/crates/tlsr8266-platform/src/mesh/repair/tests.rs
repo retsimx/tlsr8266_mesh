@@ -11,12 +11,14 @@ use crate::mesh::persistence::PAIR_CONFIG_VALID_FLAG;
 use crate::mesh::queues;
 use crate::mesh::security::set_current_access_code;
 use crate::test_product::{take_events, TestProduct};
+use crate::uart::queues::TX_CHANNEL;
 use crate::{
     current_access_code, is_mesh_pair_enabled, pair_credentials_snapshot,
     reset_radio_state_for_test, set_mesh_pair_enabled, set_pair_config_mesh_credentials,
     set_pair_credentials, set_paired_login,
 };
 use core::sync::atomic::Ordering;
+use mesh_protocol::uart::UartMsg;
 use tlsr8266_hal::common::sync::CriticalSectionMutexGuard;
 use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
 use tlsr8266_hal::mcu::clock::{fake_clock, CLOCK_SYS_CLOCK_1US};
@@ -177,6 +179,66 @@ impl Product for ProbeProduct {
 
     fn on_event(event: PlatformEvent) {
         unlocked_event::record(event);
+    }
+}
+
+/// A product that snapshots the node table from inside the credential event.
+///
+/// The table seen here is the table the product will act on, so a rebuild that
+/// happened after delivery (or not at all) is visible mechanically.
+struct NodeTableProbeProduct;
+
+mod node_table_probe {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, AtomicU8};
+
+    /// Set when the `Provisioned` event reached the product.
+    pub static PROVISIONED: AtomicBool = AtomicBool::new(false);
+    /// `MESH_NODE_MAX` observed at delivery time.
+    pub static MAX: AtomicU8 = AtomicU8::new(u8::MAX);
+    /// Self slot observed at delivery time.
+    pub static SELF_ADDR: AtomicU8 = AtomicU8::new(0);
+    pub static SELF_PAR0: AtomicU8 = AtomicU8::new(0);
+    pub static SELF_PAR1: AtomicU8 = AtomicU8::new(0);
+
+    pub fn record(event: PlatformEvent) {
+        if event
+            != PlatformEvent::Pairing(PairingEvent::CredentialsChanged(
+                CredentialChange::Provisioned,
+            ))
+        {
+            return;
+        }
+        PROVISIONED.store(true, Ordering::Relaxed);
+        MAX.store(
+            crate::mesh::node::MESH_NODE_MAX.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        let st = crate::mesh::node::MESH_NODE_ST.lock();
+        SELF_ADDR.store(st[0].val.dev_adr, Ordering::Relaxed);
+        SELF_PAR0.store(st[0].val.par[0], Ordering::Relaxed);
+        SELF_PAR1.store(st[0].val.par[1], Ordering::Relaxed);
+    }
+
+    /// Forget the previous delivery.
+    pub fn reset() {
+        PROVISIONED.store(false, Ordering::Relaxed);
+        MAX.store(u8::MAX, Ordering::Relaxed);
+        SELF_ADDR.store(0, Ordering::Relaxed);
+        SELF_PAR0.store(0, Ordering::Relaxed);
+        SELF_PAR1.store(0, Ordering::Relaxed);
+    }
+}
+
+impl Product for NodeTableProbeProduct {
+    type GattId = ();
+
+    const PROFILE: &'static [crate::api::ProductAttribute<Self::GattId>] = &[];
+
+    fn on_mesh(_request: crate::api::MeshRequest, _response: &mut crate::api::MeshResponse) {}
+
+    fn on_event(event: PlatformEvent) {
+        node_table_probe::record(event);
     }
 }
 
@@ -744,6 +806,12 @@ fn test_save_effect_new_mesh_default_mesh_active() {
                                          // The delayed-effect window has expired, so the save is due.
     pair().effect_new_mesh_delay_time = 1000;
     pair().mesh_pair_cmd_interval = 500;
+    // A stale table with a published on/off byte, and a host listening for the
+    // self observation the reload republishes.
+    crate::mesh::node::reset_for_test();
+    crate::mesh::node::MESH_NODE_ST.lock()[0].val.par = [1, 0xff];
+    crate::mesh::observations::set_enabled(true);
+    crate::uart::queues::reset_for_test();
     reset_fakes();
     fake_clock::set_ticks(1000 + INTERVAL_TICKS as u64 + 1);
     seed_tx_ring(0);
@@ -773,8 +841,16 @@ fn test_save_effect_new_mesh_default_mesh_active() {
     assert_eq!(
         take_pairing_events().as_slice(),
         &[PairingEvent::CredentialsChanged(CredentialChange::Reloaded)],
-        "the product is asked to republish its status"
+        "the product is told the table is already rebuilt"
     );
+
+    // The same rebuild republished self to the host: exactly one frame carrying
+    // self's address and the on/off byte from the preserved `par[0]`.
+    assert_eq!(TX_CHANNEL.len(), 1, "exactly one self NodeStatus frame");
+    let msg = TX_CHANNEL.try_receive().expect("one self NodeStatus frame");
+    assert_eq!(msg.data[2], u8::from(UartMsg::NodeStatus));
+    assert_eq!(&msg.data[3..6], &[0x01, 1, 1]);
+    assert_eq!(msg.data[6], 0, "exactly one observation entry");
 }
 
 /// Device address validation still pending: the pairing sector is left alone.
@@ -867,6 +943,71 @@ fn test_save_effect_new_mesh_normal_save() {
         FakeMmio::reg16(0xf20),
         FLD_RF_IRQ_MASK::IRQ_RX.bits(),
         "the pending RX interrupt must be acknowledged during the mesh switch"
+    );
+}
+
+/// The platform rebuilds and republishes the node table before the product sees
+/// `CredentialsChanged(Provisioned)`.
+///
+/// The probe snapshot is taken inside the event handler, so the assertions pin
+/// the order the contract requires: the old network's remotes are gone and the
+/// self record still carries the parameters the lamp last published.
+#[test]
+fn provisioned_rebuilds_node_table_before_event() {
+    // Setup: the deterministic normal-save arm.
+    reset_for_test();
+    node_table_probe::reset();
+    set_validation_pending(false);
+    set_ble_connected(true);
+    set_paired_login(true);
+    set_device_address(0x0002);
+    set_current_access_code(0xABCDEF12);
+
+    pair().default_mesh_time_ref = 0;
+    pair().effect_new_mesh = 0;
+    pair().effect_new_mesh_delay_time = 1000;
+    pair().mesh_pair_cmd_interval = 500;
+    pair().new_mesh_name = [1; 16];
+    pair().new_mesh_pwd = [2; 16];
+    pair().new_mesh_ltk = [3; 16];
+
+    reset_fakes();
+    fake_clock::set_ticks(1000 + INTERVAL_TICKS as u64 + 1);
+    seed_tx_ring(0);
+    FakeMmio::set_reg16(0xf20, 0);
+
+    // A stale table: self with a published on/off byte plus one remote.
+    crate::mesh::node::reset_for_test();
+    {
+        let mut st = crate::mesh::node::MESH_NODE_ST.lock();
+        st[0].val.dev_adr = 0x02;
+        st[0].val.par = [1, 0xff];
+        st[1].val.dev_adr = 0x33;
+    }
+    crate::mesh::node::MESH_NODE_MAX.store(2, Ordering::Relaxed);
+
+    // Execute
+    mesh_pair_proc_effect::<NodeTableProbeProduct>();
+
+    // Verify: the event reached the probe, and at that moment the table held
+    // only self with its parameters unchanged.
+    assert!(
+        node_table_probe::PROVISIONED.load(Ordering::Relaxed),
+        "the product must see the Provisioned event"
+    );
+    assert_eq!(
+        node_table_probe::MAX.load(Ordering::Relaxed),
+        1,
+        "the rebuild happened before the event"
+    );
+    assert_eq!(node_table_probe::SELF_ADDR.load(Ordering::Relaxed), 0x02);
+    assert_eq!(
+        (
+            node_table_probe::SELF_PAR0.load(Ordering::Relaxed),
+            node_table_probe::SELF_PAR1.load(Ordering::Relaxed),
+        ),
+        (1, 0xff),
+        "the published parameters survive the rebuild"
     );
 }
 

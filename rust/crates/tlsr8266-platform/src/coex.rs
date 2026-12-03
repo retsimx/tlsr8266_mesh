@@ -149,6 +149,7 @@ impl<P: Product> RadioCoexistence for PlatformRadio<P> {
         crate::mesh::security::on_connection_reset();
         crate::mesh::node::report_enable(false);
         crate::mesh::response::read_status_stop();
+        crate::mesh::response::clear_awaited_bridged_reply();
     }
 
     fn access_code() -> u32 {

@@ -164,6 +164,7 @@ pub fn execute<P: Product>(command: AdminCommand) {
                 && addressing::add_device_address(addr).is_ok()
             {
                 node::init_table();
+                node::republish_self();
                 repair::mesh_device_address_validation_completed();
                 P::on_event(PlatformEvent::AddressAssigned { addr });
             }

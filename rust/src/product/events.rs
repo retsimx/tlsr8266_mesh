@@ -2,16 +2,15 @@
 //!
 //! Everything here is a reaction, never a decision: the platform has already
 //! applied the change (a group table edit, an address assignment, a credential
-//! switch) and this adapter only indicates it or republishes the lamp status.
-//! The pairing arm is the whole `app.rs` handler moved over verbatim, so the
-//! product no longer reaches up into the composition root.
+//! switch) and this adapter only indicates it. The pairing arm is the whole
+//! `app.rs` handler moved over verbatim, so the product no longer reaches up
+//! into the composition root.
 
 use tlsr8266_platform::api::{
     AdminAction, CredentialChange, FactoryResult, PairingEvent, PairingPhase, PlatformEvent,
     RebootIndication,
 };
 
-use crate::light::device_status_update;
 use crate::light::effects::{config_led_event, LED_EVENT_FLASH_1HZ_4S, LED_EVENT_FLASH_2HZ_2S};
 use tlsr8266_hal::pm::blink_ota_led_ok;
 
@@ -19,20 +18,16 @@ use tlsr8266_hal::pm::blink_ota_led_ok;
 ///
 /// `GroupChanged` and `AddressAssigned` both queue the 1 Hz / 4 s flash;
 /// `config_led_event` only stores one pending code at a time, so a repeated
-/// indication is idempotent. An address assignment also republishes the lamp
-/// state: the platform rebuilds the node table with a zeroed status parameter,
-/// and the node must not advertise "off" until the next lamp command.
+/// indication is idempotent. The platform owns the node table now: it rebuilds
+/// and republishes before the event reaches here, so the product only ever
+/// indicates.
 pub(super) fn on_event(event: PlatformEvent) {
     match event {
         // A group table edit means the node was reconfigured: one short flash,
         // the same indication a group edit has always produced.
         PlatformEvent::GroupChanged { .. } => config_led_event(LED_EVENT_FLASH_1HZ_4S),
-        // The platform already re-initialised the table for the new address;
-        // publish the live on/off byte before the indication.
-        PlatformEvent::AddressAssigned { .. } => {
-            device_status_update();
-            config_led_event(LED_EVENT_FLASH_1HZ_4S);
-        }
+        // The platform already rebuilt the table and republished self.
+        PlatformEvent::AddressAssigned { .. } => config_led_event(LED_EVENT_FLASH_1HZ_4S),
         PlatformEvent::Pairing(event) => on_pairing_event(event),
         // The lifecycle events carry no indication of their own yet.
         _ => {}
@@ -43,17 +38,15 @@ pub(super) fn on_event(event: PlatformEvent) {
 /// that credentials, the pairing or the device configuration changed.
 ///
 /// The platform never asks the product to read pairing state; each event says
-/// what the product must indicate or republish.
+/// what the product must indicate.
 fn on_pairing_event(event: PairingEvent) {
     match event {
         PairingEvent::CredentialsChanged(CredentialChange::Provisioned) => {
-            // The old network's nodes are gone: rebuild the table, republish and
-            // flash the indicator.
-            tlsr8266_platform::mesh::node::init_table();
-            device_status_update();
+            // The platform already rebuilt the node table and republished self;
+            // the new network is announced with the short flash.
             config_led_event(LED_EVENT_FLASH_1HZ_4S);
         }
-        PairingEvent::CredentialsChanged(CredentialChange::Reloaded) => device_status_update(),
+        PairingEvent::CredentialsChanged(CredentialChange::Reloaded) => {}
         PairingEvent::AdminAction(AdminAction::PairingDeleted) => {
             config_led_event(LED_EVENT_FLASH_1HZ_4S)
         }
@@ -184,11 +177,10 @@ mod tests {
         );
     }
 
-    /// The platform rebuilds the node table for the new address with a zeroed
-    /// status parameter. An on lamp must republish its live state on the
-    /// assignment event, or it advertises "off" until the next lamp command.
+    /// The platform rebuilds and republishes the node table before the event;
+    /// the product only indicates the new address and never touches the table.
     #[test]
-    fn address_assigned_republishes_the_live_lamp_state() {
+    fn address_assigned_only_indicates() {
         use tlsr8266_platform::mesh::addressing;
 
         reset_fakes();
@@ -196,28 +188,33 @@ mod tests {
         crate::light::transitions::reset_for_test();
         addressing::reset_for_test();
         addressing::set_device_address(0x1234);
-        tlsr8266_platform::mesh::node::reset_for_test();
-        tlsr8266_platform::mesh::node::init_table();
-
-        // The lamp is on; the rebuilt table still carries the zeroed parameters
-        // the platform wrote, which is the state the node would advertise.
+        // Resets the node table and the publisher's call counter together.
+        crate::light::status_probe::reset();
         crate::light::transitions::light_onoff_hw(true);
         {
-            let table = tlsr8266_platform::mesh::node::MESH_NODE_ST.lock();
-            assert_eq!(
-                table[0].val.par,
-                [0, 0],
-                "precondition: init_table leaves the status parameters zeroed"
-            );
+            // The state the platform's rebuild preserves.
+            let mut table = tlsr8266_platform::mesh::node::MESH_NODE_ST.lock();
+            table[0].val.par = [1, 0xff];
         }
 
         LightProduct::on_event(PlatformEvent::AddressAssigned { addr: 0x1234 });
+
+        assert_eq!(
+            crate::light::effects::pending_event(),
+            LED_EVENT_FLASH_1HZ_4S,
+            "the address change is indicated"
+        );
+        assert_eq!(
+            crate::light::status_probe::calls(),
+            0,
+            "the product no longer republishes; the platform does"
+        );
         {
             let table = tlsr8266_platform::mesh::node::MESH_NODE_ST.lock();
             assert_eq!(
                 table[0].val.par,
                 [1, 0xff],
-                "an on lamp must advertise its live on/off byte"
+                "the product must not touch the published table"
             );
         }
     }

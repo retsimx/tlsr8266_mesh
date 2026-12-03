@@ -307,8 +307,8 @@ fn safe_effect_new_mesh_finish() {
 ///
 /// This is the "we are still inside a default-mesh window (or the device
 /// address has not been validated yet), so do not overwrite the pairing sector"
-/// arm: it re-reads the saved key, re-initialises the node table and asks the
-/// product to republish its status.
+/// arm: it re-reads the saved key and re-initialises and republishes the node
+/// table before telling the product. The product only indicates the change.
 fn reload_saved_key<P: Product>() {
     mesh_pair_complete_notify::<P>();
     sleep_us(1000);
@@ -317,6 +317,7 @@ fn reload_saved_key<P: Product>() {
     MESH_PAIR.lock().default_mesh_time_ref = 0;
 
     crate::mesh::node::init_table();
+    crate::mesh::node::republish_self();
     events::emit::<P>(PairingEvent::CredentialsChanged(CredentialChange::Reloaded));
     safe_effect_new_mesh_finish();
 }
@@ -346,7 +347,10 @@ fn save_and_apply<P: Product>(name: [u8; 16], pwd: [u8; 16], ltk: [u8; 16], use_
 
     critical_section::with(|_| rf_set_ble_access_code(current_access_code())); // use new access code at once.
 
-    // The product clears its online status (node table, LED), unlocked.
+    // The old network's nodes are gone: rebuild and republish the table, then
+    // let the product indicate the switch. Everything here runs unlocked.
+    crate::mesh::node::init_table();
+    crate::mesh::node::republish_self();
     events::emit::<P>(PairingEvent::CredentialsChanged(
         CredentialChange::Provisioned,
     ));

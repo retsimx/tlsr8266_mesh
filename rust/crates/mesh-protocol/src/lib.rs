@@ -686,3 +686,88 @@ mod fixture_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod reserved_op_tests {
+    use crate::legacy::platform::{is_reserved_mesh_op, RESERVED_MESH_OPS};
+
+    /// The reserved namespace is a wire contract: a change here must be a
+    /// deliberate change to what the platform owns.
+    #[test]
+    fn reserved_mesh_ops_are_pinned() {
+        assert_eq!(
+            RESERVED_MESH_OPS,
+            [
+                0x00, // bridge malformed command and re-pair confirm broadcast
+                0x02, // mesh notify
+                0x09, // mesh re-pair
+                0x0a, // mesh command notify
+                0x14, // group query response 1
+                0x15, // group query response 2
+                0x16, // group query response 3
+                0x17, // group add/remove
+                0x1d, // group query
+                0x20, // device address assign
+                0x21, // device address response
+                0x23, // kick-out
+                0x24, // mesh OTA start request
+                0x25, // mesh OTA start response
+                0x26, // mesh OTA data request
+                0x27, // mesh OTA data response
+                0x28, // mesh OTA end request
+                0x29, // mesh OTA end response
+                0x2a, // user-notify request
+                0x2b, // user-notify response
+                0x31, // set MAC
+                0x32, // power-on report
+                0x34, // panic report
+                0x35, // acknowledgement
+            ]
+        );
+    }
+
+    /// The status read/response pair stays a product opcode.
+    #[test]
+    fn status_read_and_response_are_free() {
+        assert!(!is_reserved_mesh_op(0x1a));
+        assert!(!is_reserved_mesh_op(0x1b));
+    }
+
+    #[test]
+    fn every_listed_op_is_reserved() {
+        for op in RESERVED_MESH_OPS {
+            assert!(is_reserved_mesh_op(op), "op {op:#04x} is reserved");
+        }
+    }
+
+    /// The list must cover the light-namespace values the platform answers
+    /// through the administration path, and must not swallow the light status
+    /// pair.
+    #[test]
+    fn reserved_list_matches_the_legacy_light_admin_opcodes() {
+        use crate::legacy::light::{
+            LGT_CMD_LIGHT_ACK, LGT_CMD_LIGHT_GRP_REQ, LGT_CMD_LIGHT_GRP_RSP1,
+            LGT_CMD_LIGHT_GRP_RSP2, LGT_CMD_LIGHT_GRP_RSP3, LGT_CMD_LIGHT_READ_STATUS,
+            LGT_CMD_LIGHT_STATUS,
+        };
+
+        assert!(is_reserved_mesh_op(LGT_CMD_LIGHT_GRP_RSP1));
+        assert!(is_reserved_mesh_op(LGT_CMD_LIGHT_GRP_RSP2));
+        assert!(is_reserved_mesh_op(LGT_CMD_LIGHT_GRP_RSP3));
+        assert!(is_reserved_mesh_op(LGT_CMD_LIGHT_GRP_REQ));
+        assert!(is_reserved_mesh_op(LGT_CMD_LIGHT_ACK));
+        assert!(!is_reserved_mesh_op(LGT_CMD_LIGHT_READ_STATUS));
+        assert!(!is_reserved_mesh_op(LGT_CMD_LIGHT_STATUS));
+    }
+
+    /// Everything else in the 6-bit command space belongs to the product.
+    #[test]
+    fn opcodes_outside_the_list_are_free() {
+        for op in 0x00..=0x3fu8 {
+            if RESERVED_MESH_OPS.contains(&op) {
+                continue;
+            }
+            assert!(!is_reserved_mesh_op(op), "op {op:#04x} must be free");
+        }
+    }
+}

@@ -402,46 +402,6 @@ fn test_rf_link_is_notify_req_rejects_other_opcodes() {
     }
 }
 
-/// Administration, OTA, acknowledgement, boot reports and notify framing are
-/// platform policy; unknown vendor opcodes belong to the product.
-#[test]
-fn test_classify_platform_product_and_invalid() {
-    for op in [
-        legacy::CMD_MESH_PAIR,
-        legacy::CMD_CONFIG_GROUP,
-        legacy::CMD_CONFIG_DEV_ADDR,
-        legacy::CMD_KICK_OUT,
-        legacy::CMD_SET_MAC_ADDR,
-        legacy::CMD_START_OTA_REQ,
-        legacy::CMD_OTA_DATA_REQ,
-        legacy::CMD_END_OTA_REQ,
-        legacy::CMD_READ_STATUS,
-        legacy::CMD_GROUP_REQ,
-        legacy::CMD_USER_NOTIFY_REQ,
-        legacy::RSP_STATUS,
-        legacy::RSP_GROUP1,
-        legacy::RSP_GROUP2,
-        legacy::RSP_GROUP3,
-        legacy::RSP_DEV_ADDR,
-        legacy::RSP_USER_NOTIFY,
-        legacy::RSP_START_OTA,
-        legacy::RSP_OTA_DATA,
-        legacy::RSP_END_OTA,
-        legacy::CMD_ACK,
-        legacy::CMD_POWER_ON,
-        legacy::CMD_PANIC,
-    ] {
-        assert_eq!(classify(op), FrameClass::Platform, "op {op:#04x}");
-    }
-
-    assert_eq!(classify(0x10), FrameClass::Product);
-    assert_eq!(classify(0x30), FrameClass::Product);
-    assert_eq!(classify(0x00), FrameClass::Product);
-
-    assert_eq!(classify(0x40), FrameClass::Invalid);
-    assert_eq!(classify(0xff), FrameClass::Invalid);
-}
-
 // --- response mapping -------------------------------------------------
 
 #[test]

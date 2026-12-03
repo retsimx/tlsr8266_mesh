@@ -1,11 +1,11 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use mesh_protocol::packet_types::{Packet, PacketL2capHead};
+use mesh_protocol::packet_types::{Packet, PacketAttRawValue, PacketL2capHead};
 use tlsr8266_platform::api::{
     MeshRequest, MeshResponse, PlatformEvent, Product, RebootIndication, UartRequest, UartResponse,
 };
 use tlsr8266_platform::coex::PlatformRadio;
-use tlsr8266_platform::gatt::{AttrBinding, PlatformGatt};
+use tlsr8266_platform::gatt::{Access, AttrBinding, PlatformGatt, PRODUCT_FIRST_HANDLE};
 use tlsr8266_platform::runtime::PlatformTaskSet;
 use tlsr8266_radio::{AttrPermissions, AttrRole, AttrUuid, CompiledAttr, FrameIngressTag};
 use tlsr8266_radio::{
@@ -20,19 +20,49 @@ enum DummySwitchGattId {
 
 struct DummySwitch;
 
-static DUMMY_SWITCH_PROFILE: [CompiledAttr<AttrBinding<DummySwitchGattId>>; 1] = [CompiledAttr {
-    role: AttrRole::CharacteristicValue {
-        permissions: AttrPermissions {
-            read: true,
-            write: true,
-            write_without_rsp: true,
+static SWITCH_SERVICE_UUID: [u8; 2] = [0x15, 0x18]; // Automation IO, LSB first.
+static SENSOR_SERVICE_UUID: [u8; 2] = [0x1a, 0x18]; // Environmental Sensing.
+
+/// A real one-characteristic service, not an orphan value row: the platform
+/// serves a product slice from handle 29, and the declaration's `value_handle`
+/// is the absolute handle the central sees.
+static DUMMY_SWITCH_PROFILE: [CompiledAttr<AttrBinding<DummySwitchGattId>>; 3] = [
+    CompiledAttr {
+        role: AttrRole::PrimaryService { end_handle: 31 },
+        uuid: AttrUuid::Uuid16(0x2800),
+        len: 2,
+        max_len: 2,
+        binding: AttrBinding::ConstValue(&SWITCH_SERVICE_UUID),
+    },
+    CompiledAttr {
+        role: AttrRole::CharacteristicDecl {
+            properties: 0x0a,
+            value_handle: 31,
+        },
+        uuid: AttrUuid::Uuid16(0x2803),
+        len: 1,
+        max_len: 1,
+        binding: AttrBinding::Static,
+    },
+    CompiledAttr {
+        role: AttrRole::CharacteristicValue {
+            permissions: AttrPermissions {
+                read: true,
+                write: true,
+                write_without_rsp: false,
+            },
+        },
+        uuid: AttrUuid::Uuid16(0x2a56),
+        len: 1,
+        max_len: 1,
+        // Open in both directions: this product has always been login-free.
+        binding: AttrBinding::Product {
+            id: DummySwitchGattId::OnOff,
+            read: Access::Open,
+            write: Access::Open,
         },
     },
-    uuid: AttrUuid::Uuid16(0x2a56),
-    len: 1,
-    max_len: 1,
-    binding: AttrBinding::Product(DummySwitchGattId::OnOff),
-}];
+];
 
 impl Product for DummySwitch {
     type GattId = DummySwitchGattId;
@@ -84,7 +114,25 @@ enum DummySensorGattId {
 
 struct DummySensor;
 
-static DUMMY_SENSOR_PROFILE: [CompiledAttr<AttrBinding<DummySensorGattId>>; 2] = [
+/// Two read-only characteristics in one service: handles 29-33.
+static DUMMY_SENSOR_PROFILE: [CompiledAttr<AttrBinding<DummySensorGattId>>; 5] = [
+    CompiledAttr {
+        role: AttrRole::PrimaryService { end_handle: 33 },
+        uuid: AttrUuid::Uuid16(0x2800),
+        len: 2,
+        max_len: 2,
+        binding: AttrBinding::ConstValue(&SENSOR_SERVICE_UUID),
+    },
+    CompiledAttr {
+        role: AttrRole::CharacteristicDecl {
+            properties: 0x02,
+            value_handle: 31,
+        },
+        uuid: AttrUuid::Uuid16(0x2803),
+        len: 1,
+        max_len: 1,
+        binding: AttrBinding::Static,
+    },
     CompiledAttr {
         role: AttrRole::CharacteristicValue {
             permissions: AttrPermissions {
@@ -96,7 +144,23 @@ static DUMMY_SENSOR_PROFILE: [CompiledAttr<AttrBinding<DummySensorGattId>>; 2] =
         uuid: AttrUuid::Uuid16(0x2a6e),
         len: 2,
         max_len: 2,
-        binding: AttrBinding::Product(DummySensorGattId::Temperature),
+        // A read-only row still carries an access declaration; the ATT
+        // permission gate refuses the write before either access is consulted.
+        binding: AttrBinding::Product {
+            id: DummySensorGattId::Temperature,
+            read: Access::Open,
+            write: Access::Open,
+        },
+    },
+    CompiledAttr {
+        role: AttrRole::CharacteristicDecl {
+            properties: 0x02,
+            value_handle: 33,
+        },
+        uuid: AttrUuid::Uuid16(0x2803),
+        len: 1,
+        max_len: 1,
+        binding: AttrBinding::Static,
     },
     CompiledAttr {
         role: AttrRole::CharacteristicValue {
@@ -109,7 +173,11 @@ static DUMMY_SENSOR_PROFILE: [CompiledAttr<AttrBinding<DummySensorGattId>>; 2] =
         uuid: AttrUuid::Uuid16(0x2a6f),
         len: 1,
         max_len: 1,
-        binding: AttrBinding::Product(DummySensorGattId::Humidity),
+        binding: AttrBinding::Product {
+            id: DummySensorGattId::Humidity,
+            read: Access::Open,
+            write: Access::Open,
+        },
     },
 ];
 
@@ -201,6 +269,28 @@ define_platform_tasks!(dummy_sensor_tasks, DummySensor);
 fn packet() -> Packet {
     Packet {
         head: PacketL2capHead::default(),
+    }
+}
+
+/// One raw ATT request packet, the shape `GattServer::handle_packet` parses.
+fn att_packet(opcode: u8, l2cap_len: u16, handle: u16, value: &[u8]) -> Packet {
+    let mut raw = [0u8; 30];
+    let copy_len = value.len().min(raw.len());
+    raw[..copy_len].copy_from_slice(&value[..copy_len]);
+    Packet {
+        att_val: PacketAttRawValue {
+            head: PacketL2capHead {
+                dma_len: 0,
+                _type: 2,
+                rf_len: 0,
+                l2cap_len,
+                chan_id: 4,
+            },
+            opcode,
+            handle: handle as u8,
+            handle1: (handle >> 8) as u8,
+            value: raw,
+        },
     }
 }
 
@@ -346,24 +436,31 @@ fn non_light_products_own_their_mesh_semantics() {
     assert_eq!(&response.payload[..response.len as usize], b"switch");
 }
 
+// --- GATT profiles ----------------------------------------------------------------
+
+/// Both products serve their own service after the platform's 28 handles, with
+/// independent backends.
 #[test]
 fn independent_profiles_and_gatt_servers_coexist() {
-    let switch_profile = PlatformGatt::<DummySwitch>::profile_view(&SWITCH_PLATFORM_PROFILE);
-    let sensor_profile = PlatformGatt::<DummySensor>::profile_view(&SENSOR_PLATFORM_PROFILE);
+    let switch_profile = PlatformGatt::<DummySwitch>::legacy_profile();
+    let sensor_profile = PlatformGatt::<DummySensor>::legacy_profile();
 
-    assert_eq!(switch_profile.platform.len(), 1);
-    assert_eq!(switch_profile.product.len(), 1);
-    assert_eq!(sensor_profile.platform.len(), 1);
-    assert_eq!(sensor_profile.product.len(), 2);
+    assert_eq!(switch_profile.platform.len(), 28);
+    assert_eq!(switch_profile.product.len(), 3);
+    assert_eq!(sensor_profile.platform.len(), 28);
+    assert_eq!(sensor_profile.product.len(), 5);
 
     let _switch_server = GattServer::<PlatformGatt<DummySwitch>>::new(switch_profile);
     let _sensor_server = GattServer::<PlatformGatt<DummySensor>>::new(sensor_profile);
 
+    // Dispatch the binding the profile actually declares, so the access
+    // declaration and the backend cannot drift in this test either.
+    let switch_binding = switch_profile.get(31).expect("switch value row").binding;
     let mut switch_read = [0u8; 4];
     let switch_outcome = PlatformGatt::<DummySwitch>::read(
-        AttrBinding::Product(DummySwitchGattId::OnOff),
+        switch_binding,
         GattReadRequest {
-            handle: 2,
+            handle: 31,
             kind: GattReadKind::Read,
             out: &mut switch_read,
         },
@@ -371,10 +468,11 @@ fn independent_profiles_and_gatt_servers_coexist() {
     assert_eq!(switch_outcome, GattReadOutcome::Value(1));
     assert_eq!(switch_read[0], 1);
 
+    let sensor_binding = sensor_profile.get(31).expect("temperature row").binding;
     let sensor_write = PlatformGatt::<DummySensor>::write(
-        AttrBinding::Product(DummySensorGattId::Temperature),
+        sensor_binding,
         GattWriteRequest {
-            handle: 2,
+            handle: 31,
             kind: GattWriteKind::Request,
             l2cap_len: 0,
             payload: &[],
@@ -384,16 +482,187 @@ fn independent_profiles_and_gatt_servers_coexist() {
         sensor_write,
         GattWriteOutcome::Error(tlsr8266_radio::AttError::WriteNotPermitted),
     );
+}
 
-    let cccd = PlatformGatt::<DummySwitch>::read(
-        AttrBinding::Cccd,
-        GattReadRequest {
+/// A product service is discoverable as a service, not as orphan rows: group
+/// discovery, declaration discovery, a read and a write all cross the 28 -> 29
+/// boundary through the deployed `legacy_profile()`.
+#[test]
+fn product_service_is_discoverable_after_the_platform_table() {
+    let profile = PlatformGatt::<DummySwitch>::legacy_profile();
+    let server = GattServer::<PlatformGatt<DummySwitch>>::new(profile);
+
+    // Read By Group Type from handle 29: the product service, 29..=31.
+    let groups = server
+        .handle_packet(&att_packet(
+            0x10,
+            7,
+            PRODUCT_FIRST_HANDLE,
+            &[0xff, 0xff, 0x00, 0x28],
+        ))
+        .expect("group response");
+    let rsp = groups.att_read_rsp();
+    assert_eq!(rsp.opcode, 0x11);
+    assert_eq!(rsp.value[0], 6, "start(2) + end(2) + uuid16(2)");
+    assert_eq!(
+        u16::from_le_bytes([rsp.value[1], rsp.value[2]]),
+        PRODUCT_FIRST_HANDLE
+    );
+    assert_eq!(u16::from_le_bytes([rsp.value[3], rsp.value[4]]), 31);
+    assert_eq!(
+        u16::from_le_bytes([rsp.value[5], rsp.value[6]]),
+        0x1815,
+        "the switch service UUID"
+    );
+
+    // Read By Type for 0x2803 from handle 29: the declaration points at 31.
+    let decls = server
+        .handle_packet(&att_packet(
+            0x08,
+            7,
+            PRODUCT_FIRST_HANDLE,
+            &[0xff, 0xff, 0x03, 0x28],
+        ))
+        .expect("declaration response");
+    let rsp = decls.att_read_rsp();
+    assert_eq!(rsp.opcode, 0x09);
+    assert_eq!(
+        rsp.value[0], 7,
+        "entry: handle(2) + props(1) + value(2) + uuid(2)"
+    );
+    assert_eq!(u16::from_le_bytes([rsp.value[1], rsp.value[2]]), 30);
+    assert_eq!(rsp.value[3], 0x0a, "read and write with response");
+    assert_eq!(u16::from_le_bytes([rsp.value[4], rsp.value[5]]), 31);
+    assert_eq!(u16::from_le_bytes([rsp.value[6], rsp.value[7]]), 0x2a56);
+
+    // A read of the value row reaches the product.
+    let read = server
+        .handle_packet(&att_packet(0x0a, 3, 31, &[]))
+        .expect("value read");
+    assert_eq!(read.att_read_rsp().opcode, 0x0b);
+    assert_eq!(&read.att_read_rsp().value[..1], &[1]);
+
+    // A write with response reaches the product and is acknowledged.
+    let write = server
+        .handle_packet(&att_packet(0x12, 4, 31, &[0x00]))
+        .expect("value write ack");
+    assert_eq!(write.att_write_rsp().opcode, 0x13);
+}
+
+/// The sensor's service spans two characteristics; discovery and reads show the
+/// declaration/value pairs at the absolute handles the profile declares.
+#[test]
+fn sensor_service_discovery_covers_both_characteristics() {
+    let profile = PlatformGatt::<DummySensor>::legacy_profile();
+    let server = GattServer::<PlatformGatt<DummySensor>>::new(profile);
+
+    let groups = server
+        .handle_packet(&att_packet(
+            0x10,
+            7,
+            PRODUCT_FIRST_HANDLE,
+            &[0xff, 0xff, 0x00, 0x28],
+        ))
+        .expect("group response");
+    let rsp = groups.att_read_rsp();
+    assert_eq!(rsp.opcode, 0x11);
+    assert_eq!(rsp.value[0], 6);
+    assert_eq!(
+        u16::from_le_bytes([rsp.value[1], rsp.value[2]]),
+        PRODUCT_FIRST_HANDLE
+    );
+    assert_eq!(u16::from_le_bytes([rsp.value[3], rsp.value[4]]), 33);
+    assert_eq!(u16::from_le_bytes([rsp.value[5], rsp.value[6]]), 0x181a);
+
+    let temperature = server
+        .handle_packet(&att_packet(0x0a, 3, 31, &[]))
+        .expect("temperature read");
+    assert_eq!(
+        &temperature.att_read_rsp().value[..2],
+        &21_i16.to_le_bytes()
+    );
+
+    let humidity = server
+        .handle_packet(&att_packet(0x0a, 3, 33, &[]))
+        .expect("humidity read");
+    assert_eq!(&humidity.att_read_rsp().value[..1], &[45]);
+}
+
+/// The platform CCCD is one process-wide static (`gatt::base::store_cccd`), and
+/// this file has two tests that write and read it back. Under a parallel run
+/// their writes can interleave, so both take this lock — the same pattern as
+/// `OTA_SERIAL` for the OTA globals below.
+static CCCD_SERIAL: Mutex<()> = Mutex::new(());
+
+/// `Cccd` stays legal in the **platform** slice, whatever the product's own
+/// rows look like. A one-row platform slice puts the product at handle 2, not
+/// 29, so this view is only used for handle 1; the product's absolute handles
+/// are exercised through `legacy_profile()` above.
+#[test]
+fn cccd_in_a_platform_slice_is_still_legal() {
+    let _serial = CCCD_SERIAL
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let profile = PlatformGatt::<DummySwitch>::profile_view(&SWITCH_PLATFORM_PROFILE);
+    assert_eq!(profile.platform.len(), 1);
+    assert_eq!(profile.product.len(), 3);
+    assert_eq!(profile.total_handles(), 4);
+    let cccd = profile.get(1).expect("handle 1").binding;
+    assert!(
+        matches!(cccd, AttrBinding::Cccd),
+        "the platform slice keeps its CCCD binding"
+    );
+
+    // The sensor's own platform slice is the same proof for the other product.
+    let sensor = PlatformGatt::<DummySensor>::profile_view(&SENSOR_PLATFORM_PROFILE);
+    assert_eq!(sensor.platform.len(), 1);
+    assert_eq!(sensor.product.len(), 5);
+    assert!(matches!(
+        sensor.get(1).expect("handle 1").binding,
+        AttrBinding::Cccd
+    ));
+
+    let server = GattServer::<PlatformGatt<DummySwitch>>::new(profile);
+
+    // The ATT server silently ignores a write to handle 1 (the deployed
+    // table's historical handle-0 quirk), so the store goes through the backend
+    // with the binding the platform slice declares, and the read goes through
+    // the server.
+    let written = PlatformGatt::<DummySwitch>::write(
+        cccd,
+        GattWriteRequest {
             handle: 1,
-            kind: GattReadKind::Read,
-            out: &mut switch_read,
+            kind: GattWriteKind::Request,
+            l2cap_len: 5,
+            payload: &[0x03, 0x00],
         },
     );
-    assert_eq!(cccd, GattReadOutcome::Value(2));
+    assert_eq!(written, GattWriteOutcome::Accepted);
+
+    let read = server
+        .handle_packet(&att_packet(0x0a, 3, 1, &[]))
+        .expect("cccd read");
+    assert_eq!(read.att_read_rsp().opcode, 0x0b);
+    assert_eq!(
+        &read.att_read_rsp().value[..2],
+        &[0x03, 0x00],
+        "the written CCCD value must read back"
+    );
+
+    // A write without two value bytes is rejected rather than acknowledged.
+    let short = PlatformGatt::<DummySwitch>::write(
+        cccd,
+        GattWriteRequest {
+            handle: 1,
+            kind: GattWriteKind::Request,
+            l2cap_len: 4,
+            payload: &[0x01],
+        },
+    );
+    assert_eq!(
+        short,
+        GattWriteOutcome::Error(tlsr8266_radio::AttError::InvalidAttributeValueLength)
+    );
 }
 
 #[test]
@@ -410,8 +679,13 @@ fn auxiliary_placeholder_has_no_shadow_queue() {
 
 #[test]
 fn cccd_write_is_stored_and_read_back() {
+    let _serial = CCCD_SERIAL
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     // A CCCD write must persist. Acknowledging it and reading back zeros leaves
-    // every subscription silently dead (epic #111 audit, F-5/#116).
+    // every subscription silently dead (epic #111 audit, F-5/#116). This drives
+    // the backend directly; `cccd_in_a_platform_slice_is_still_legal` drives the
+    // same contract through the ATT server.
     let written = PlatformGatt::<DummySwitch>::write(
         AttrBinding::Cccd,
         GattWriteRequest {

@@ -17,16 +17,16 @@ use mesh_protocol::service::{
 };
 
 // Characteristic properties (the deployed table declares only these).
-pub(super) const CHAR_PROP_READ: u8 = 0x02;
-pub(super) const CHAR_PROP_WRITE_WITHOUT_RSP: u8 = 0x04;
-pub(super) const CHAR_PROP_WRITE: u8 = 0x08;
-pub(super) const CHAR_PROP_NOTIFY: u8 = 0x10;
+pub const CHAR_PROP_READ: u8 = 0x02;
+pub const CHAR_PROP_WRITE_WITHOUT_RSP: u8 = 0x04;
+pub const CHAR_PROP_WRITE: u8 = 0x08;
+pub const CHAR_PROP_NOTIFY: u8 = 0x10;
 
 // Attribute UUIDs used by the deployed table.
-pub(super) const GATT_UUID_PRIMARY_SERVICE: u16 = 0x2800;
-pub(super) const GATT_UUID_CHARACTER: u16 = 0x2803;
+pub const GATT_UUID_PRIMARY_SERVICE: u16 = 0x2800;
+pub const GATT_UUID_CHARACTER: u16 = 0x2803;
 pub(super) const GATT_UUID_CHAR_USER_DESC: u16 = 0x2901;
-pub(super) const GATT_UUID_CLIENT_CHAR_CFG: u16 = 0x2902;
+pub const GATT_UUID_CLIENT_CHAR_CFG: u16 = 0x2902;
 pub(super) const GATT_UUID_DEVICE_NAME: u16 = 0x2a00;
 pub(super) const GATT_UUID_APPEARANCE: u16 = 0x2a01;
 pub(super) const CHARACTERISTIC_UUID_FW_REVISION_STRING: u16 = 0x2a26;

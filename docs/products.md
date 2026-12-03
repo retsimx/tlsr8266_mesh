@@ -34,6 +34,29 @@ contract-guaranteed default:
 | `on_event` | default: does nothing | platform lifecycle notifications |
 | `on_pre_reboot` | default: does nothing | the final indication before a reboot |
 
+The product's slice of the GATT table is the other half of `PROFILE`'s contract.
+The platform's rows occupy handles 1..=28; the product's rows start at
+`PRODUCT_FIRST_HANDLE` (29) and take consecutive handles from there. The
+platform validates the slice with `product_profile_is_valid` and asserts it in
+`PlatformGatt::<P>::legacy_profile()`, so a malformed profile is a build
+failure, not a runtime surprise — `cargo build`, `cargo test` and the TC32 build
+run the assert, while `cargo check`/clippy do not (it is
+post-monomorphisation). The validator checks the service/declaration/value
+shape, the `NOTIFY`→CCCD pairing, the mandated UUIDs, the allowed bindings and
+`len <= max_len <= 20`; `len`/`max_len` themselves are not enforced when a row
+is served. A product binding also declares access per direction:
+`Product { id, read: Access, write: Access }`, where `Access` is `Open` or
+`LoginRequired` (the default). While the central has no mesh login, a
+`LoginRequired` row is answered with ATT error `0x08` (Insufficient
+Authorization) before `on_gatt_read`/`on_gatt_write` is called. Two refinements
+of that picture: the radio's ATT permission gate runs before the access
+declaration, so an operation the row's permissions do not allow is refused by
+the server itself (a Write Request is acknowledged without reaching the product,
+a Write Command is silent) and `0x08` only appears where those permissions
+already allow it; and Read By Type skips a gated row — a later matching row may
+still be returned, and otherwise the central gets `0x0a` for the request's start
+handle rather than `0x08`.
+
 The platform does not serialise the methods against each other, and each has its
 own execution context: `on_mesh` runs in the Embassy `mesh_rx` task (thread
 mode, not an interrupt); `on_uart` runs in the Embassy `uart_rx` task;
@@ -82,8 +105,13 @@ local record online and dirty, and, when host observations are enabled, emits on
 node-change observation. The platform
 carries the two bytes verbatim into the BLE node report and the host observation
 frames; the UART host sees `par[0] != 0` as this node's on/off bit. Both products
-publish: the lamp whenever its state changes, the fixture on every toggle and
-once after the boot sequence.
+publish from their own code, and for both the publication is on a state change:
+the lamp publishes whenever its state changes, while the fixture's mesh toggle
+and its GATT write only latch the new state and raise `REPORT_DUE`. The
+fixture's main loop then calls `report_if_due()` once after
+`main_loop_iteration`, which clears the latch and publishes, so two changes in
+one 10 ms loop coalesce into a single report of the latest state (and the loop
+seeds the record once after the boot sequence).
 
 ## What a product has to own
 
@@ -280,10 +308,18 @@ appliance.
 | It has | It does not have |
 |---|---|
 | its own `Product` impl, entry points, identity, `RadioConfig` and `OtaBootConfig` | PWM channels, light transitions or any lamp behaviour |
-| two mesh opcodes: `0x3c` query and `0x3d` toggle, answered with `0x3e` plus one byte of state | a product GATT characteristic (`GattId = Infallible`, `PROFILE = &[]`) |
+| two mesh opcodes: `0x3c` query and `0x3d` toggle, answered with `0x3e` plus one byte of state | a product GATT profile larger than its one four-row service |
+| a four-row product GATT service at handles 29–32 (`GattId = FixtureAttr`): a 16-byte service UUID, a read/write state characteristic (`0x1a`) and its CCCD descriptor | a notification path: the CCCD is stored and served, but nothing is sent yet (F-20, #148) |
 | one UART opcode: `0x80` read-state, answered with one byte of switch state | a vendor advertisement payload |
-| a status publish through `update_local_status`, on every toggle and once after the boot sequence | a release path, a CI artifact or a default `make` target |
+| a status publish through `update_local_status`, on every state change and once after the boot sequence | a release path, a CI artifact or a default `make` target |
 | its own vendor id `0x02A5`, identity strings, mesh credentials, `BUILD_VERSION` file, image ceiling, a 10 ms loop cadence and one peripheral claim (TMR1, proved by `claims_are_valid`) | support as a shipped product |
+
+The state characteristic and the mesh toggle share one latch: `set_state` stores
+the state and raises `REPORT_DUE`, and a one-byte `0`/`1` write to `State` does
+the same from the RF interrupt. Nothing publishes from the interrupt. After
+`main_loop_iteration` the loop runs `report_if_due`, which clears the latch and
+calls `update_local_status([state, 0])`; two writes in one 10 ms loop coalesce
+into one report of the latest state.
 
 The non-shipping status is enforced, not just documented. `sdk/check_layering.py`
 keeps `NON_SHIPPING_CRATES = {"fixture-product": "fixture_switch"}` and fails

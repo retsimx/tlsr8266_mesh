@@ -568,7 +568,6 @@ impl<B: GattBackend> GattServer<B> {
                     AttResponse::Silent
                 }
             }
-            GattWriteOutcome::NoWriteResponse => AttResponse::Silent,
             GattWriteOutcome::Error(error) => {
                 if kind == GattWriteKind::Request {
                     AttResponse::Error {

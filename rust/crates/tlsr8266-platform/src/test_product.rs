@@ -17,9 +17,11 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use tlsr8266_hal::common::sync::CriticalSectionMutex;
+use tlsr8266_radio::host_mmio::FakeMmio;
 
 use crate::api::{
-    MeshRequest, MeshResponse, PlatformEvent, Product, ProductAttribute, RebootIndication,
+    MeshRequest, MeshResponse, PlatformEvent, Product, ProductAttribute, ProductIrqSources,
+    RebootIndication,
 };
 
 /// A no-op product that records what the platform delivered to it.
@@ -34,8 +36,22 @@ static EVENTS: CriticalSectionMutex<heapless::Vec<PlatformEvent, 16>> =
 static REBOOTS: CriticalSectionMutex<heapless::Vec<RebootIndication, 4>> =
     CriticalSectionMutex::new(heapless::Vec::new());
 
+/// Every product interrupt set the test product received since the last
+/// [`take_irq_sources`].
+static IRQ_SOURCES: CriticalSectionMutex<heapless::Vec<ProductIrqSources, 4>> =
+    CriticalSectionMutex::new(heapless::Vec::new());
+
 /// How many locally addressed mesh commands reached [`Product::on_mesh`].
 static MESH_CALLS: AtomicU32 = AtomicU32::new(0);
+
+/// How many times [`Product::on_irq`] ran since the last [`take_irq_calls`].
+static IRQ_CALLS: AtomicU32 = AtomicU32::new(0);
+
+/// The MMIO write count observed when [`Product::on_irq`] last ran.
+///
+/// A platform test can compare this with the index of the acknowledgement write
+/// to prove the source was cleared *before* the product was called.
+static IRQ_WRITE_MARK: AtomicU32 = AtomicU32::new(0);
 
 /// Drain the events the test product received, oldest first.
 pub(crate) fn take_events() -> heapless::Vec<PlatformEvent, 16> {
@@ -57,11 +73,29 @@ pub(crate) fn mesh_calls() -> u32 {
     MESH_CALLS.load(Ordering::Relaxed)
 }
 
+/// Drain the product interrupt sets the test product received, oldest first.
+pub(crate) fn take_irq_sources() -> heapless::Vec<ProductIrqSources, 4> {
+    core::mem::take(&mut *IRQ_SOURCES.lock())
+}
+
+/// How many `on_irq` calls the test product received, and clear the counter.
+pub(crate) fn take_irq_calls() -> u32 {
+    IRQ_CALLS.swap(0, Ordering::Relaxed)
+}
+
+/// The MMIO write count observed at the last `on_irq` call.
+pub(crate) fn irq_write_mark() -> u32 {
+    IRQ_WRITE_MARK.load(Ordering::Relaxed)
+}
+
 /// Clear every recorder.
 pub(crate) fn reset() {
     let _ = take_events();
     let _ = take_reboots();
+    let _ = take_irq_sources();
     MESH_CALLS.store(0, Ordering::Relaxed);
+    IRQ_CALLS.store(0, Ordering::Relaxed);
+    IRQ_WRITE_MARK.store(0, Ordering::Relaxed);
 }
 
 impl Product for TestProduct {
@@ -75,6 +109,14 @@ impl Product for TestProduct {
 
     fn on_event(event: PlatformEvent) {
         let _ = EVENTS.lock().push(event);
+    }
+
+    fn on_irq(sources: ProductIrqSources) {
+        // Capture the log length first: the test compares it with the index of
+        // the platform's acknowledgement write.
+        IRQ_WRITE_MARK.store(FakeMmio::writes().len() as u32, Ordering::Relaxed);
+        IRQ_CALLS.fetch_add(1, Ordering::Relaxed);
+        let _ = IRQ_SOURCES.lock().push(sources);
     }
 
     fn on_pre_reboot(indication: RebootIndication) {

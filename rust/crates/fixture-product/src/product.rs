@@ -243,10 +243,21 @@ fn cccd_notify_enabled() -> bool {
     CCCD_LO.load(Ordering::Relaxed) & 0x01 != 0
 }
 
-/// Publish the latched state to every outbound direction the fixture proves.
+/// Publish the latched state: the node record first, then the announcement.
 ///
-/// The node record first, then the GATT notification when the central
-/// subscribed, then the UART `0x81` report and the mesh `0x3e` broadcast.
+/// The one publication path. Only the main task calls it: from the loop, for
+/// each latched change. The boot does not: `start` already wrote the node
+/// record, so it calls [`announce`] alone.
+fn publish(state: u8) {
+    tlsr8266_platform::mesh::node::update_local_status([state, 0x00]);
+    announce(state);
+}
+
+/// Announce the state to every outbound direction the fixture proves.
+///
+/// The node record is not touched here; [`publish`] writes it and then calls
+/// this. The GATT notification goes out when the central subscribed, then the
+/// UART `0x81` report and the mesh `0x3e` broadcast.
 /// Every port error is ignored on purpose: a dropped state report is not fatal
 /// for a switch, and the platform already counts each drop in the queue's
 /// counter.
@@ -254,8 +265,7 @@ fn cccd_notify_enabled() -> bool {
 /// With no UART host attached the `0x81` frames wait in the shared 12-slot TX
 /// channel until the host's first frame and, once it is full, further sends
 /// return `QueueFull`. The fixture treats that like any other drop.
-fn publish(state: u8) {
-    tlsr8266_platform::mesh::node::update_local_status([state, 0x00]);
+pub fn announce(state: u8) {
     if cccd_notify_enabled() {
         // Subscription is the product's own decision; the platform only queues.
         let _ = tlsr8266_platform::gatt::notify::<FixtureProduct>(FixtureAttr::State, &[state]);
@@ -266,8 +276,7 @@ fn publish(state: u8) {
 
 /// Publish the current switch state to every outbound direction.
 ///
-/// The one publication path. Only the main task calls it: once at boot to seed
-/// the record and then from the loop for each latched change.
+/// The loop's publication path: the node record and then the announcement.
 pub fn report() {
     publish(u8::from(is_on()));
 }
@@ -371,10 +380,6 @@ impl Product for FixtureProduct {
         }
     }
 }
-
-pub type FixturePlatformRadio = tlsr8266_platform::coex::PlatformRadio<FixtureProduct>;
-
-tlsr8266_platform::define_platform_tasks!(fixture_platform_tasks, FixtureProduct);
 
 #[cfg(test)]
 mod tests;

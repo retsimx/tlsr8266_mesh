@@ -21,7 +21,13 @@ pub mod transitions;
 use mesh_protocol::legacy::light::{
     LGT_CMD_LIGHT_ONOFF, LGT_CMD_SET_LIGHT, LIGHT_OFF_PARAM, LIGHT_ON_PARAM,
 };
+use tlsr8266_hal::drivers::pwm::{pwm_set_duty, pwm_start};
+use tlsr8266_hal::mcu::clock::CLOCK_SYS_CLOCK_1S;
+use tlsr8266_hal::mcu::gpio::{gpio_set_func, AS_GPIO};
+use tlsr8266_hal::mcu::irq_i::irq_enable_tmr1;
+use tlsr8266_hal::mcu::timer::tmr1_configure;
 
+use crate::config::{PWMID_B, PWMID_G, PWM_B, PWM_G};
 use transitions::{is_light_off, LIGHT_CMD_CHANNEL, LIGHT_HW};
 
 // The rest of the lamp API is reachable through `light::transitions`; only what
@@ -48,19 +54,48 @@ pub const PMW_MAX_TICK: u16 = PMW_MAX_TICK_BASE * PMW_MAX_TICK_MULTI;
 
 /// Report the current on/off state to the mesh status buffer.
 pub fn device_status_update() {
-    // Snapshot the on/off state under the lock; the platform publisher below
-    // must not run inside the critical section.
-    let on = if is_light_off() { 0 } else { 1 };
-
-    // The status parameter block is the advertised on/off byte plus its
-    // reserved companion byte; the publisher's `[u8; MESH_NODE_ST_PAR_LEN]`
-    // signature fixes the length, exactly as the fixture's literal does.
-    let st_val_par = [on, 0xff];
+    let st_val_par = status_par();
 
     tlsr8266_platform::mesh::node::update_local_status(st_val_par);
 
     #[cfg(test)]
     status_probe::record(&st_val_par);
+}
+
+/// The advertised status parameter block for the current on/off state.
+///
+/// Snapshots the on/off state under [`LIGHT_HW`]'s lock; a caller that
+/// publishes must do so outside that lock. The block is the on/off byte (`1`
+/// on, `0` off) plus its reserved companion byte; the publisher's
+/// `[u8; MESH_NODE_ST_PAR_LEN]` signature fixes the length, exactly as the
+/// fixture's literal does.
+pub fn status_par() -> [u8; 2] {
+    let on = if is_light_off() { 0 } else { 1 };
+    [on, 0xff]
+}
+
+/// Bring the lamp hardware up and hand the caller the persisted-brightness
+/// store the main loop owns from here on.
+///
+/// TMR1 is the one timer this product owns; TMR0 is the platform's time base
+/// and is configured by `runtime::platform_init`. The saved luminance state is
+/// restored last, so the first transition starts from the stored colour.
+pub fn light_hw_init() -> LightFlashStore {
+    // ~120 Hz transition tick: the step rate the smoothing maths assumes.
+    irq_enable_tmr1();
+    tmr1_configure(CLOCK_SYS_CLOCK_1S / 120);
+
+    pwm_set_duty(PWMID_G, PMW_MAX_TICK, 0);
+    pwm_set_duty(PWMID_B, PMW_MAX_TICK, PMW_MAX_TICK);
+
+    pwm_start(PWMID_G);
+    pwm_start(PWMID_B);
+
+    gpio_set_func(PWM_G as u32, !AS_GPIO);
+    gpio_set_func(PWM_B as u32, !AS_GPIO);
+
+    // Restore the saved colour and on/off state.
+    LightFlashStore::retrieve_from_flash()
 }
 
 /// Queue one decoded frame for [`light_manager_task`].
@@ -316,6 +351,105 @@ mod tests {
             "the local node is marked for status reporting"
         );
         assert_eq!(status_probe::calls(), 1, "one status report per update");
+    }
+
+    // --- light_hw_init ---
+
+    /// `light_hw_init` claims the product's timer and nothing else, and brings
+    /// up both PWM channels and their pins.
+    ///
+    /// Moved from the composition root's
+    /// `test_light_hw_timer_config_enables_tmr1_only`: TMR1 is the product's
+    /// timer, so the init enables it and programs its capture; TMR0 is the
+    /// platform's time base and belongs to `runtime::platform_init`. The PWM and
+    /// pin-mux assertions were the other half of the deleted `test_user_init`
+    /// and are kept here, next to the code they prove.
+    #[test]
+    fn test_light_hw_init_enables_only_the_product_timer() {
+        /// `reg_gpio_pc_func`: port C's peripheral-function select.
+        const REG_GPIO_PC_FUNC: u32 = 0x596;
+
+        use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
+        use tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog;
+        use tlsr8266_hal::mcu::clock::CLOCK_SYS_CLOCK_1S;
+        use tlsr8266_pac::{FLD_IRQ, FLD_TMR};
+
+        // Seed an unrelated irq-mask bit and TMR0 as already running, so the
+        // read-modify-writes are proved to preserve other bits. The port C
+        // function register starts all-GPIO, so the two pin-mux writes show.
+        FakeMmio::reset();
+        FakeAnalog::reset();
+        FakeFlash::reset();
+        fake_clock::set_ticks(1000);
+        reset_for_test();
+        status_probe::reset();
+        FakeMmio::set_reg32(0x640, FLD_IRQ::SYSTEM_TIMER.bits());
+        FakeMmio::set_reg8(0x620, FLD_TMR::TMR0_EN.bits() as u8);
+        FakeMmio::set_reg8(REG_GPIO_PC_FUNC, 0xff);
+
+        let _store = super::light_hw_init();
+
+        // Both PWM channels: the max tick in the cycle field, G's compare at 0
+        // and B's at max (inverted), then both enable bits in one register.
+        let max_tick = u32::from(PMW_MAX_TICK);
+        assert_eq!(
+            FakeMmio::reg32(0x794),
+            max_tick << 16,
+            "channel G must be configured with max tick and compare 0"
+        );
+        assert_eq!(
+            FakeMmio::reg32(0x798),
+            max_tick | (max_tick << 16),
+            "channel B must be configured with max tick and compare max"
+        );
+        assert_eq!(
+            FakeMmio::reg8(0x780),
+            0b11,
+            "both PWM channels must be enabled"
+        );
+        // The pin mux selects the peripheral function for PC0 and PC2, leaving
+        // every other port C pin as GPIO.
+        assert_eq!(
+            FakeMmio::reg8(REG_GPIO_PC_FUNC),
+            0xfa,
+            "light_hw_init must select the PWM function for PC0 and PC2"
+        );
+
+        // The product's timer interrupt is enabled, the seeded bit survives and
+        // the reserved timer's mask bit was not claimed.
+        let irq_mask = FakeMmio::reg32(0x640);
+        assert!(
+            irq_mask & FLD_IRQ::TMR1_EN.bits() != 0,
+            "TMR1 interrupt must be enabled"
+        );
+        assert_eq!(
+            irq_mask & FLD_IRQ::TMR0_EN.bits(),
+            0,
+            "TMR0 is the platform's; the product must not enable its interrupt"
+        );
+        assert!(
+            irq_mask & FLD_IRQ::SYSTEM_TIMER.bits() != 0,
+            "pre-existing irq mask bits must be preserved"
+        );
+
+        // The TMR1 capture is ~120 Hz, and restoring the lamp started it.
+        assert_eq!(FakeMmio::reg32(0x628), CLOCK_SYS_CLOCK_1S / 120);
+        assert_eq!(
+            FakeMmio::reg32(0x634),
+            0,
+            "restoring the lamp on starts the colour timer from a zero tick"
+        );
+        assert_eq!(
+            FakeMmio::reg32(0x624),
+            0,
+            "TMR0's capture belongs to the platform runtime"
+        );
+        // `tmr1_start` owns TMR1's enable bit, so configuration must not touch
+        // TMR0's.
+        assert!(
+            FakeMmio::reg8(0x620) & FLD_TMR::TMR0_EN.bits() as u8 != 0,
+            "TMR0 enable must not be cleared"
+        );
     }
 
     // --- LightCommand / decode_light_command / apply ---

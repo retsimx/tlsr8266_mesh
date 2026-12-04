@@ -1,33 +1,28 @@
-//! Platform runtime: the executor, the heartbeat and the boot sequence.
+//! Platform runtime: the executor, the heartbeat, the boot sequence and the
+//! main-loop slice.
 //!
-//! The product binary owns three ABI obligations — `main_entrypoint`,
-//! `irq_handler` and `#[panic_handler]` — and every body they reach lives here.
-//! This module holds the pieces that exist exactly once per image: the executor
-//! cell, the `HEARTBEAT` counter the SWire probe resolves by name, and the boot
-//! sequence, split into the steps a product's composition root calls in the
-//! normative order so that order stays readable in the product while every body
-//! is platform code:
+//! The product binary owns the ABI names — `main_entrypoint`, `irq_handler` and
+//! `#[panic_handler]` — but every body they reach lives here, and [`crate::entry!`]
+//! emits the names themselves. This module holds the pieces that exist exactly
+//! once per image: the executor cell, the `HEARTBEAT` counter the SWire probe
+//! resolves by name, and the boot sequence, split into the steps a product's
+//! composition root calls in the normative order:
 //!
 //! 1. [`boot`] — the OTA boot copy, `cpu_wakeup_init`, executor construction;
 //! 2. [`platform_init`] — clock, DMA, GPIO and IRQ init, the UART transport, the
-//!    retained-state read; returns the reset reason so the *product* keeps the
-//!    boot-banner wording;
-//! 3. [`spawn_platform_tasks`] — mesh tx/rx, UART rx/tx and the panic report;
-//! 4. [`enable_and_report`] — interrupts, the main-loop breadcrumb, power-on;
-//! 5. [`main_loop_iteration`] — heartbeat, watchdog, drop report, UART errors
-//!    and the factory-reset timing window.
+//!    retained-state read and the boot reset-reason line;
+//! 3. [`start`] — [`start_platform`]'s ordered radio/mesh boot steps, the
+//!    platform task set, then [`enable_and_report`];
+//! 4. [`main_loop_iteration`] — heartbeat, watchdog, drop report, UART errors,
+//!    the factory-reset timing window, a due over-mesh re-pair switch and the
+//!    radio slave service.
 //!
 //! The reserved interrupt sources are serviced here too, so the product's
 //! `irq_handler` is a fan-out that only decides *which* source fired:
 //! [`service_tmr0`] acknowledges the tick, delivers the embassy timers and
-//! drives the OTA supervision countdown, while the BLE system-timer state
-//! machine is the radio link layer's `handle_ble_system_timer_irq` dispatched
-//! through a product-side out-of-line shim (see `rust/src/irq.rs`). TMR1 and
-//! the RF helper stay with the product/hardware layers that own them.
-//!
-//! Nothing here logs a boot banner: the steps are values and plain calls, and
-//! the product supplies the hooks it owns (the boot task set, the main-loop
-//! body and the lamp's TMR1 step).
+//! drives the OTA supervision countdown, and [`service_product_irq`] forwards
+//! the product-owned sources (TMR1 and GPIO) to `P::on_irq` after the platform
+//! acknowledged them.
 
 mod drops;
 
@@ -35,22 +30,31 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 pub use embassy_executor::Spawner;
 use embassy_executor::{SpawnError, SpawnToken};
+use mesh_protocol::platform::MESH_NODE_ST_PAR_LEN;
 use static_cell::StaticCell;
 use tlsr8266_hal::mcu::clock::{clock_init, CLOCK_SYS_CLOCK_1S};
 use tlsr8266_hal::mcu::dma::dma_init;
 use tlsr8266_hal::mcu::gpio::gpio_init;
-use tlsr8266_hal::mcu::irq_i::{irq_enable, irq_enable_tmr0, irq_init};
-use tlsr8266_hal::mcu::timer::{tmr0_ack_irq, tmr0_configure_and_enable};
+use tlsr8266_hal::mcu::irq_i::{irq_ack_gpio, irq_enable, irq_enable_tmr0, irq_init, IrqSources};
+use tlsr8266_hal::mcu::timer::{tmr0_ack_irq, tmr0_configure_and_enable, tmr1_ack_irq};
 use tlsr8266_hal::mcu::watchdog::wd_clear;
 use tlsr8266_hal::pm::{cpu_wakeup_init, mcu_sw_reboot, usb_dp_pullup_en};
 use tlsr8266_hal::runtime::{executor::Executor, time_driver};
+use tlsr8266_radio::ble::connection::{rf_link_slave_pairing_enable, rf_link_slave_proc};
+use tlsr8266_radio::rf::drv_8266::{rf_drv_init, rf_link_slave_init, rf_set_power_level_index};
 
 use crate::api::Product;
+use crate::coex::PlatformRadio;
+use crate::config::{FirmwareIdentity, MeshDefaults, RegionKind, FLASH_MAP};
 use crate::diagnostics::{
-    boot_init, clear_panic_report, read_panic_report, record_breadcrumb, BootResetReason,
-    CRUMB_MAIN_LOOP,
+    boot_init, clear_panic_report, read_panic_preview, read_panic_report, record_breadcrumb,
+    BootResetReason, CRUMB_INIT_DONE, CRUMB_MAIN_LOOP,
 };
-use crate::ota::{handle_ota_update, OtaBootConfig};
+use crate::ota::{handle_ota_update, BOOT_CONFIG};
+
+/// The product's only radio choice, re-exported so a product crate never names
+/// `tlsr8266-radio` for it.
+pub use tlsr8266_radio::mesh_ll::adv::RfPower;
 
 /// The image's single executor.
 ///
@@ -81,12 +85,13 @@ pub fn reset_drop_deltas_for_test() {
 ///
 /// Order is normative: the staged-image copy first (it erases the sectors the
 /// running image occupies, so it cannot run once anything else has started),
-/// then the CPU wake-up table, then the executor. Non-generic on purpose: the
-/// product supplies its root-task spawn as a plain `fn` pointer, so no
-/// monomorphised executor is ever constructed.
+/// then the CPU wake-up table, then the executor. The configuration is
+/// [`BOOT_CONFIG`], a platform constant; it is not a product input. Non-generic
+/// on purpose: the product supplies its root-task spawn as a plain `fn` pointer,
+/// so no monomorphised executor is ever constructed.
 #[coverage(off)]
-pub fn boot(ota_boot: OtaBootConfig, spawn_main: fn(&Spawner)) -> ! {
-    handle_ota_update(ota_boot);
+pub fn boot(spawn_main: fn(&Spawner)) -> ! {
+    handle_ota_update(BOOT_CONFIG);
 
     cpu_wakeup_init();
 
@@ -94,12 +99,12 @@ pub fn boot(ota_boot: OtaBootConfig, spawn_main: fn(&Spawner)) -> ! {
     executor.run(|spawner| spawn_main(&spawner))
 }
 
-/// Bring the peripherals and the platform UART transport up, then read the
-/// retained reset state.
+/// Bring the peripherals and the platform UART transport up, print the boot
+/// reset-reason line and install the firmware identity and mesh defaults.
 ///
-/// Returns the reason the previous boot ended so the product can word its own
-/// banner: [`BootResetReason`] carries values, never log lines.
-pub fn platform_init() -> BootResetReason {
+/// Runs before any task exists, so the reset line is the first thing the host
+/// sees and the identity is in force before the radio starts.
+pub fn platform_init(identity: FirmwareIdentity, mesh: MeshDefaults) {
     clock_init();
     dma_init();
     gpio_init();
@@ -117,7 +122,164 @@ pub fn platform_init() -> BootResetReason {
     // reaches a host that is already attached.
     crate::uart::init();
 
-    boot_init()
+    let reason = boot_init();
+    log_boot_reset_reason(reason);
+
+    // The board configuration and firmware identity must be installed before the
+    // radio starts: the first advertisement already carries the vendor id, and
+    // the platform seeds its pairing and GATT identity buffers from them.
+    crate::install_config(identity, mesh);
+}
+
+/// Marker appended to a panic body that was clipped to fit the UART stream.
+const PANIC_LOG_TRUNCATED: &str = "...";
+
+/// Prints why the previous boot ended.
+///
+/// This is the `[WD_RESET]` / `[PANIC]` line `probe-tlsr rtt` and the HIL boot
+/// stage wait for, so the wording and the byte layout are a host-tool contract.
+///
+/// `#[inline(never)]`: the panic preview buffer and the formatting would
+/// otherwise be carried in the product's `main_task` future for the whole of
+/// boot.
+#[inline(never)]
+fn log_boot_reset_reason(reason: BootResetReason) {
+    match reason {
+        // No retained sentinel: the previous boot ended normally.
+        BootResetReason::Clean => {}
+        BootResetReason::Watchdog { breadcrumb } => {
+            crate::uprintln!("[WD_RESET] sentinel=0xa5 breadcrumb={}", breadcrumb);
+        }
+        BootResetReason::Panic { breadcrumb } => {
+            // A record that is not trusted at all is reported as nothing rather
+            // than as an empty message; a flash read failure is reported as an
+            // explicit unreadable marker instead of a partial body.
+            let preview = match read_panic_preview() {
+                Ok(Some(preview)) => preview,
+                Ok(None) => return,
+                Err(()) => {
+                    crate::uprintln!(
+                        "[PANIC] sentinel=0xe1 breadcrumb={} msg=<unreadable>",
+                        breadcrumb
+                    );
+                    return;
+                }
+            };
+
+            let body = core::str::from_utf8(&preview.buf[..preview.len]).unwrap_or("");
+            let ellipsis = if preview.truncated {
+                PANIC_LOG_TRUNCATED
+            } else {
+                ""
+            };
+
+            crate::uprintln!(
+                "[PANIC] sentinel=0xe1 breadcrumb={} msg={}{}",
+                breadcrumb,
+                body,
+                ellipsis
+            );
+        }
+    }
+}
+
+/// The ordered radio and mesh boot steps (1-11) every product must run.
+///
+/// Product-neutral by construction: everything here is platform code over the
+/// platform's own constants, and the product's identity was installed by
+/// [`platform_init`]. The order is the deployed one; several pairs are
+/// load-bearing (the radio driver before the OTA area check, the node table
+/// before the retained identity record, the boot sequence before the
+/// advertisement, security last), so a product cannot reorder them.
+///
+/// `#[cfg(test)]`: each step's name is pushed into [`STEP_LOG`] immediately
+/// before the call, which makes the sequence observable on the host. The log
+/// compiles out of firmware entirely.
+pub(crate) fn start_platform<P: Product>(power: RfPower, status: [u8; MESH_NODE_ST_PAR_LEN]) {
+    #[cfg(test)]
+    fn step(name: &'static str) {
+        let _ = STEP_LOG.lock().push(name);
+    }
+    #[cfg(not(test))]
+    fn step(_name: &'static str) {}
+
+    step("rf_drv_init");
+    rf_drv_init(true, FLASH_MAP.region(RegionKind::Mac).start);
+
+    step("check_ota_area_startup");
+    crate::ota::check_ota_area_startup();
+
+    step("pairing_enable");
+    rf_link_slave_pairing_enable(true);
+
+    step("power_level");
+    rf_set_power_level_index(power as u32);
+
+    step("mesh_pair_init");
+    crate::mesh::repair::mesh_pair_init();
+
+    step("retrieve_dev_grp_address");
+    crate::mesh::addressing::retrieve_dev_grp_address();
+
+    step("init_table");
+    crate::mesh::node::init_table();
+
+    step("publish_device_ident");
+    crate::publish_device_ident();
+
+    step("rf_link_slave_init");
+    rf_link_slave_init::<PlatformRadio<P>>(40_000);
+
+    step("factory_reset_boot_sequence");
+    crate::factory_reset::handle_boot_sequence::<P>();
+
+    step("advertising_publish");
+    crate::advertising::publish();
+
+    step("update_local_status");
+    crate::mesh::node::update_local_status(status);
+
+    step("set_security_enabled");
+    crate::set_security_enabled(true);
+
+    step("record_init_done");
+    record_breadcrumb(CRUMB_INIT_DONE);
+}
+
+/// The boot-step names, in the order [`start_platform`] pushed them.
+///
+/// `cfg(test)` only: the firmware compiler never sees the static or the pushes.
+#[cfg(test)]
+static STEP_LOG: tlsr8266_hal::common::sync::CriticalSectionMutex<heapless::Vec<&'static str, 16>> =
+    tlsr8266_hal::common::sync::CriticalSectionMutex::new(heapless::Vec::new());
+
+/// Drain the recorded boot-step names, oldest first.
+#[cfg(test)]
+pub(crate) fn take_step_log() -> heapless::Vec<&'static str, 16> {
+    core::mem::take(&mut *STEP_LOG.lock())
+}
+
+/// Clear the recorded boot-step names.
+#[cfg(test)]
+pub(crate) fn reset_step_log() {
+    STEP_LOG.lock().clear();
+}
+
+/// Bring the radio, mesh and advertisement up in the fixed platform order, spawn
+/// the platform task set and enable interrupts.
+///
+/// Every order-sensitive platform and radio step runs here, so a product cannot
+/// skip one (in particular the boot sequence and the security switch). `power`
+/// is the product's only radio choice; `status` is the two status bytes the
+/// product reports to the mesh.
+pub fn start<P: Product + PlatformTaskSet>(
+    spawner: &Spawner,
+    power: RfPower,
+    status: [u8; MESH_NODE_ST_PAR_LEN],
+) {
+    start_platform::<P>(power, status);
+    spawn_platform_tasks::<P>(spawner);
+    enable_and_report();
 }
 
 /// Enable interrupts, record that the main loop was reached and announce the
@@ -224,15 +386,24 @@ async fn report_panic_info() {
 
 /// One platform slice of the product's main loop.
 ///
-/// Plain `fn`, not `async fn`: the slice awaits nothing, so a future author
-/// cannot quietly introduce a suspension point into a loop that runs next to the
-/// interrupt fan-out. The heartbeat is a load and a store, never `fetch_add`:
-/// TC32 has no 32-bit atomic read-modify-write. Drop counters are reported
-/// through the platform's one drop-delta helper (`drops::DropDelta`), and a UART
-/// error is cleared so a single failed transfer cannot latch forever. The
-/// factory-reset timing window is serviced here because only the platform owns
-/// the sequence. The product keeps the loop cadence and its own work.
-pub fn main_loop_iteration() {
+/// **Cadence: call this at least every 10 ms.** Plain `fn`, not `async fn`: the
+/// slice awaits nothing, so a future author cannot quietly introduce a
+/// suspension point into a loop that runs next to the interrupt fan-out. The
+/// heartbeat is a load and a store, never `fetch_add`: TC32 has no 32-bit atomic
+/// read-modify-write. Drop counters are reported through the platform's one
+/// drop-delta helper (`drops::DropDelta`), and a UART error is cleared so a
+/// single failed transfer cannot latch forever.
+///
+/// Three steps are timing-dependent and are why the cadence is fixed:
+///
+/// * [`rf_link_slave_proc`] drives the re-pair broadcast, one chunk every
+///   500 ms;
+/// * [`crate::mesh::repair::mesh_pair_proc_effect`] commits a due credential
+///   switch once its 500 ms window has elapsed;
+/// * the factory-reset sequence validates 3 s minimum power-on times.
+///
+/// The product keeps the loop cadence and its own work.
+pub fn main_loop_iteration<P: Product>() {
     let next = HEARTBEAT.load(Ordering::Relaxed).wrapping_add(1);
     HEARTBEAT.store(next, Ordering::Relaxed);
 
@@ -248,6 +419,15 @@ pub fn main_loop_iteration() {
     // services it here, so a sequence is validated (or aborted) while the device
     // stays powered on.
     crate::factory_reset::check_timing_step();
+
+    // Apply a credential switch whose delayed-effect window has expired. This
+    // used to live in the lamp's loop only, so a product that called just the
+    // platform slice never committed an over-mesh re-pair.
+    crate::mesh::repair::mesh_pair_proc_effect::<P>();
+
+    // Service the BLE slave link, which drives the pairing broadcast machine and
+    // its 500 ms chunk cadence.
+    rf_link_slave_proc::<PlatformRadio<P>>();
 }
 
 /// Service one `TMR0` interrupt: acknowledge the tick, deliver the expired
@@ -272,6 +452,63 @@ pub fn service_tmr0<P: Product>() {
     // platform owns the countdown and the completion funnel.
     if let Some(state) = crate::ota::on_1s_tick::<P>() {
         crate::ota::finish_and_reboot::<P>(state);
+    }
+}
+
+/// Forward the product-owned interrupt sources to the product.
+///
+/// The pending set is already masked to TMR1 and GPIO by [`IrqSources::product`].
+/// Nothing is pending outside that set, so a platform or radio source never
+/// reaches the product. Each pending product source is acknowledged first (the
+/// same acknowledge-then-handle order the TMR1 arm has always used), then
+/// `P::on_irq` runs exactly once with the combined set.
+///
+/// `#[inline(always)]`: like [`service_tmr0`], the ISR fan-out already carries
+/// the frame and must not pay another one for a grouping of calls.
+#[inline(always)]
+pub fn service_product_irq<P: Product>(sources: &IrqSources) {
+    let product = sources.product();
+    if !product.any() {
+        return;
+    }
+
+    if product.is_tmr1() {
+        tmr1_ack_irq();
+    }
+    if product.is_gpio() {
+        irq_ack_gpio();
+    }
+
+    P::on_irq(product);
+}
+
+/// Open the ISR timing window, when the RTT instrumentation is compiled in.
+///
+/// The `cfg` lives inside the platform so the [`crate::entry!`] expansion never tests a
+/// product feature: a product with no `rtt` feature cannot trip
+/// `unexpected_cfgs`.
+#[inline(always)]
+pub fn isr_timing_start() -> u32 {
+    #[cfg(all(target_os = "none", feature = "rtt"))]
+    {
+        tlsr8266_hal::runtime::executor::note_isr_start()
+    }
+    #[cfg(not(all(target_os = "none", feature = "rtt")))]
+    {
+        0
+    }
+}
+
+/// Close the ISR timing window opened by [`isr_timing_start`].
+#[inline(always)]
+pub fn isr_timing_end(start: u32) {
+    #[cfg(all(target_os = "none", feature = "rtt"))]
+    {
+        tlsr8266_hal::runtime::executor::note_isr_ticks(start);
+    }
+    #[cfg(not(all(target_os = "none", feature = "rtt")))]
+    {
+        let _ = start;
     }
 }
 

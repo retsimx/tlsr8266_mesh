@@ -8,6 +8,27 @@
 //! claimed twice. Nothing here is a capability token — a product names the unit
 //! it uses, and the text gate keeps its subsystems from calling the HAL drivers
 //! of a reserved one.
+//!
+//! # Interrupt-source ownership
+//!
+//! `reg_irq_src` (0x648) is the pending set and `reg_irq_mask` (0x640) is the
+//! enable set; a source is live only in both. Exactly two bits are
+//! product-owned, and they are the only ones [`crate::api::Product::on_irq`] can
+//! observe:
+//!
+//! | Bit | `FLD_IRQ` | Owner | Reaches |
+//! |---|---|---|---|
+//! | 0 | `TMR0_EN` | platform | embassy time base, 64-bit clock, OTA supervision |
+//! | 1 | `TMR1_EN` | **product** | `Product::on_irq` (acknowledged by the platform) |
+//! | 4 | `DMA_EN` | platform | radio/UART DMA |
+//! | 13 | `ZB_RT_EN` | radio | the BLE/RF interrupt dispatcher |
+//! | 18 | `GPIO_EN` | **product** | `Product::on_irq` (acknowledged by the platform) |
+//! | 20 | `SYSTEM_TIMER` | radio | the BLE state machine |
+//! | 21-23 | `GPIO_RISC0/1/2_EN` | not routed | no in-tree user; left masked |
+//!
+//! The GPIO pin interrupt is one shared source: a product claims the individual
+//! pins it drives with [`PeripheralId::Gpio`], and the free-pin rule below is
+//! what keeps a radio-critical pin out of a product's claim table.
 
 /// Who a hardware unit belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,6 +279,47 @@ mod tests {
         assert_eq!(gpio_pin(b'C', 0), 16);
         assert_eq!(gpio_pin(b'C', 2), 18);
         assert_eq!(gpio_pin(b'F', 1), 41);
+    }
+
+    /// Only TMR1 and a free GPIO pin are product interrupt sources; the platform
+    /// and radio interrupt sources are not product-available.
+    ///
+    /// `ZB_RT_EN` is a radio interrupt with no claimable peripheral of its own,
+    /// so the four units below are the whole product-free side of the table in
+    /// this module's docs.
+    #[test]
+    fn only_tmr1_and_a_free_gpio_pin_are_product_irq_sources() {
+        assert_eq!(
+            class_of(PeripheralId::Tmr1),
+            PeripheralClass::ProductAvailable,
+            "TMR1 is the product-owned timer"
+        );
+        assert_eq!(
+            class_of(PeripheralId::Gpio(gpio_pin(b'C', 0))),
+            PeripheralClass::ProductAvailable,
+            "a free pin may raise the product-owned GPIO interrupt"
+        );
+
+        for id in [
+            PeripheralId::Tmr0,
+            PeripheralId::SystemTimer,
+            PeripheralId::RfDma2,
+            PeripheralId::RfDma3,
+        ] {
+            assert_eq!(
+                class_of(id),
+                PeripheralClass::RadioReserved,
+                "{id:?} is a platform or radio interrupt source"
+            );
+        }
+
+        // The GPIO interrupt is shared, so a reserved pin stays out of the
+        // product view even though the source itself is product-owned.
+        assert_eq!(
+            class_of(PeripheralId::Gpio(gpio_pin(b'A', 0))),
+            PeripheralClass::RadioReserved,
+            "a radio-critical pin cannot be a product interrupt source"
+        );
     }
 
     /// A table of available, distinct units is valid.

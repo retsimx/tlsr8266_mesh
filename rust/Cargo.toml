@@ -61,4 +61,5 @@ default = ["rt"]
 # gates the module on `target_os = "none"`, so host builds compile none of it.
 rt = ["tlsr8266-hal/rt"]
 # If enabled, mirror log output into the `_TLSR_RTT` ring for a SWire-attached host.
-rtt = ["tlsr8266-hal/rtt", "tlsr8266-platform/rtt"]
+# The platform owns the HAL edge: it forwards this to `tlsr8266-hal/rtt`.
+rtt = ["tlsr8266-platform/rtt"]

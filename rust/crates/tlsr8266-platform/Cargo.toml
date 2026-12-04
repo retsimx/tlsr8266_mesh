@@ -20,5 +20,11 @@ static_cell = "2"
 # standalone, without relying on feature unification from the root package.
 portable-atomic = { version = "1", features = ["critical-section"] }
 
+[dev-dependencies]
+# `entry!` expands `define_platform_tasks!`, whose `#[embassy_executor::task]`
+# attributes are resolved in the crate that invokes the macro. An integration
+# test is its own crate, so it needs the macro path here as well.
+embassy-executor = "0.10"
+
 [features]
 rtt = ["tlsr8266-hal/rtt"]

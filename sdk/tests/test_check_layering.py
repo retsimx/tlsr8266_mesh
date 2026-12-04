@@ -404,8 +404,11 @@ class TestRealTrees(unittest.TestCase):
     def test_shipping_additional_rules_are_clean(self) -> None:
         # `app-pac` and `logging-macro` are live rules on the real tree, so they
         # are asserted directly here rather than only through the CLI summary
-        # (which cannot tell which rule was clean).
-        for path in ("app.rs", "irq.rs"):
+        # (which cannot tell which rule was clean).  F-21 (#150) deleted
+        # `rust/src/irq.rs`: the ISR layer is macro-generated in the platform
+        # crate and is audited by that crate root's own pass, so `app.rs` is the
+        # only live composition-root file this rule names.
+        for path in ("app.rs",):
             text = (SRC_ROOT / path).read_text(encoding="utf-8")
             self.assertIsNone(
                 check_layering._PAC_REF_RE.search(
@@ -1560,14 +1563,20 @@ class TestProductAuditSeparation(unittest.TestCase):
         )
         self.assertEqual(self._crate_audit("fixture-product", text), [])
 
-    def test_fixture_may_call_the_radio_crystal_helper(self) -> None:
-        # `light_check_tick_per_us` is radio-owned and every image carries it;
-        # only the lamp *product* is banned, not the word `light` anywhere.
-        text = _lines(
-            "use tlsr8266_radio::ble::connection::light_check_tick_per_us;",
-            "pub fn f() { light_check_tick_per_us(1); }",
+    def test_fixture_naming_a_lamp_helper_is_rejected(self) -> None:
+        # `light_check_tick_per_us` used to be a radio-owned helper every image
+        # carried, which is why a bare `light*` term was excluded here. F-21
+        # (#150) deleted it with the hand-written boot/loop, and no product may
+        # name a lamp helper now, so the whole `light_*` family is banned.
+        violations = self._crate_audit(
+            "fixture-product",
+            _lines("pub fn f() { light_check_tick_per_us(32); }"),
         )
-        self.assertEqual(self._crate_audit("fixture-product", text), [])
+        self.assertEqual({item.rule for item in violations}, {"fixture-purity"})
+        self.assertIn(
+            "light_check_tick_per_us",
+            " ".join(item.violation for item in violations),
+        )
 
     def test_shipping_product_root_naming_the_fixture_is_rejected(self) -> None:
         tmp = tempfile.TemporaryDirectory()

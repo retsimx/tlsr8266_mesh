@@ -57,8 +57,8 @@ pub const PAIR_VALID_FLAG: u8 = 0xFA;
 
 /// This product's own main-loop cadence: 10 ms.
 ///
-/// The lamp's cadence lives in the radio crate; a product that owns no
-/// transitions decides its own.
+/// Each product declares its cadence next to its boot code; the platform slice
+/// only requires that it is called at least every 10 ms.
 pub const LOOP_INTERVAL_US: u64 = 10_000;
 
 // --- Hardware claims ------------------------------------------------------

@@ -7,6 +7,8 @@ use tlsr8266_radio::{
 
 use crate::gatt::AttrBinding;
 
+pub use tlsr8266_hal::mcu::irq_i::ProductIrqSources;
+
 /// One product-facing send failure.
 ///
 /// A port either accepts the send or returns one of these; no port blocks.
@@ -291,6 +293,17 @@ pub trait Product: 'static {
     /// factory reset). Must be bounded and non-blocking; under masked interrupts
     /// only a busy-wait indication works. The default does nothing.
     fn on_event(_event: PlatformEvent) {}
+
+    /// Service the product-owned interrupt sources.
+    ///
+    /// Runs on the shared IRQ stack after the platform acknowledged each pending
+    /// product source; `sources` is the masked pending set (TMR1 and/or GPIO)
+    /// and never contains a platform or radio bit.
+    ///
+    /// Must be bounded and non-blocking: no flash work, no logging, no waiting.
+    /// Real work is latched here and deferred to a task or the main loop. The
+    /// default does nothing.
+    fn on_irq(_sources: ProductIrqSources) {}
 
     /// Run the final indication immediately before the platform reboots.
     ///

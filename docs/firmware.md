@@ -119,6 +119,34 @@ appliance and is never a release artifact. `sdk/check_layering.py` enforces that
 (`non-shipping fixtures`), including that its image stem never reaches the
 default/`check` surface or a CI artifact upload.
 
+A product's composition root is correspondingly small. The crate root is one
+`tlsr8266_platform::entry!(product = P, main = app::main_task)` call — that is
+the whole ABI surface (`main_entrypoint`, `irq_handler`, the internal fan-out,
+the panic handler and the platform task wrappers). `main_task` then calls
+`runtime::platform_init(identity, mesh)`, does the product's own hardware init,
+calls `runtime::start::<P>(&spawner, power, status)`, and loops on one platform
+slice per tick:
+
+```rust
+tlsr8266_platform::runtime::platform_init(FIRMWARE_IDENTITY, MESH_DEFAULTS);
+let mut flash_store = light_hw_init();            // the product's hardware
+tlsr8266_platform::runtime::start::<LightProduct>(
+    &spawner,
+    RfPower::Power8dBm,
+    crate::light::status_par(),
+);
+loop {
+    Timer::after(Duration::from_micros(LOOP_INTERVAL_US)).await;
+    tlsr8266_platform::runtime::main_loop_iteration::<LightProduct>();
+    // the product's own work
+}
+```
+
+Two platform calls around the product's own hardware init, one platform loop
+call. Everything order-sensitive — the identity install, the OTA staging check,
+the radio driver, pairing, the address table, security, the task set and the
+interrupt enable — runs inside `start`, so no product can reorder or skip it.
+
 ### Protocol module ownership
 
 `mesh-protocol` is partitioned by *owner*, not by convenience, so a layer
@@ -208,8 +236,10 @@ last project-owned function-pointer hook (`light::set_status_update_hook` and it
 `STATUS_UPDATE_HOOK` static): the lamp now calls
 `tlsr8266_platform::mesh::node::update_local_status` directly, and the
 `hook-field` rule rejects a stored `fn(...)` type in the radio, the platform or
-the firmware's `{app,irq,light,product}` modules. A `fn(&Spawner)` *parameter*
-(`runtime::boot`) and `impl Fn` bounds remain legal.
+the firmware's product modules. A `fn(&Spawner)` *parameter*
+(`runtime::boot`) and `impl Fn` bounds remain legal. The interrupt entry points
+are not seams at all: `entry!` emits them, and the product's only interrupt hook
+is `Product::on_irq` for TMR1 and the GPIO pin interrupt.
 
 The boot-time configuration injection is
 `tlsr8266_platform::install_config(identity, mesh)`: it derives the radio's

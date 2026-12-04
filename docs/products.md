@@ -3,9 +3,9 @@
 The firmware is a platform plus a product. `tlsr8266-platform` owns everything
 that is not specific to an appliance — the mesh runtime, the GATT profile, OTA,
 the UART bridge, pairing, the boot order, the flash map and the diagnostics —
-and a *product* supplies the rest: an identity, its mesh defaults, an OTA
-boot configuration, the `Product` behaviour and the ABI entry points the final
-TC32 image needs.
+and a *product* supplies the rest: an identity, its mesh defaults, its `Product`
+behaviour and its own hardware init and loop work. The ABI entry points the final
+TC32 image needs are one `entry!` call, not product code.
 
 There are two products in this repository:
 
@@ -32,6 +32,7 @@ contract-guaranteed default:
 | `on_gatt_read` | default: `ReadNotPermitted` | reads of the product's own attributes |
 | `on_gatt_write` | default: `WriteNotPermitted` | writes of the product's own attributes |
 | `on_event` | default: does nothing | platform lifecycle notifications |
+| `on_irq` | default: does nothing | the product-owned interrupt sources (TMR1 and the GPIO pin interrupt), already acknowledged by the platform |
 | `on_pre_reboot` | default: does nothing | the final indication before a reboot |
 
 The product's slice of the GATT table is the other half of `PROFILE`'s contract.
@@ -62,10 +63,12 @@ own execution context: `on_mesh` runs in the Embassy `mesh_rx` task (thread
 mode, not an interrupt); `on_uart` runs in the Embassy `uart_rx` task;
 `on_gatt_read` and `on_gatt_write` run in the RF RX interrupt; `on_event` runs in
 the context that raised the event, which can be an interrupt or masked
-interrupts immediately before a reboot; and `on_pre_reboot` runs in the TMR0 or
-SYSTEM_TIMER interrupt immediately before the platform latches the reset. Shared
-state therefore needs interior mutability or a critical section, and no method
-may block: under masked interrupts only a busy-wait indication works.
+interrupts immediately before a reboot; `on_irq` runs on the shared IRQ stack
+with its pending sources already acknowledged, so it must latch and defer; and
+`on_pre_reboot` runs in the TMR0 or SYSTEM_TIMER interrupt immediately before the
+platform latches the reset. Shared state therefore needs interior mutability or
+a critical section, and no method may block: under masked interrupts only a
+busy-wait indication works.
 
 The platform never names a product. It reaches one through the `P: Product`
 bound on its generic entry points, and two zero-sized adapters turn the product
@@ -88,15 +91,16 @@ impl Product for SwitchProduct {
     }
 }
 
-pub type SwitchPlatformRadio = tlsr8266_platform::coex::PlatformRadio<SwitchProduct>;
-
-tlsr8266_platform::define_platform_tasks!(switch_platform_tasks, SwitchProduct);
+// The product crate root: the ABI entry points, the interrupt fan-out and the
+// platform task wrappers, all stamped for this concrete product.
+tlsr8266_platform::entry!(product = SwitchProduct, main = app::main_task);
 ```
 
-`define_platform_tasks!` stamps the platform's mesh and UART task wrappers for
-the concrete product and implements `runtime::PlatformTaskSet`, so
-`runtime::spawn_platform_tasks::<P>()` can start them without the platform ever
-constructing a product task type.
+`entry!` expands `define_platform_tasks!` for the concrete product, which
+implements `runtime::PlatformTaskSet` so `runtime::spawn_platform_tasks::<P>()`
+can start the mesh and UART tasks without the platform ever constructing a
+product task type. The product does not name `coex::PlatformRadio<P>` itself:
+the expansion supplies it (`rust/crates/tlsr8266-platform/src/entry.rs`).
 
 A product publishes its node status through the platform's node table, not
 through the trait: `tlsr8266_platform::mesh::node::update_local_status` takes the
@@ -104,28 +108,47 @@ two status bytes as `[u8; 2]`. It is callable from any context, marks the
 local record online and dirty, and, when host observations are enabled, emits one
 node-change observation. The platform
 carries the two bytes verbatim into the BLE node report and the host observation
-frames; the UART host sees `par[0] != 0` as this node's on/off bit. Both products
-publish from their own code, and for both the publication is on a state change:
-the lamp publishes whenever its state changes, while the fixture's mesh toggle
-and its GATT write only latch the new state and raise `REPORT_DUE`. The
-fixture's main loop then calls `report_if_due()` once after
-`main_loop_iteration`, which clears the latch and publishes, so two changes in
-one 10 ms loop coalesce into a single report of the latest state (and the loop
-seeds the record once after the boot sequence).
+frames; the UART host sees `par[0] != 0` as this node's on/off bit. `start`
+publishes the initial status for every product: one node-record write inside the
+boot steps (the lamp's flash-store restore can publish once before it, so a lamp
+boot emits two such frames). After that the lamp republishes with
+`device_status_update` on a change. The fixture's mesh toggle and its GATT write
+only latch the new state and raise `REPORT_DUE`, and its main loop calls
+`report_if_due()` once after `main_loop_iteration`: the latch is cleared and one
+`publish()` writes the record, so two changes in one 10 ms loop coalesce into a
+single report of the latest state. That record write also queues the platform's
+`NodeStatus` observation; the fixture's own outbound frames — the UART `0x81`
+state report, the GATT notification and the mesh `0x3e` broadcast — are separate
+and live in `announce()`. The loop's `publish()` writes the record and then
+announces, while the boot calls `announce()` alone because `start` already wrote
+the record.
 
 ## What a product has to own
 
 ### ABI entry points
 
 These cannot live in a library. The reset vector, the interrupt controller and
-rustc's language-item rules all resolve them in the final artifact.
+rustc's language-item rules all resolve them in the final artifact, so
+`tlsr8266_platform::entry!` expands them in the product crate:
 
-| Item | Where the body lives | What the product writes |
+```rust
+tlsr8266_platform::entry!(product = SwitchProduct, main = crate::app::main_task);
+```
+
+| Item | Where the body lives | What the expansion writes |
 |---|---|---|
-| `#[panic_handler]` | `tlsr8266_platform::panic::panic_impl` | a handler that forwards to it |
-| `main_entrypoint` | `tlsr8266_platform::runtime::boot` | a `#[no_mangle] extern "C" fn` that passes the product's `OtaBootConfig` and its `spawn_main` |
-| `irq_handler` | the HAL, radio and platform owners of each source | a `#[no_mangle] #[link_section = ".ram_code"] extern "C" fn` that fans out to them |
+| `#[panic_handler]` | `tlsr8266_platform::panic::panic_impl` | `__tlsr8266_panic` forwarding to it (gated on `target_os = "none"`) |
+| `main_entrypoint` | `tlsr8266_platform::runtime::boot` | `#[no_mangle] extern "C" fn` that passes a private `spawn_main` |
+| `irq_handler` | the HAL, radio and platform owners of each source | `#[no_mangle] #[link_section = ".ram_code"] extern "C" fn` that brackets the RF path and calls the fan-out |
 | `tlsr8266_handle_system_interrupts` | the same fan-out | `#[export_name]` on the out-of-line helper, because `sdk/stack_analysis.py` resolves the IRQ root through that name |
+
+The symbol names are contracts, not style choices: `irq_handler` is called
+by the TC32 reset vector, `main_entrypoint` is the vector's boot branch,
+`tlsr8266_handle_system_interrupts` is in `OPT_PRESERVE_ROOTS` and the stack
+gate's strict indirect allowlist, and the out-of-line `handle_system_timer_irq`
+shim is the symbol the gate attributes the BLE state machine's frame to. They are
+defined once, in `rust/crates/tlsr8266-platform/src/entry.rs`, so a product
+cannot get them wrong.
 
 A product does not own the reset vector, the pre-cache stub or the IRQ frame:
 `tlsr8266_hal::rt` emits those, and the product's `Cargo.toml` turns the `rt`
@@ -147,7 +170,6 @@ rest. `install_config(identity, mesh)` takes exactly two inputs:
 | `model`, clamped to 12 bytes | `config::FirmwareIdentity` | DIS Model Number (0x2A24) |
 | `name`, clamped to 19 bytes | `config::FirmwareIdentity` | GAP Device Name (0x2A00) |
 | mesh name, password, password-encode key, LTK, out-of-mesh name, pairing flag | `config::MeshDefaults` | `install_config`, the pairing state machine and credential persistence |
-| ready-flag address/value, staging address, header offset, image ceiling, sector size | `tlsr8266_platform::ota::OtaBootConfig` | `runtime::boot`'s OTA recovery |
 | peripheral claims | `config::PeripheralClaim` slice | `claims_are_valid` at compile time, and the `reserved-peripheral` rule |
 
 `MeshDefaults` replaces `RadioConfig` as the home of the mesh credentials. The
@@ -157,10 +179,13 @@ builds both identity-derived payloads — the advertisement's manufacturer data
 and the scan response — from the identity, the MAC and the device address; see
 [`ble_hardware_reference.md` §8.2](ble_hardware_reference.md#82-advertising-data-construction).
 
-`OtaBootConfig` is a by-value `const`, never a `static`: the boot copy erases
-`.rodata`, so the configuration has to be materialised as immediates before the
-erase. Flash addresses are not product configuration — the one source is
-`tlsr8266_platform::config::FLASH_MAP`.
+The OTA boot configuration is **not** a product input.
+`tlsr8266_platform::ota::BOOT_CONFIG` is a platform `const` built from the flash
+layout, and `runtime::boot` passes it to the boot copier by value; the product
+cannot supply or change it. It is a `const`, never a `static`: the boot copy
+erases `.rodata`, so the configuration has to be materialised as immediates
+before the erase. Flash addresses are not product configuration — the one source
+is `tlsr8266_platform::config::FLASH_MAP`.
 
 ### The `Product` implementation
 
@@ -215,15 +240,19 @@ and one byte of state.
    to read.
 2. **Declare the member** in `rust/Cargo.toml` (`members`), keeping the root
    package first.
-3. **Write the crate root**: the three ABI entry points above, plus
-   `mod app`, `mod config`, `mod irq`, `mod ota`, `mod product` — the same shape
-   as `rust/src/` and `rust/crates/fixture-product/src/`.
-4. **Write `app.rs`** in the platform's normative boot order:
-   `runtime::platform_init()` → `install_config(...)` → `rf_drv_init(...)` →
-   the product's `user_init` → `spawn_platform_tasks::<P>()` → the product's own
-   boot tasks → `runtime::enable_and_report()`, then the main loop. Do not
-   reorder the first three: the first advertisement must already carry the
-   product's identity.
+3. **Write the crate root**: one `tlsr8266_platform::entry!(product = P, main =
+   app::main_task)` call, plus `mod app`, `mod config`, `mod product` — the same
+   shape as `rust/src/` and `rust/crates/fixture-product/src/`. There is no
+   `mod irq` and no `mod ota`: the interrupt glue and the boot configuration are
+   platform code.
+4. **Write `app.rs`** in the platform's normative boot order: the product's
+   `#[embassy_executor::task] main_task` calls
+   `runtime::platform_init(identity, mesh)`, then does its own hardware init and
+   prints its banner, then calls
+   `runtime::start::<P>(&spawner, power, status)`, then runs its own boot tasks
+   and a loop of `Timer::after(...)` + `runtime::main_loop_iteration::<P>()` +
+   its own work. Do not add boot steps around those two calls: the identity
+   install, the radio, mesh, security and task order all live inside `start`.
 5. **Teach the gates about the crate** in `sdk/check_layering.py`:
    `DEFAULT_CRATE_ROOTS` (so the universal rules audit it), `CARGO_DAG` (its
    workspace and external edges), and either
@@ -319,18 +348,27 @@ appliance.
 
 | It has | It does not have |
 |---|---|
-| its own `Product` impl, entry points, identity, `MeshDefaults` and `OtaBootConfig` | PWM channels, light transitions or any lamp behaviour |
+| its own `Product` impl, one `entry!` call, identity and `MeshDefaults` | PWM channels, light transitions or any lamp behaviour |
 | two mesh opcodes: `0x3c` query and `0x3d` toggle, answered with `0x3e` plus one byte of state | a product GATT profile larger than its one four-row service |
 | a four-row product GATT service at handles 29–32 (`GattId = FixtureAttr`): a 16-byte service UUID, a read/write state characteristic (`0x1a`), its CCCD descriptor and a state notification when the central has subscribed | indications, or notifications longer than 20 bytes |
 | two UART opcodes: `0x80` read-state, answered with one byte of switch state, and `0x81` state reports sent to the host; a platform-built vendor advertisement carrying its own MAC prefix and `product_uuid` | a hand-written advertisement payload — the platform builds both payloads from the identity, the MAC and the device address |
-| a status publish through `update_local_status`, on every state change and once after the boot sequence | a release path, a CI artifact or a default `make` target |
+| a status publish through `update_local_status` on every state change, and its own `announce` frames once at boot after `start` wrote the record | a release path, a CI artifact or a default `make` target |
 | its own vendor id `0x02A5`, identity strings, mesh credentials, `BUILD_VERSION` file, image ceiling, a 10 ms loop cadence and one peripheral claim (TMR1, proved by `claims_are_valid`) | support as a shipped product |
 
-Both products call `advertising::publish()` after the boot sequence, so the
-fixture's manufacturer data carries its own MAC prefix and its scan response
-`product_uuid` is `0x0001` — not the MAC `0` and `0x1234` the radio statics used
-to serve. A MAC that has not loaded yet reads as `0`, and nothing is transmitted
-before interrupts are enabled.
+The fixture's loop calls `main_loop_iteration::<FixtureProduct>()`, so it now
+commits a due over-mesh re-pair exactly as the lamp does — that step is in the
+platform slice, not in the lamp's loop. Its `rtt` feature forwards to
+`tlsr8266-platform/rtt`, the same way the lamp's does, and its `on_irq` is the
+default no-op: it owns TMR1 only as a peripheral claim, with no handler behind
+it.
+
+Both products get their advertisement from the platform: `start` calls
+`advertising::publish()` as step 8, after the radio link is initialised and the
+factory-reset sequence has returned, and before the initial status publish. The
+fixture's manufacturer data therefore carries its own MAC prefix and its scan
+response `product_uuid` is `0x0001` — not the MAC `0` and `0x1234` the radio
+statics used to serve. A MAC that has not loaded yet reads as `0`, and nothing is
+transmitted before interrupts are enabled.
 
 The state characteristic and the mesh toggle share one latch: `set_state` stores
 the state and raises `REPORT_DUE`, and a one-byte `0`/`1` write to `State` does

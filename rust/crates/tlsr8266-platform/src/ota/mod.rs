@@ -45,7 +45,7 @@ pub mod mesh;
 pub mod storage;
 pub mod uart;
 
-pub use boot::{handle_ota_update, ota_boot_copy, OtaBootConfig};
+pub use boot::{handle_ota_update, ota_boot_copy, OtaBootConfig, BOOT_CONFIG};
 pub use engine::{
     finish_and_reboot, is_gatt_ota_in_progress, is_mesh_ota_blocked, is_timeout_expired,
     on_1s_tick, on_link_disconnected, process_chunk, ChunkOutcome, OtaChunk, OtaFrameError,

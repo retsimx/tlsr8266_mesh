@@ -6,6 +6,7 @@ pub mod api;
 pub mod coex;
 pub mod config;
 pub mod diagnostics;
+pub mod entry;
 pub mod factory_reset;
 pub mod flash;
 pub mod gatt;
@@ -18,6 +19,10 @@ pub mod runtime;
 pub mod tasks;
 pub mod uart;
 pub mod window;
+
+/// The flat re-export surface [`crate::entry!`] expands through.
+#[doc(hidden)]
+pub use entry::__entry;
 
 #[cfg(test)]
 mod test_product;

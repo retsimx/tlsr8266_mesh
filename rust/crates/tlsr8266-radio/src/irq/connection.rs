@@ -26,9 +26,18 @@ use crate::mesh_ll::packet_processing::{is_add_packet_buf_ready, rf_link_add_tx_
 use crate::rf::drv_8266::*;
 use crate::rf::drv_8266::{CURRENT_RF_STATE, PKT_INIT};
 use crate::types::{BlePeripheralLinkState, RfOperationState};
+use core::sync::atomic::AtomicU32;
 use tlsr8266_hal::common::sync::SimplifyLS;
-use tlsr8266_hal::mcu::clock::{sleep_us, CLOCK_SYS_CLOCK_1US};
+use tlsr8266_hal::mcu::clock::{clock_time_exceed, sleep_us, CLOCK_SYS_CLOCK_1US};
 use tlsr8266_pac::*;
+
+/// Tick at which `terminate_link` armed the local post-termination deadline, or
+/// `0` when disarmed. Checked where the supervision timeout is.
+pub(crate) static BLE_TERMINATE_ARMED_TICK: AtomicU32 = AtomicU32::new(0);
+
+/// How long after `LL_TERMINATE_IND` the link is treated as lost even if the
+/// central keeps sending connection events.
+pub(crate) const TERMINATE_GRACE_US: u32 = 1_000_000;
 
 /// Handles BLE connection parameter and timing updates for the slave device.
 ///
@@ -144,6 +153,10 @@ pub fn cleanup_ble_disconnection<C: RadioCoexistence>() {
     // Clear connection and pairing state flags
     BLE_PERIPHERAL_CONNECTION_ACTIVE.set(false);
 
+    // A new central may connect within the grace second, so the deadline is
+    // disarmed unconditionally: a stale one would drop that new link.
+    BLE_TERMINATE_ARMED_TICK.set(0);
+
     // Handle security-specific cleanup. The platform's connection reset also
     // disables node reporting and stops any status read it owns.
     if C::security_enabled() {
@@ -195,14 +208,16 @@ fn initialize_connection_hardware() {
     }
 }
 
-/// Checks for BLE connection supervision timeout according to BLE specification.
+/// Checks whether the BLE link must be treated as lost.
 ///
-/// Per BLE Core Spec, if no communication occurs within the supervision timeout,
-/// the connection must be considered lost and terminated. This function handles
-/// the timeout detection and appropriate cleanup.
+/// Two conditions end the link: the negotiated supervision timeout expired (no
+/// packet within `BLE_PERIPHERAL_CONNECTION_TIMEOUT_US`), or the local
+/// one-second deadline that `terminate_link` arms after `LL_TERMINATE_IND`
+/// passed. The second exists because a central that keeps transmitting would
+/// otherwise keep `SLAVE_CONNECTED_TICK` fresh forever.
 ///
 /// ## Returns
-/// - `true` if the connection timed out: cleanup already ran and the link-layer
+/// - `true` if the connection is lost: cleanup already ran and the link-layer
 ///   disconnect event was handed to the coexistence implementation, which owns
 ///   whether that means an OTA error reboot
 /// - `false` if the connection is still valid
@@ -210,9 +225,12 @@ fn check_connection_supervision_timeout<C: RadioCoexistence>() -> bool {
     // Check for BLE connection supervision timeout
     // Per BLE specification, if no communication occurs within the supervision timeout,
     // the connection must be considered lost and terminated
-    if BLE_PERIPHERAL_CONNECTION_TIMEOUT_US.get() * CLOCK_SYS_CLOCK_1US
-        < read_reg_system_tick() - SLAVE_CONNECTED_TICK.get()
-    {
+    let supervisor_expired = BLE_PERIPHERAL_CONNECTION_TIMEOUT_US.get() * CLOCK_SYS_CLOCK_1US
+        < read_reg_system_tick() - SLAVE_CONNECTED_TICK.get();
+    let armed = BLE_TERMINATE_ARMED_TICK.get();
+    let terminated = armed != 0 && clock_time_exceed(armed, TERMINATE_GRACE_US);
+
+    if supervisor_expired || terminated {
         // Connection has timed out - handle cleanup first
         cleanup_ble_disconnection::<C>();
 
@@ -490,6 +508,9 @@ mod tests {
 
         // Connection / cleanup state owned by this module and its neighbours.
         BLE_PERIPHERAL_CONNECTION_ACTIVE.set(false);
+        BLE_TERMINATE_ARMED_TICK.set(0);
+        crate::facade::TERMINATE_ENQUEUE_CS_DEPTH.set(0);
+        crate::facade::TERMINATE_ARM_CS_DEPTH.set(0);
         BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Disconnected);
         BRIDGE_SEQUENCE_NUMBER.set(0);
         BRIDGE_COMMAND_TIMESTAMP.set(0);
@@ -1697,6 +1718,98 @@ mod tests {
             *CURRENT_RF_STATE.lock(),
             RfOperationState::Advertising,
             "cleanup must retarget the RF state at advertisement"
+        );
+    }
+
+    /// A terminate deadline armed by `terminate_link` ends the link even while
+    /// the central keeps sending connection events, which keep
+    /// `SLAVE_CONNECTED_TICK` fresh: not at +0.9 s, but at +1.1 s, with the
+    /// usual cleanup.
+    #[test]
+    fn test_terminate_deadline_ends_the_link_while_packets_keep_arriving() {
+        reset_global_state();
+
+        let terminated_at = 0x1000_0000u32;
+        fake_clock::set_ticks(u64::from(terminated_at));
+        // A four-second negotiated timeout: only the local deadline can fire.
+        BLE_PERIPHERAL_CONNECTION_TIMEOUT_US.set(4_000_000);
+        BLE_TERMINATE_ARMED_TICK.set(terminated_at);
+        SLAVE_CONNECTED_TICK.set(terminated_at);
+
+        // 0.9 s later, a packet has just refreshed the supervision tick.
+        let at_0_9 = terminated_at + 900_000 * CLOCK_SYS_CLOCK_1US;
+        fake_clock::set_ticks(u64::from(at_0_9));
+        SLAVE_CONNECTED_TICK.set(at_0_9);
+        assert!(
+            !check_connection_supervision_timeout::<crate::coex::TestRadioCoexistence>(),
+            "the one-second grace must not have expired at 0.9 s"
+        );
+        assert_eq!(
+            *CURRENT_RF_STATE.lock(),
+            RfOperationState::Receiving,
+            "no cleanup may run inside the grace second"
+        );
+
+        // 1.1 s later, another packet has refreshed it again.
+        let at_1_1 = terminated_at + 1_100_000 * CLOCK_SYS_CLOCK_1US;
+        fake_clock::set_ticks(u64::from(at_1_1));
+        SLAVE_CONNECTED_TICK.set(at_1_1);
+        assert!(
+            check_connection_supervision_timeout::<crate::coex::TestRadioCoexistence>(),
+            "the armed deadline must end the link even with fresh packets"
+        );
+        assert_eq!(
+            crate::coex::TestRadioCoexistence::link_disconnects(),
+            1,
+            "the loss must be reported exactly once"
+        );
+        assert_eq!(
+            *CURRENT_RF_STATE.lock(),
+            RfOperationState::Advertising,
+            "cleanup must retarget the RF state at advertisement"
+        );
+        assert_eq!(
+            BLE_TERMINATE_ARMED_TICK.get(),
+            0,
+            "cleanup must disarm the deadline"
+        );
+    }
+
+    /// Cleanup disarms the deadline unconditionally, so a central that connects
+    /// inside the old grace second is not dropped by a stale arm.
+    #[test]
+    fn test_cleanup_disarms_the_terminate_deadline_for_the_next_connection() {
+        reset_global_state();
+
+        let terminated_at = 0x1000_0000u32;
+        fake_clock::set_ticks(u64::from(terminated_at));
+        BLE_PERIPHERAL_CONNECTION_TIMEOUT_US.set(4_000_000);
+        BLE_TERMINATE_ARMED_TICK.set(terminated_at);
+
+        cleanup_ble_disconnection::<crate::coex::TestRadioCoexistence>();
+        assert_eq!(
+            BLE_TERMINATE_ARMED_TICK.get(),
+            0,
+            "cleanup must disarm the post-termination deadline"
+        );
+
+        // A new central connects one second after the termination.
+        let connected_at = terminated_at + CLOCK_SYS_CLOCK_1US * 1_000_000;
+        fake_clock::set_ticks(u64::from(connected_at));
+        SLAVE_CONNECTED_TICK.set(connected_at);
+
+        // One second of the new link: the old deadline would fire here.
+        let check_at = connected_at + CLOCK_SYS_CLOCK_1US * 1_000_000;
+        fake_clock::set_ticks(u64::from(check_at));
+        SLAVE_CONNECTED_TICK.set(check_at);
+        assert!(
+            !check_connection_supervision_timeout::<crate::coex::TestRadioCoexistence>(),
+            "the new link must not be dropped by the old deadline"
+        );
+        assert_eq!(
+            crate::coex::TestRadioCoexistence::link_disconnects(),
+            0,
+            "the new link is still connected"
         );
     }
 

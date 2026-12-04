@@ -24,11 +24,14 @@ use crate::ble::connection::{
 };
 pub use crate::ble::flash_config::access_code;
 use crate::coex::RadioCoexistence;
+use crate::irq::connection::BLE_TERMINATE_ARMED_TICK;
 use crate::mesh_ll::adv::{set_advertisement_manufacturer_data, set_advertisement_mesh_name};
 use crate::mesh_ll::packet_processing::{is_add_packet_buf_ready, rf_link_add_tx_packet};
 use crate::rf::drv_8266::{FLASH_CONFIGURATION_INDEX, PKT_TERMINATE};
+#[cfg(test)]
+use core::sync::atomic::AtomicU8;
 use tlsr8266_hal::common::sync::SimplifyLS;
-use tlsr8266_hal::mcu::clock::{clock_time_exceed, CLOCK_SYS_CLOCK_1US};
+use tlsr8266_hal::mcu::clock::{clock_time, CLOCK_SYS_CLOCK_1US};
 
 /// Types the facade signatures carry, re-exported so callers need no deeper
 /// import path.
@@ -92,6 +95,13 @@ pub fn is_ble_connected() -> bool {
     BLE_PERIPHERAL_CONNECTION_ACTIVE.get()
 }
 
+/// The tick at which the current BLE connection was established, or `0` when
+/// no connect has been recorded (no link, or already consumed by a
+/// termination).
+pub fn link_connect_tick() -> u32 {
+    BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.get()
+}
+
 /// The mesh listen interval in system-clock ticks.
 ///
 /// The connected-bridge online-status cadence is derived from it: the platform
@@ -118,27 +128,65 @@ pub fn link_interval_ms() -> u8 {
     (SLAVE_LINK_INTERVAL.get() / (CLOCK_SYS_CLOCK_1US * 1000)) as u8
 }
 
-/// Enforce the "log in within `auth_time_s` of the first connection" rule.
+/// `cs_depth()` captured immediately before `terminate_link` enqueues
+/// `LL_TERMINATE_IND`. Host builds only: it lets the facade test prove the
+/// check-and-enqueue runs with interrupts masked.
+#[cfg(test)]
+pub(crate) static TERMINATE_ENQUEUE_CS_DEPTH: AtomicU8 = AtomicU8::new(0);
+
+/// `cs_depth()` captured at the post-termination deadline arm inside
+/// `terminate_link`. Host builds only.
+#[cfg(test)]
+pub(crate) static TERMINATE_ARM_CS_DEPTH: AtomicU8 = AtomicU8::new(0);
+
+/// Terminate the connected central, then treat the link as lost after a local
+/// one-second grace even if the central keeps transmitting.
 ///
-/// Clears the first-connection timestamp once the window has expired while
-/// security is on and the host has not logged in; the connection itself is kept.
-pub fn check_auth_timeout<C: RadioCoexistence>(auth_time_s: u32) {
-    if C::security_enabled()
-        && !C::session_authenticated()
-        && BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.get() != 0
-        && clock_time_exceed(
-            BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.get(),
-            auth_time_s * 1000 * 1000,
-        )
-    {
+/// Queues `LL_TERMINATE_IND` through [`try_send_terminate_packet`]; only when
+/// that returns `true` does it clear the connect tick (so the platform's login
+/// rule fires once) and arm the post-termination deadline. Returns `false`,
+/// changing nothing, when the TX FIFO has no room — the caller retries on its
+/// next pass — and also when no central is connected: the check and the enqueue
+/// share one critical section, so the link cannot be cleared between them.
+///
+/// The check-and-enqueue runs inside one `critical_section::with`: the RF and
+/// SYSTEM_TIMER interrupts also enqueue TX packets, and `rf_link_add_tx_packet`
+/// read-modify-writes the DMA write pointer. The section copies one 48-byte
+/// packet, encrypts nothing (the LL control PDU is not channel 4 / `0x1b`), and
+/// touches no flash.
+pub fn terminate_link<C: RadioCoexistence>() -> bool {
+    critical_section::with(|_| {
+        if !BLE_PERIPHERAL_CONNECTION_ACTIVE.get() {
+            return false;
+        }
+
+        #[cfg(test)]
+        TERMINATE_ENQUEUE_CS_DEPTH.set(tlsr8266_hal::common::sync::cs_depth());
+
+        if !try_send_terminate_packet::<C>() {
+            return false;
+        }
+
         BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(0);
-    }
+
+        // `0` is the deadline's "disarmed" sentinel, so an arm at tick 0 stores
+        // 1 to stay armed. That one tick then reads as a long elapsed time
+        // (`now.wrapping_sub(1)` is near `u32::MAX`), so at that instant the
+        // link is dropped on the next supervision check instead of after the
+        // full grace — the safe direction.
+        BLE_TERMINATE_ARMED_TICK.set(clock_time().max(1));
+
+        #[cfg(test)]
+        TERMINATE_ARM_CS_DEPTH.set(tlsr8266_hal::common::sync::cs_depth());
+
+        true
+    })
 }
 
 /// Queue the connection-termination packet.
 ///
 /// `true` only when the packet was actually queued, so a full buffer neither
-/// arms a countdown nor reboots.
+/// arms the post-termination deadline nor reboots.
 pub fn try_send_terminate_packet<C: RadioCoexistence>() -> bool {
     if !is_add_packet_buf_ready() {
         return false;
@@ -168,6 +216,7 @@ pub fn reset_radio_state_for_test() {
     FLASH_CONFIGURATION_INDEX.set(0);
     BLE_PERIPHERAL_CONNECTION_ACTIVE.set(false);
     BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(0);
+    BLE_TERMINATE_ARMED_TICK.set(0);
     #[cfg(test)]
     {
         // The platform owns the real security state; radio tests drive the
@@ -177,6 +226,8 @@ pub fn reset_radio_state_for_test() {
         crate::coex::STUB_LOGGED_IN.store(false, Relaxed);
         crate::coex::STUB_SECURITY_ON.store(false, Relaxed);
         crate::coex::STUB_PAIRING_UNSETTLED.store(false, Relaxed);
+        TERMINATE_ENQUEUE_CS_DEPTH.set(0);
+        TERMINATE_ARM_CS_DEPTH.set(0);
     }
 }
 
@@ -191,23 +242,46 @@ pub fn set_ble_connected(connected: bool) {
     BLE_PERIPHERAL_CONNECTION_ACTIVE.set(connected);
 }
 
+/// Inject the connect tick for host tests and the firmware's own test reset.
 #[cfg(not(target_os = "none"))]
-pub fn set_first_connection_timestamp(timestamp: u32) {
-    BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(timestamp);
-}
-
-/// The tick at which the current BLE connection was first seen, or `0` when the
-/// auth window has already been closed. Host tests assert the timeout rule
-/// through this read rather than the static.
-#[cfg(not(target_os = "none"))]
-pub fn first_connection_timestamp() -> u32 {
-    BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.get()
+pub fn set_link_connect_tick(tick: u32) {
+    BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(tick);
 }
 
 #[cfg(test)]
 #[coverage(off)]
 mod tests {
     use super::*;
+    use tlsr8266_hal::mcu::clock::fake_clock;
+    use tlsr8266_pac::fake_mmio::FakeMmio;
+    use tlsr8266_pac::REG_BASE_ADDR;
+
+    /// Datasheet offsets of the DMA TX ring registers the enqueue drives.
+    const REG_DMA_TX_RPTR: u32 = 0x52a;
+    const REG_DMA_TX_WPTR: u32 = 0x52b;
+    const REG_DMA_TX_FIFO: u32 = 0x52c;
+
+    /// Number of `write_reg_dma_tx_fifo` registrations: the direct evidence
+    /// that `rf_link_add_tx_packet` queued a packet for the DMA engine.
+    fn dma_tx_fifo_writes() -> usize {
+        FakeMmio::writes()
+            .iter()
+            .filter(|w| w.addr == (REG_DMA_TX_FIFO | REG_BASE_ADDR))
+            .count()
+    }
+
+    /// Start from a connected link whose connect tick is `tick`, with every
+    /// process-wide fake and stub reset (the suite runs `--test-threads=1`).
+    fn reset_terminate_state(tick: u32) {
+        FakeMmio::reset();
+        fake_clock::reset();
+        crate::coex::TestRadioCoexistence::reset();
+        set_ble_connected(true);
+        set_link_connect_tick(tick);
+        BLE_TERMINATE_ARMED_TICK.set(0);
+        TERMINATE_ENQUEUE_CS_DEPTH.set(0);
+        TERMINATE_ARM_CS_DEPTH.set(0);
+    }
 
     /// The storage layer keeps "no pairing record" as `-1`; the facade owns the
     /// mapping to `None`, so it needs a test of its own.
@@ -225,29 +299,134 @@ mod tests {
         set_flash_config_index(0);
     }
 
-    /// The auth window closes only for an encrypted link that never logged in.
+    /// A successful termination queues one packet, consumes the connect tick
+    /// and arms the local deadline, all inside the facade's critical section.
     #[test]
-    fn check_auth_timeout_closes_the_window_only_for_an_unauthenticated_secure_link() {
-        use crate::coex::{TestRadioCoexistence as Seam, STUB_LOGGED_IN, STUB_SECURITY_ON};
-        use core::sync::atomic::Ordering::Relaxed;
+    fn terminate_link_queues_one_terminate_packet_and_arms_the_deadline() {
+        use crate::coex::TestRadioCoexistence as Seam;
 
-        let expired = |logged_in: bool, secure: bool| {
-            Seam::reset();
-            STUB_SECURITY_ON.store(secure, Relaxed);
-            STUB_LOGGED_IN.store(logged_in, Relaxed);
-            // A first-connection stamp far in the past: any window has expired.
-            tlsr8266_hal::mcu::clock::fake_clock::set_ticks(0x4000_0000);
-            set_first_connection_timestamp(1);
-            check_auth_timeout::<Seam>(1);
-            let closed = first_connection_timestamp() == 0;
-            STUB_SECURITY_ON.store(false, Relaxed);
-            STUB_LOGGED_IN.store(false, Relaxed);
-            set_first_connection_timestamp(0);
-            closed
-        };
+        reset_terminate_state(0x1234_5678);
+        let now = 0x2000_0000u32;
+        fake_clock::set_ticks(u64::from(now));
+        FakeMmio::set_reg8(REG_DMA_TX_RPTR, 0);
+        FakeMmio::set_reg8(REG_DMA_TX_WPTR, 0);
+        FakeMmio::clear_writes();
 
-        assert!(expired(false, true), "secure and not logged in: closed");
-        assert!(!expired(true, true), "a logged-in peer keeps its window");
-        assert!(!expired(false, false), "security off: nothing to enforce");
+        assert!(
+            terminate_link::<Seam>(),
+            "the empty ring has room for the terminate packet"
+        );
+
+        // The empty-buffer path writes the DMA empty marker before the packet
+        // (`test_rf_link_add_tx_packet_empty_buffer_init` pins that), so two
+        // registrations are exactly one terminate packet.
+        assert_eq!(
+            dma_tx_fifo_writes(),
+            2,
+            "the empty-buffer marker plus the one terminate packet must be queued"
+        );
+        assert_eq!(
+            link_connect_tick(),
+            0,
+            "the connect tick is consumed so the platform rule fires once"
+        );
+        assert_eq!(
+            BLE_TERMINATE_ARMED_TICK.get(),
+            now,
+            "the local deadline is armed at the current tick"
+        );
+        assert_ne!(
+            TERMINATE_ENQUEUE_CS_DEPTH.get(),
+            0,
+            "the readiness check and enqueue run with interrupts masked"
+        );
+        assert_ne!(
+            TERMINATE_ARM_CS_DEPTH.get(),
+            0,
+            "the deadline arm runs with interrupts masked"
+        );
+
+        set_ble_connected(false);
+        BLE_TERMINATE_ARMED_TICK.set(0);
+        Seam::reset();
+    }
+
+    /// A full TX ring defers the termination: nothing is queued, the connect
+    /// tick survives so the caller retries, and no deadline is armed.
+    #[test]
+    fn terminate_link_defers_on_a_full_ring_without_touching_state() {
+        use crate::coex::TestRadioCoexistence as Seam;
+
+        reset_terminate_state(0x1234_5678);
+        fake_clock::set_ticks(0x2000_0000);
+        // Three queued slots: `is_add_packet_buf_ready` reports not-ready.
+        FakeMmio::set_reg8(REG_DMA_TX_RPTR, 0);
+        FakeMmio::set_reg8(REG_DMA_TX_WPTR, 3);
+        FakeMmio::clear_writes();
+
+        assert!(
+            !terminate_link::<Seam>(),
+            "a full ring must not accept the terminate packet"
+        );
+        assert_eq!(
+            dma_tx_fifo_writes(),
+            0,
+            "nothing may be registered with the DMA engine"
+        );
+        assert_eq!(
+            link_connect_tick(),
+            0x1234_5678,
+            "the connect tick is consumed only on success"
+        );
+        assert_eq!(
+            BLE_TERMINATE_ARMED_TICK.get(),
+            0,
+            "no deadline is armed without a queued packet"
+        );
+
+        set_ble_connected(false);
+        Seam::reset();
+    }
+
+    /// With no central connected, the guard inside the critical section runs
+    /// before the enqueue: nothing is queued even though the connect tick is
+    /// still recorded and the ring has room, and no deadline is armed for a
+    /// link that is already gone.
+    #[test]
+    fn terminate_link_does_nothing_without_a_connected_central() {
+        use crate::coex::TestRadioCoexistence as Seam;
+
+        reset_terminate_state(0x1234_5678);
+        set_ble_connected(false);
+        fake_clock::set_ticks(0x2000_0000);
+        // An empty ring would accept the packet if the guard were missing.
+        FakeMmio::set_reg8(REG_DMA_TX_RPTR, 0);
+        FakeMmio::set_reg8(REG_DMA_TX_WPTR, 0);
+        FakeMmio::clear_writes();
+
+        assert!(
+            !terminate_link::<Seam>(),
+            "a disconnected link must not accept the terminate packet"
+        );
+        assert_eq!(
+            dma_tx_fifo_writes(),
+            0,
+            "nothing may be registered with the DMA engine"
+        );
+        assert_eq!(
+            link_connect_tick(),
+            0x1234_5678,
+            "the connect tick is consumed only for a connected link"
+        );
+        assert_eq!(
+            BLE_TERMINATE_ARMED_TICK.get(),
+            0,
+            "no deadline is armed without a connected link"
+        );
+
+        set_ble_connected(false);
+        set_link_connect_tick(0);
+        BLE_TERMINATE_ARMED_TICK.set(0);
+        Seam::reset();
     }
 }

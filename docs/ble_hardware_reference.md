@@ -1209,6 +1209,7 @@ Controls system-timer IRQ dispatch. Compiler-assigned sequential discriminants (
 | Min RX window | — | 3,800 µs (0xED8 ticks) | µs |
 | Connection interval | `SLAVE_LINK_INTERVAL` | From CONNECT_IND (× 1250 × 32 ticks) | sys ticks |
 | Supervision timeout | `BLE_PERIPHERAL_CONNECTION_TIMEOUT_US` | From CONNECT_IND (× 10,000 µs) | µs |
+| BLE login window | `AUTH_WINDOW_S` | 60 (platform policy) | s |
 | Scan response delay | `BLE_SCAN_RESPONSE_INTERVAL_US` | 0x92 or 0x93 (set from the post-PLL system clock) | µs |
 | Timing adjust window | — | 700–1100 µs (normal), ±200 µs correction | µs |
 | OTA RX timeout | — | 10,000 µs (10 ms) | µs |
@@ -1382,7 +1383,7 @@ If `CONNECT_IND` received (cmd=5):
 Called every `SYSTEM_TIMER` IRQ when `CURRENT_RF_STATE == Connected`. Sequential steps:
 
 1. `initialize_connection_hardware()` — stop radio, clear RF, configure timing register.
-2. `check_connection_supervision_timeout()` — if `(current_tick − SLAVE_CONNECTED_TICK) > timeout × CLOCK_SYS_CLOCK_1US`: disconnect + cleanup. Returns true on timeout.
+2. `check_connection_supervision_timeout()` — if `(current_tick − SLAVE_CONNECTED_TICK) > timeout × CLOCK_SYS_CLOCK_1US`: disconnect + cleanup. Also fires on the radio's local post-termination deadline — `TERMINATE_GRACE_US` after `BLE_TERMINATE_ARMED_TICK` was armed — which ends the link even when the central keeps sending connection events. Returns true on either condition.
 3. `handle_status_read_timeout()` — clear stale status reads.
 4. `handle_ota_operations()` — if OTA active: process OTA, schedule next event, return early.
 5. `handle_bridge_operations()` — mesh bridge TX: call `tx_packet_bridge()` if interval allows.
@@ -1426,18 +1427,63 @@ else:
 
 ### 9.6 Disconnection (`cleanup_ble_disconnection`)
 
-Triggered by supervision timeout or explicit disconnect:
+Triggered by the supervision timeout, the local post-termination deadline, or an explicit disconnect:
 
 1. Schedule advertisement: `tick_irq = current_tick + 100 µs`.
 2. `CURRENT_RF_STATE = Advertising`.
 3. Reset DMA TX pointer to 0x10.
 4. `BLE_PERIPHERAL_CONNECTION_ACTIVE = false`.
-5. `PAIR_LOGIN_OK = false`.
-6. `mesh_report_status_enable(false)`.
-7. Load keys: `pair_load_key()`.
-8. Set `PAIR_SETTING_FLAG = PairSetted`.
-9. Restore RF timing register (0xF04) to 0x68 (or 0x5E for 16 MHz).
-10. Clear `NEED_UPDATE_CONNECT_PARA`, `GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP`.
+5. `BLE_TERMINATE_ARMED_TICK = 0` (unconditional) — a central that connects within the 1 s grace must not be dropped by the stale deadline.
+6. `PAIR_LOGIN_OK = false`.
+7. `mesh_report_status_enable(false)`.
+8. Load keys: `pair_load_key()`.
+9. Set `PAIR_SETTING_FLAG = PairSetted`.
+10. Restore RF timing register (0xF04) to 0x68 (or 0x5E for 16 MHz).
+11. Clear `NEED_UPDATE_CONNECT_PARA`, `GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP`.
+
+### 9.7 Login Window Enforcement (`enforce_login_window`)
+
+The platform owns the login window; the radio only carries it out. With security
+enabled, a link that is not logged in at the platform's check once 60 s have
+passed since connect is sent `LL_TERMINATE_IND` and treated as lost within 1 s
+more, and the node advertises again. Logged-in links are unaffected.
+
+`main_loop_iteration::<P>()` ends with the check. One pass terminates the link
+only when all five predicates hold:
+
+1. `<PlatformRadio<P> as RadioCoexistence>::security_enabled()` — security is on.
+2. `!<PlatformRadio<P> as RadioCoexistence>::session_authenticated()` — the session
+   is not logged in.
+3. `tlsr8266_radio::is_ble_connected()` — a central is connected.
+4. `tlsr8266_radio::link_connect_tick() != 0` — a connect tick was recorded.
+5. `clock_time_exceed(link_connect_tick(), AUTH_WINDOW_S * 1_000_000)` — 60 s
+   have elapsed since connect.
+
+`AUTH_WINDOW_S` is 60 (§7.4). The same coexistence predicates back the GATT
+`LoginRequired` access check and the SPP bridge gate (§12.2), so the rule and
+those gates agree on which links count as logged in.
+
+On a match, `tlsr8266_radio::terminate_link` queues `LL_TERMINATE_IND`, clears
+the connect tick and arms the radio's 1 s local deadline (§9.2), so the rule
+fires once per link. A full TX FIFO defers the termination to the next pass: the
+tick is not cleared and no deadline is armed until the packet is queued. The
+window is measured from connect, not from the last packet, so a central that
+keeps transmitting cannot hold the link past it.
+
+A login revoked on a live link after 60 s — `rf_link_delete_pair`, or a failed
+re-verify — is terminated on the next pass. Logged-in links are unaffected: the
+GATT OTA start already requires the login (§12.2), so the window cannot cut an
+OTA.
+
+**Tick-wrap bound.** `clock_time_exceed` compares the wrapped 32-bit system tick
+(32 MHz), which wraps about every 134.2 s. A link that never logs in is
+terminated at 60 s as specified. A login revoked more than ~134 s after connect
+can be detected up to ~60 s late, until the wrapped difference passes 60 s
+again. Accepted: a 64-bit deadline would need a critical section on the hot path
+for no security gain.
+
+The platform owns the rule in full: no product calls it, and no product event
+exists for it.
 
 
 ## 10. BLE Channel Selection

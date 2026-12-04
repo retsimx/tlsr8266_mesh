@@ -14,8 +14,8 @@
 //! 3. [`start`] — [`start_platform`]'s ordered radio/mesh boot steps, the
 //!    platform task set, then [`enable_and_report`];
 //! 4. [`main_loop_iteration`] — heartbeat, watchdog, drop report, UART errors,
-//!    the factory-reset timing window, a due over-mesh re-pair switch and the
-//!    radio slave service.
+//!    the factory-reset timing window, a due over-mesh re-pair switch, the radio
+//!    slave service and the login-window check.
 //!
 //! The reserved interrupt sources are serviced here too, so the product's
 //! `irq_handler` is a fan-out that only decides *which* source fired:
@@ -32,7 +32,7 @@ pub use embassy_executor::Spawner;
 use embassy_executor::{SpawnError, SpawnToken};
 use mesh_protocol::platform::MESH_NODE_ST_PAR_LEN;
 use static_cell::StaticCell;
-use tlsr8266_hal::mcu::clock::{clock_init, CLOCK_SYS_CLOCK_1S};
+use tlsr8266_hal::mcu::clock::{clock_init, clock_time_exceed, CLOCK_SYS_CLOCK_1S};
 use tlsr8266_hal::mcu::dma::dma_init;
 use tlsr8266_hal::mcu::gpio::gpio_init;
 use tlsr8266_hal::mcu::irq_i::{irq_ack_gpio, irq_enable, irq_enable_tmr0, irq_init, IrqSources};
@@ -42,6 +42,7 @@ use tlsr8266_hal::pm::{cpu_wakeup_init, mcu_sw_reboot, usb_dp_pullup_en};
 use tlsr8266_hal::runtime::{executor::Executor, time_driver};
 use tlsr8266_radio::ble::connection::{rf_link_slave_pairing_enable, rf_link_slave_proc};
 use tlsr8266_radio::rf::drv_8266::{rf_drv_init, rf_link_slave_init, rf_set_power_level_index};
+use tlsr8266_radio::RadioCoexistence;
 
 use crate::api::Product;
 use crate::coex::PlatformRadio;
@@ -50,6 +51,7 @@ use crate::diagnostics::{
     boot_init, clear_panic_report, read_panic_preview, read_panic_report, record_breadcrumb,
     BootResetReason, CRUMB_INIT_DONE, CRUMB_MAIN_LOOP,
 };
+use crate::mesh::security::AUTH_WINDOW_S;
 use crate::ota::{handle_ota_update, BOOT_CONFIG};
 
 /// The product's only radio choice, re-exported so a product crate never names
@@ -385,6 +387,30 @@ async fn report_panic_info() {
     clear_panic_report();
 }
 
+/// Drop a BLE link that has not logged in within [`AUTH_WINDOW_S`].
+///
+/// Same coexistence predicates as the GATT access check and the SPP gate:
+/// security on, no session login, a connected central, a recorded connect tick,
+/// and the window elapsed. `terminate_link` queues `LL_TERMINATE_IND` and arms
+/// the radio's 1 s local deadline, so the link goes away even if the central
+/// keeps transmitting. Its boolean result is deliberately ignored: a full TX
+/// FIFO changes nothing, and the next pass retries.
+fn enforce_login_window<P: Product>() {
+    // Read the connect tick once: the supervision interrupt can clear it
+    // between predicates, and a second read of `0` would compare as an
+    // already-elapsed window and queue a terminate on a link that is gone.
+    let tick = tlsr8266_radio::link_connect_tick();
+
+    if <PlatformRadio<P> as RadioCoexistence>::security_enabled()
+        && !<PlatformRadio<P> as RadioCoexistence>::session_authenticated()
+        && tlsr8266_radio::is_ble_connected()
+        && tick != 0
+        && clock_time_exceed(tick, AUTH_WINDOW_S * 1_000_000)
+    {
+        tlsr8266_radio::terminate_link::<PlatformRadio<P>>();
+    }
+}
+
 /// One platform slice of the product's main loop.
 ///
 /// **Cadence: call this at least every 10 ms.** Plain `fn`, not `async fn`: the
@@ -395,10 +421,12 @@ async fn report_panic_info() {
 /// drop-delta helper (`drops::DropDelta`), and a UART error is cleared so a
 /// single failed transfer cannot latch forever.
 ///
-/// Three steps are timing-dependent and are why the cadence is fixed:
+/// Four steps are timing-dependent and are why the cadence is fixed:
 ///
 /// * [`rf_link_slave_proc`] drives the re-pair broadcast, one chunk every
 ///   500 ms;
+/// * [`enforce_login_window`] drops a link that has not logged in within
+///   [`AUTH_WINDOW_S`] seconds of connecting;
 /// * [`crate::mesh::repair::mesh_pair_proc_effect`] commits a due credential
 ///   switch once its 500 ms window has elapsed;
 /// * the factory-reset sequence validates 3 s minimum power-on times.
@@ -429,6 +457,9 @@ pub fn main_loop_iteration<P: Product>() {
     // Service the BLE slave link, which drives the pairing broadcast machine and
     // its 500 ms chunk cadence.
     rf_link_slave_proc::<PlatformRadio<P>>();
+
+    // Drop a BLE link that has not logged in inside the auth window.
+    enforce_login_window::<P>();
 }
 
 /// Service one `TMR0` interrupt: acknowledge the tick, deliver the expired

@@ -63,10 +63,14 @@ deleted ``rust/src/sdk/`` subtree):
   the empty path.  A chain one hop longer leaves the audited tree.  Module
   depth, not directory depth, is what the compiler resolves, so the rule
   matches Rust.
-* ``app-pac`` — ``rust/src/app.rs`` and ``rust/src/irq.rs`` (the composition
-  root and its ISR layer) may not *reference* ``tlsr8266_pac`` at all, in any
-  production expression, not merely in a ``use``.  Registers arrive through the
-  HAL, so a raw PAC path in those two files is a layering inversion.
+* ``app-pac`` — ``rust/src/app.rs`` (the composition root) may not *reference*
+  ``tlsr8266_pac`` at all, in any production expression, not merely in a
+  ``use``.  Registers arrive through the HAL, so a raw PAC path there is a
+  layering inversion.  The hand-written ISR layer that used to sit beside it in
+  ``rust/src/irq.rs`` is gone: F-21 (#150) made the interrupt fan-out
+  macro-generated and moved it into ``tlsr8266-platform``.  ``irq.rs`` stays in
+  the file set below as a regression guard, so it cannot come back with a raw
+  register path.
 * ``reserved-peripheral`` — the product's own subsystems (``light``,
   ``product``, ``app``, ``irq``, ``config``) may not name a HAL entry point that
   claims a radio/platform-reserved peripheral: TMR0 configuration, ``uart::init``,
@@ -135,10 +139,10 @@ product code with its own terms.  F-14 (#125) split the domains apart:
   product can grow a reverse edge into the platform.
 * ``product-purity`` — ``rust/src/{light,product}``, the shipping lamp, may not
   name the fixture either.
-* ``fixture-purity`` — ``fixture-product`` may not name lamp vocabulary.  This
-  list is deliberately narrower than the platform's: the fixture calls the
-  radio's own ``light_check_tick_per_us`` crystal helper, which every image
-  carries, so a bare ``light*`` term would reject a legal call.
+* ``fixture-purity`` — ``fixture-product`` may not name lamp vocabulary: the
+  lamp package, the PWM/lamp opcode families, the composition types and the
+  whole ``light_*`` helper family.  F-21 (#150) deleted the radio's
+  ``light_check_tick_per_us``, so no product calls a lamp helper any more.
 * ``platform-legacy-split`` — ``tlsr8266-platform/src/**`` production code may
   use ``mesh_protocol::platform`` and ``mesh_protocol::legacy::platform`` but
   never ``mesh_protocol::legacy::light``: the lamp-only opcodes are exactly the
@@ -397,7 +401,10 @@ CARGO_MANIFEST_LABEL = os.path.join("rust", "Cargo.toml")
 # remaining rows still list `factory_reset` for the same reason `mesh` is
 # listed: a reintroduced firmware-local module must not become an upward edge.
 SUBSYSTEM_PURITY = {
-    # The OTA subsystem owns all OTA state and logic and reaches downward only.
+    # The OTA subsystem owned all OTA state and logic and reached downward only.
+    # F-21 (#150) deleted `rust/src/ota/`: the platform owns the boot
+    # configuration (`ota::BOOT_CONFIG`) and the boot copier, so the row is kept
+    # byte-identical as a regression guard, exactly like the `uart` row below.
     "ota": (
         frozenset(
             {
@@ -453,8 +460,10 @@ SUBSYSTEM_ROOT_OVERRIDES: dict[str, str] = {}
 # is a regression guard against a re-created module — but an absent root is only
 # acceptable for a name declared here.  Any other disappearance means the audit
 # silently lost a tree, so the test that skips a missing root asserts the skipped
-# set is exactly this one.
-RETIRED_SUBSYSTEMS = frozenset({"uart"})
+# set is exactly this one.  `uart` was retired by F-12 (#123), which moved the
+# transport into `tlsr8266-platform`; `ota` was retired by F-21 (#150), which
+# moved the boot configuration and copier there and deleted `rust/src/ota/`.
+RETIRED_SUBSYSTEMS = frozenset({"ota", "uart"})
 
 LOGGING_MACROS = ("uprintln", "uprint")
 # The leaf subsystems are not allowed to log: they sit below the transport, and
@@ -601,16 +610,15 @@ _FIXTURE_PURITY_TERMS = (
     re.compile(r"\bSWITCH_[A-Z0-9_]+\b"),
 )
 
-# Lamp semantics the fixture may not name.  Deliberately narrower than
-# `_PLATFORM_PURITY_TERMS`: the fixture calls the radio's own
-# `light_check_tick_per_us` crystal helper, which every image carries, so a bare
-# `light*` term would reject a legal call.  What is banned is the lamp
-# *product*: the firmware package, the PWM/lamp opcode families, the
-# `LightProduct`/`LightPlatform*` composition types and the lamp-only wire
-# module.  `crate::product` is *not* banned here — the fixture has its own
+# Lamp semantics the fixture may not name.  No product may name a lamp helper:
+# the banned vocabulary is the lamp *product* (the firmware package, the
+# PWM/lamp opcode families, the `LightProduct`/`LightPlatform*` composition
+# types and the lamp-only wire module) plus the whole `light_*` helper family.
+# `crate::product` is *not* banned here — the fixture has its own
 # `crate::product` module and names it legitimately.
 _FIXTURE_LAMP_TERMS = (
     re.compile(r"\btlsr8266_mesh\b"),
+    re.compile(r"\blight_[a-z0-9_]+\b"),
     re.compile(
         r"\b(?:lgt_[a-z0-9_]+|pmw_[a-z0-9_]+|pwm_[a-z0-9_]+)\b",
         re.IGNORECASE,
@@ -766,7 +774,7 @@ _PROTOCOL_CRATE_ALIAS_RE = re.compile(
 # chain that wraps across lines is still counted once.
 _SUPER_CHAIN_RE = re.compile(r"(?:\bsuper\s*::\s*)+")
 _SUPER_KEYWORD_RE = re.compile(r"\bsuper\b")
-# The register-definition leaf crate.  `app.rs`/`irq.rs` may not *reference* it:
+# The register-definition leaf crate.  `app.rs` may not *reference* it:
 # the rule is a scan of production code, not only of `use` statements.
 _PAC_REF_RE = re.compile(r"\btlsr8266_pac\b")
 # One reference matcher per [`SUBSYSTEM_PURITY`] row for the crate roots it

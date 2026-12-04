@@ -46,9 +46,7 @@ use crate::ble::channel_selection::ble_ll_build_available_channel_table;
 use crate::ble::flash_config::{update_ble_parameter_cb, SYS_CHN_LISTEN};
 use crate::coex::RadioCoexistence;
 use crate::rf::drv_8266::*;
-use crate::rf::drv_8266::{
-    BLE_PERIPHERAL_ADVERTISING_ENABLED, BLE_SCAN_RESPONSE_INTERVAL_US, CURRENT_RF_STATE, PKT_INIT,
-};
+use crate::rf::drv_8266::{BLE_PERIPHERAL_ADVERTISING_ENABLED, CURRENT_RF_STATE, PKT_INIT};
 use crate::types::*;
 use mesh_protocol::packet_types::*;
 use tlsr8266_hal::common::sync::SimplifyLS;
@@ -672,37 +670,6 @@ pub fn rf_link_slave_proc<C: RadioCoexistence>() {
     update_connect_para();
 }
 
-/// Configures scan response timing based on system clock frequency.
-///
-/// This function calibrates BLE advertising and scan response timing parameters
-/// based on the detected system clock frequency. Different clock speeds require
-/// different timing adjustments to maintain BLE specification compliance.
-///
-/// # Clock Frequency Detection
-/// The function uses specific tick values to identify system clock speed:
-/// - 0x10 (16): Indicates one clock frequency (sets interval to 0)
-/// - 0x20 (32): Indicates different frequency (sets interval to 0x92)  
-/// - 0x30 (48): Indicates third frequency option (sets interval to 0x93)
-/// - Other values: Default to 0x92 for compatibility
-///
-/// # Parameters
-/// * `ticks` - System tick count used to determine clock frequency
-///
-/// # Side Effects
-/// * Modifies `BLE_SCAN_RESPONSE_INTERVAL_US` for timing calibration
-pub fn light_check_tick_per_us(ticks: u32) {
-    if ticks == 0x10 {
-        // Clock frequency detected: set to minimal scan response interval
-        BLE_SCAN_RESPONSE_INTERVAL_US.set(0);
-    } else if ticks == 0x20 || ticks != 0x30 {
-        // Standard clock frequency: use calibrated interval
-        BLE_SCAN_RESPONSE_INTERVAL_US.set(0x92);
-    } else {
-        // Alternative clock frequency: use adjusted interval
-        BLE_SCAN_RESPONSE_INTERVAL_US.set(0x93);
-    }
-}
-
 /// Configures RF hardware for mesh bridge receive mode.
 ///
 /// This function transitions the radio from BLE peripheral mode to mesh
@@ -753,6 +720,7 @@ mod tests {
     use super::*;
     use crate::coex::STUB_ACCESS_CODE;
     use crate::coex::STUB_SECURITY_ON;
+    use crate::rf::drv_8266::BLE_SCAN_RESPONSE_INTERVAL_US;
     use mesh_protocol::packet_types::{Packet, PacketLlInit};
     use tlsr8266_hal::mcu::clock::{fake_clock, CLOCK_SYS_CLOCK_1US};
     use tlsr8266_pac::fake_mmio::FakeMmio;
@@ -1724,118 +1692,6 @@ mod tests {
                 crate::coex::TestSecurityCall::ServicePairing
             ),
             1
-        );
-    }
-
-    // ================================================================================
-    // Tests for light_check_tick_per_us function
-    // ================================================================================
-
-    /// Tests light_check_tick_per_us with 16 MHz clock (0x10).
-    ///
-    /// Should set scan response interval to 0 for 16 MHz.
-    #[test]
-    fn test_light_check_tick_per_us_16mhz() {
-        reset_global_state();
-
-        light_check_tick_per_us(0x10);
-
-        assert_eq!(
-            BLE_SCAN_RESPONSE_INTERVAL_US.get(),
-            0,
-            "Should set interval to 0 for 16MHz clock"
-        );
-    }
-
-    /// Tests light_check_tick_per_us with 32 MHz clock (0x20).
-    ///
-    /// Should set scan response interval to 0x92 for 32 MHz.
-    #[test]
-    fn test_light_check_tick_per_us_32mhz() {
-        reset_global_state();
-
-        light_check_tick_per_us(0x20);
-
-        assert_eq!(
-            BLE_SCAN_RESPONSE_INTERVAL_US.get(),
-            0x92,
-            "Should set interval to 0x92 for 32MHz clock"
-        );
-    }
-
-    /// Tests light_check_tick_per_us with 48 MHz clock (0x30).
-    ///
-    /// Should set scan response interval to 0x93 for 48 MHz.
-    #[test]
-    fn test_light_check_tick_per_us_48mhz() {
-        reset_global_state();
-
-        light_check_tick_per_us(0x30);
-
-        assert_eq!(
-            BLE_SCAN_RESPONSE_INTERVAL_US.get(),
-            0x93,
-            "Should set interval to 0x93 for 48MHz clock"
-        );
-    }
-
-    /// Tests light_check_tick_per_us with other clock frequencies.
-    ///
-    /// Should default to 0x92 for unrecognized clock frequencies.
-    #[test]
-    fn test_light_check_tick_per_us_other_clocks() {
-        reset_global_state();
-
-        // Test various other values that should default to 0x92
-        let test_values = [0x15, 0x25, 0x40, 0x50, 0x100];
-
-        for &value in &test_values {
-            BLE_SCAN_RESPONSE_INTERVAL_US.set(0); // Reset between tests
-            light_check_tick_per_us(value);
-
-            assert_eq!(
-                BLE_SCAN_RESPONSE_INTERVAL_US.get(),
-                0x92,
-                "Should default to 0x92 for clock value 0x{:x}",
-                value
-            );
-        }
-    }
-
-    /// Tests light_check_tick_per_us logic consistency.
-    ///
-    /// Verifies the conditional logic works as expected.
-    #[test]
-    fn test_light_check_tick_per_us_logic() {
-        reset_global_state();
-
-        // The logic is: if ticks == 0x10 -> 0, else if ticks == 0x20 || ticks != 0x30 -> 0x92, else -> 0x93
-        // This means only 0x30 gets 0x93, everything else (except 0x10) gets 0x92
-
-        // Test 0x30 specifically (should get 0x93)
-        light_check_tick_per_us(0x30);
-        assert_eq!(
-            BLE_SCAN_RESPONSE_INTERVAL_US.get(),
-            0x93,
-            "0x30 should get 0x93"
-        );
-
-        // Test 0x20 specifically (should get 0x92 via first condition of ||)
-        BLE_SCAN_RESPONSE_INTERVAL_US.set(0);
-        light_check_tick_per_us(0x20);
-        assert_eq!(
-            BLE_SCAN_RESPONSE_INTERVAL_US.get(),
-            0x92,
-            "0x20 should get 0x92"
-        );
-
-        // Test random value != 0x30 (should get 0x92 via second condition of ||)
-        BLE_SCAN_RESPONSE_INTERVAL_US.set(0);
-        light_check_tick_per_us(0x40);
-        assert_eq!(
-            BLE_SCAN_RESPONSE_INTERVAL_US.get(),
-            0x92,
-            "0x40 should get 0x92"
         );
     }
 

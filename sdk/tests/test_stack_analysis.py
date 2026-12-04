@@ -1806,6 +1806,38 @@ class TestIrqSoundness(unittest.TestCase):
         self.assertIn("embassy_executor::raw::waker::wake", after)
 
 
+class TestRuntimeServiceSymbols(unittest.TestCase):
+    """The IRQ fan-out's ``#[inline(always)]`` service helpers must not survive.
+
+    F-21 (#150) made ``runtime::service_tmr0`` and ``runtime::service_product_irq``
+    inline groups of calls. A symbol in the image means the fan-out pays another
+    frame on the shared IRQ stack, so the gate fails closed instead of trusting a
+    depth measured over a different shape.
+    """
+
+    def test_clean_image_has_no_service_symbol(self) -> None:
+        self.assertEqual(stack_analysis.check_runtime_service_symbols(_parse()), [])
+
+    def test_surviving_monomorphisation_is_named(self) -> None:
+        symbol = "tlsr8266_platform::runtime::service_tmr0::<DummyProduct>"
+        funcs = stack_analysis.parse_functions(_text(FIRMWARE_SHAPED, _fn(symbol, 8)))
+        self.assertEqual(
+            stack_analysis.check_runtime_service_symbols(funcs), [symbol]
+        )
+
+    def test_the_rule_is_a_prefix_not_a_substring(self) -> None:
+        # `not_service_tmr0` merely contains the family name; the prefix rule
+        # must not reject it, or an unrelated runtime helper could never be
+        # added under a similar name.
+        funcs = stack_analysis.parse_functions(
+            _text(
+                FIRMWARE_SHAPED,
+                _fn("tlsr8266_platform::runtime::not_service_tmr0", 8),
+            )
+        )
+        self.assertEqual(stack_analysis.check_runtime_service_symbols(funcs), [])
+
+
 class TestExecutorOverhead(unittest.TestCase):
     def test_real_shapes_are_matched(self) -> None:
         funcs = _parse()
@@ -2119,6 +2151,28 @@ class TestMain(unittest.TestCase):
             out,
         )
         self.assertIn("(c) irq_enable: matches 1, reachable 0", out)
+
+    def test_clean_image_reports_no_service_symbol_survived(self) -> None:
+        code, out = _run_main(
+            FIRMWARE_SHAPED, ["--elf", "synthetic.elf", "--top", "3", "--legacy"]
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("runtime service symbols OK: none survived", out)
+
+    def test_runtime_service_symbol_surviving_inlining_fails_the_gate(self) -> None:
+        symbol = (
+            "tlsr8266_platform::runtime::service_product_irq::<DummyProduct>"
+        )
+        text = _text(FIRMWARE_SHAPED, _fn(symbol, 8))
+        code, out = _run_main(
+            text, ["--elf", "synthetic.elf", "--top", "3", "--legacy"]
+        )
+        self.assertEqual(code, 1, out)
+        self.assertIn(
+            f"FAIL: runtime service symbol survived inlining: {symbol}", out
+        )
+        # Fail closed before any depth number is reported as trustworthy.
+        self.assertNotIn("RAM GATE", out)
 
     def test_reachable_main_context_code_fails_the_gate(self) -> None:
         text = _image_with_irq_callee("main_entrypoint")

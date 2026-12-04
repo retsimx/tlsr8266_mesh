@@ -2,11 +2,6 @@
 // `mesh_protocol::legacy::*` and platform facts in `mesh_protocol::platform`;
 // the layers above import those directly, so the radio re-exports none of them.
 
-pub const LOOP_INTERVAL_US: u64 = 10000;
-
-// The PWM tick constants live in the firmware's `light` module, which owns the
-// lamp: that subsystem may not be reached from here (it sits above the radio).
-
 pub const BRIDGE_MAX_CNT: u32 = 8;
 pub const IRQ_TIMER1_ENABLE: bool = true;
 
@@ -486,7 +481,6 @@ mod tests {
     #[test]
     fn test_light_constants() {
         assert_eq!(AUTH_TIME, 60);
-        assert_eq!(LOOP_INTERVAL_US, 10000);
         assert_eq!(UPDATE_CONNECT_PARA_DELAY_MS, 1000);
 
         // Buffer size constants

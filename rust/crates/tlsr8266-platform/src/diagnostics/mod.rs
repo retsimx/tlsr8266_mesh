@@ -10,9 +10,9 @@
 //!   breadcrumb, so the next boot can report why the previous one ended.
 //!
 //! This module is the platform's leaf: it reports values, never log lines. The
-//! product decides how a reason is printed (the boot banner lives in its
-//! composition root) and the platform's `crate::panic` handler consumes the
-//! panic-sector writers, so nothing here names a sibling subsystem.
+//! platform's boot report (`crate::runtime::log_boot_reset_reason`) and its
+//! `crate::panic` handler consume these values, so nothing here names a sibling
+//! subsystem.
 //!
 //! See `docs/plans/designs/005-rtt-target-hooks.md` (sections 4.1-4.5) for the
 //! contract with the host tools.
@@ -70,7 +70,7 @@ pub enum BootResetReason {
 ///
 /// `len` is the number of bytes in `buf` and `truncated` says the marker is
 /// owed: either the record is longer than the bounded read, or the clip cut it.
-pub struct PanicPreview {
+pub(crate) struct PanicPreview {
     pub buf: [u8; PANIC_READ_MAX],
     pub len: usize,
     pub truncated: bool,
@@ -83,8 +83,9 @@ pub struct PanicPreview {
 /// clipped first: a panic inside the boot report would reboot into the same
 /// panic forever.
 ///
-/// Public because the product's boot banner builds its expected line from it.
-pub const PANIC_LOG_BODY_MAX: usize = 72;
+/// The boot reset-reason line clips the reported body to this budget, so the
+/// constant stays inside the platform crate with the reporter.
+pub(crate) const PANIC_LOG_BODY_MAX: usize = 72;
 
 /// Only the first `PANIC_LOG_BODY_MAX` bytes are ever logged, so the flash read
 /// buffer is bounded by that (plus UTF-8 slack) — a 256 B buffer cost 180+ B of
@@ -93,7 +94,7 @@ pub const PANIC_LOG_BODY_MAX: usize = 72;
 /// The 4 slack bytes let a character that straddles the clip point decode
 /// whole, so the cut is decided by the clip (a visible char boundary) rather
 /// than by the read bound; they are never printed themselves.
-pub const PANIC_READ_MAX: usize = PANIC_LOG_BODY_MAX + 4;
+pub(crate) const PANIC_READ_MAX: usize = PANIC_LOG_BODY_MAX + 4;
 
 /// Records how far this boot got, so the next boot can report where it died.
 pub fn record_breadcrumb(tag: u8) {
@@ -137,7 +138,7 @@ pub fn boot_init() -> BootResetReason {
 /// record; `Err(())` means the flash bus failed, so the caller reports the
 /// message as unreadable rather than printing a partial body.
 #[allow(clippy::result_unit_err)]
-pub fn read_panic_preview() -> Result<Option<PanicPreview>, ()> {
+pub(crate) fn read_panic_preview() -> Result<Option<PanicPreview>, ()> {
     let mut flag: u8 = 0;
     flash_read_page(PANIC_SECTOR, 1, addr_of_mut!(flag))?;
     if flag != PANIC_VALID_FLAG {

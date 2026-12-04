@@ -127,6 +127,16 @@ EXECUTOR_ENTRY_PATTERNS = (MAIN_ENTRYPOINT_PATTERN, EXECUTOR_RUN_PATTERN)
 # monomorphisation suffix.
 IRQ_ENABLE_RE = re.compile(r"^tlsr8266_hal::mcu::irq_i::irq_enable(?:$|::)")
 
+# The platform's IRQ fan-out helpers must leave no symbol behind.
+# `runtime::service_tmr0` and `runtime::service_product_irq` are
+# `#[inline(always)]` groups of calls: each one is a frame the fan-out would pay
+# on the shared IRQ stack, so a surviving symbol means the fan-out changed shape
+# and the measured IRQ depth no longer describes the source. The rule is a
+# *prefix* rather than a list of two names: any future `runtime::service_*`
+# helper joins the same contract, and a monomorphised `::<Product>` suffix must
+# still match.
+RUNTIME_SERVICE_PREFIX = "tlsr8266_platform::runtime::service_"
+
 # The IRQ stack is the measured worst case rounded up to the next 0x100 B. That
 # rounding slack is the only slack: there is no margin on top of it.
 IRQ_STACK_QUANTUM = 0x100
@@ -1129,6 +1139,20 @@ def collect_irq_soundness(
     return failures, report
 
 
+def check_runtime_service_symbols(funcs: dict[str, Func]) -> list[str]:
+    """Return every demangled symbol in the ``runtime::service_*`` family.
+
+    ``service_tmr0`` and ``service_product_irq`` are ``#[inline(always)]`` call
+    groups in the platform's IRQ fan-out. A surviving symbol is a whole extra
+    frame on the shared IRQ stack, so the gate fails rather than letting the
+    measured depth drift away from the source. Names are compared by prefix, so
+    a future ``runtime::service_*`` helper is covered without a table edit.
+    """
+    return sorted(
+        name for name in funcs if name.startswith(RUNTIME_SERVICE_PREFIX)
+    )
+
+
 def max_over_roots(
     funcs: dict[str, Func], exclude: tuple[str, ...] = ()
 ) -> tuple[int, list[str], str, list[str]]:
@@ -2107,6 +2131,17 @@ def main(argv: list[str] | None = None) -> int:
         for failure in soundness_failures:
             print(f"FAIL: {failure}")
         return 1
+
+    # The IRQ fan-out's `service_*` helpers are `#[inline(always)]` call groups.
+    # A surviving symbol means the fan-out pays an extra frame on `irq_stk`,
+    # which invalidates the measured depth below; fail before reporting it.
+    service_symbols = check_runtime_service_symbols(funcs)
+    if service_symbols:
+        print()
+        for name in service_symbols:
+            print(f"FAIL: runtime service symbol survived inlining: {name}")
+        return 1
+    print("runtime service symbols OK: none survived")
 
     sections = read_elf_sections(args.elf)
     classify_function_sections(funcs, sections)

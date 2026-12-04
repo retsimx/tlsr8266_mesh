@@ -31,7 +31,7 @@ fn reset_for_test() {
     tlsr8266_platform::mesh::queues::reset_for_test();
     tlsr8266_platform::reset_radio_state_for_test();
     tlsr8266_radio::set_ble_connected(false);
-    FixturePlatformRadio::on_connection_reset();
+    tlsr8266_platform::coex::PlatformRadio::<FixtureProduct>::on_connection_reset();
 }
 
 /// The status pair the node table holds for this device (index 0): what the
@@ -212,6 +212,39 @@ fn two_toggles_before_one_report_coalesce_into_the_latest_state() {
 
     assert_eq!(published_status(), [1, 0], "the report is the latest state");
     assert_eq!(node_status_frames(), 1, "two latches, one report");
+}
+
+/// The boot announcement skips the node-record write `start` already made, and
+/// still sends every outbound frame.
+#[test]
+fn announce_sends_the_outbound_frames_without_writing_the_node_record() {
+    let _guard = TEST_LOCK.lock();
+    reset_for_test();
+    // Enabled so a stray node-record write would show up as a NodeStatus frame.
+    observations::set_enabled(true);
+
+    announce(1);
+
+    assert_eq!(
+        published_status(),
+        [0, 0],
+        "the node record belongs to `start` at boot"
+    );
+    let mut state_reports = Vec::new();
+    let mut node_status_frames = 0;
+    while let Ok(frame) = tlsr8266_platform::uart::queues::TX_CHANNEL.try_receive() {
+        if frame.data[2] == mesh_protocol::uart::UartMsg::NodeStatus as u8 {
+            node_status_frames += 1;
+        } else if frame.data[2] == OP_STATE_REPORT {
+            state_reports.push(frame.data[3]);
+        }
+    }
+    assert_eq!(
+        node_status_frames, 0,
+        "announce must not queue a node-status frame"
+    );
+    assert_eq!(state_reports, vec![1], "one UART state report");
+    assert_eq!(queued_mesh_report(), (OP_STATUS, 0xffff));
 }
 
 #[test]

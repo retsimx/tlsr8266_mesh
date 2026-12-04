@@ -14,7 +14,7 @@
 use critical_section::RawRestoreState;
 use tlsr8266_pac::{
     read_reg_irq_en, read_reg_irq_mask, read_reg_irq_src, write_reg_irq_en, write_reg_irq_mask,
-    FLD_IRQ,
+    write_reg_irq_src, FLD_IRQ,
 };
 
 /// The crate-wide `critical_section` implementation.
@@ -69,6 +69,70 @@ unsafe impl critical_section::Impl for TlsrCriticalSection {
 ///
 /// These interrupts are essential for the mesh networking and timing functions.
 pub const IRQ_INIT_VALUE: u32 = FLD_IRQ::TMR1_EN.bits() | FLD_IRQ::ZB_RT_EN.bits();
+
+/// Interrupt sources a product may own and service.
+///
+/// # Notes
+///
+/// * Exactly two sources are product-owned: TMR1 and the GPIO pin interrupt.
+///   Every other `reg_irq_src` bit is owned by the platform (TMR0, the system
+///   timer) or by the radio (ZB_RT), and is serviced by platform code.
+/// * A product registers a handler through its product trait; the platform
+///   acknowledges these sources before the handler runs, so the handler must
+///   not write `reg_irq_src` itself.
+pub const PRODUCT_IRQ_SOURCES: u32 = FLD_IRQ::TMR1_EN.bits() | FLD_IRQ::GPIO_EN.bits();
+
+/// The product-owned subset of the pending interrupt sources.
+///
+/// # Notes
+///
+/// * Constructed only by [`IrqSources::product`], which already masks the
+///   pending bits with `reg_irq_mask` and [`PRODUCT_IRQ_SOURCES`]. There is no
+///   other constructor on purpose: a product must not be able to fabricate a
+///   set, or to observe a platform or radio source.
+/// * The predicate set is closed for the same reason. TMR1 and GPIO are the
+///   only product sources, so there is no predicate and no constant for TMR0,
+///   the system timer, ZB_RT, DMA or UART; adding one would let product code
+///   branch on state it does not own.
+/// * The wrapped `u32` is private so the raw bits cannot be read out by hand,
+///   which is what keeps the product view closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProductIrqSources(u32);
+
+impl ProductIrqSources {
+    /// Returns whether the product-owned TMR1 interrupt is pending.
+    ///
+    /// # Notes
+    ///
+    /// * TMR1 (`reg_irq_src` bit 1) is the product-owned timer; TMR0 belongs
+    ///   to the platform.
+    #[inline(always)]
+    pub fn is_tmr1(&self) -> bool {
+        self.0 & FLD_IRQ::TMR1_EN.bits() != 0
+    }
+
+    /// Returns whether the product-owned GPIO pin interrupt is pending.
+    ///
+    /// # Notes
+    ///
+    /// * `reg_irq_src` bit 18 is shared by every pin interrupt, so a handler
+    ///   reads the pin state with `gpio_read` to find which pin fired.
+    #[inline(always)]
+    pub fn is_gpio(&self) -> bool {
+        self.0 & FLD_IRQ::GPIO_EN.bits() != 0
+    }
+
+    /// Returns whether any product-owned source is pending.
+    ///
+    /// # Notes
+    ///
+    /// * Only TMR1 and GPIO can make this true; platform and radio sources are
+    ///   filtered out before the value is built.
+    #[inline(always)]
+    pub fn any(&self) -> bool {
+        self.0 != 0
+    }
+}
 
 /// Enables global interrupts on the TLSR8266 MCU.
 ///
@@ -209,10 +273,23 @@ impl IrqSources {
         self.0 & FLD_IRQ::TMR0_EN.bits() != 0
     }
 
-    /// Returns whether the TMR1 interrupt is pending.
+    /// Returns the pending product-owned sources.
+    ///
+    /// # Returns
+    ///
+    /// * [`ProductIrqSources`] holding `reg_irq_src & reg_irq_mask` restricted
+    ///   to [`PRODUCT_IRQ_SOURCES`]
+    ///
+    /// # Notes
+    ///
+    /// * Both registers are consulted: a latched source that is still masked
+    ///   is not pending and is therefore not reported (and must not be
+    ///   acknowledged).
+    /// * Platform and radio bits are removed here, so the returned value is a
+    ///   product-only view; see [`ProductIrqSources`].
     #[inline(always)]
-    pub fn is_tmr1(&self) -> bool {
-        self.0 & FLD_IRQ::TMR1_EN.bits() != 0
+    pub fn product(&self) -> ProductIrqSources {
+        ProductIrqSources(self.0 & read_reg_irq_mask() & PRODUCT_IRQ_SOURCES)
     }
 }
 
@@ -234,6 +311,30 @@ pub fn irq_enable_tmr0() {
 ///   enabled
 pub fn irq_enable_tmr1() {
     write_reg_irq_mask(read_reg_irq_mask() | FLD_IRQ::TMR1_EN.bits());
+}
+
+/// Acknowledges a pending GPIO pin interrupt.
+///
+/// # Notes
+///
+/// * `reg_irq_src` is write-one-to-clear: writing `FLD_IRQ::GPIO_EN` clears
+///   that one bit and leaves every other pending source untouched, which is
+///   why this is a plain write and not a read-modify-write.
+/// * The platform calls this before a product's interrupt handler runs, so a
+///   handler never clears the source itself.
+pub fn irq_ack_gpio() {
+    write_reg_irq_src(FLD_IRQ::GPIO_EN.bits());
+}
+
+/// Unmasks the GPIO pin interrupt source.
+///
+/// # Notes
+///
+/// * Read-modify-write of `reg_irq_mask`, so already enabled sources stay
+///   enabled. This is the only global GPIO mask; the individual pins are
+///   enabled with `gpio_set_interrupt_en`.
+pub fn irq_enable_gpio() {
+    write_reg_irq_mask(read_reg_irq_mask() | FLD_IRQ::GPIO_EN.bits());
 }
 
 /// Test suite for the interrupt control interface
@@ -601,7 +702,11 @@ mod tests {
 
         assert!(sources.is_system_timer(), "bit 20 is the system timer");
         assert!(!sources.is_tmr0(), "TMR0 must not be reported");
-        assert!(!sources.is_tmr1(), "TMR1 must not be reported");
+        assert_eq!(
+            sources.0 & FLD_IRQ::TMR1_EN.bits(),
+            0,
+            "TMR1 must not be reported"
+        );
     }
 
     /// Tests that the TMR0 predicate follows bit 0 of `reg_irq_src`.
@@ -617,23 +722,11 @@ mod tests {
             !sources.is_system_timer(),
             "the system timer must not be reported"
         );
-        assert!(!sources.is_tmr1(), "TMR1 must not be reported");
-    }
-
-    /// Tests that the TMR1 predicate follows bit 1 of `reg_irq_src`.
-    #[test]
-    fn test_read_irq_sources_reports_tmr1() {
-        FakeMmio::reset();
-        FakeMmio::set_reg32(0x648, 0x0000_0002); // FLD_IRQ::TMR1_EN
-
-        let sources = read_irq_sources();
-
-        assert!(sources.is_tmr1(), "bit 1 is TMR1");
-        assert!(
-            !sources.is_system_timer(),
-            "the system timer must not be reported"
+        assert_eq!(
+            sources.0 & FLD_IRQ::TMR1_EN.bits(),
+            0,
+            "TMR1 must not be reported"
         );
-        assert!(!sources.is_tmr0(), "TMR0 must not be reported");
     }
 
     /// Tests that a cleared `reg_irq_src` reports no pending source.
@@ -646,7 +739,7 @@ mod tests {
 
         assert!(!sources.is_system_timer());
         assert!(!sources.is_tmr0());
-        assert!(!sources.is_tmr1());
+        assert_eq!(sources.0 & FLD_IRQ::TMR1_EN.bits(), 0);
     }
 
     /// Tests that irq_enable_tmr0 ORs only the TMR0 mask bit.
@@ -705,6 +798,140 @@ mod tests {
                 addr: 0x640 | REG_BASE_ADDR,
                 width: 4,
                 value: EXISTING_MASK | FLD_IRQ::TMR1_EN.bits(),
+            }]
+        );
+    }
+
+    // Product-owned source tests. `ProductIrqSources` deliberately exposes no
+    // raw accessor, so the assertions below go through the predicates the
+    // product actually has.
+
+    /// Tests that the product source constant is exactly TMR1 and GPIO.
+    #[test]
+    fn test_product_irq_sources_are_exactly_tmr1_and_gpio() {
+        assert_eq!(
+            PRODUCT_IRQ_SOURCES,
+            FLD_IRQ::TMR1_EN.bits() | FLD_IRQ::GPIO_EN.bits()
+        );
+        // Pin the literal bits too, so a PAC change that moved either source
+        // would show up here as a contract break rather than a silent shift.
+        assert_eq!(PRODUCT_IRQ_SOURCES, 0x0004_0002);
+    }
+
+    /// Tests that `IrqSources::product` masks every non-product bit.
+    ///
+    /// # Notes
+    ///
+    /// * The seeded pending set holds TMR0, TMR1, ZB_RT, GPIO and the system
+    ///   timer, and the mask holds the same bits, so a leak would be visible.
+    #[test]
+    fn test_irq_sources_product_masks_every_other_bit() {
+        FakeMmio::reset();
+        let platform_and_radio =
+            FLD_IRQ::TMR0_EN.bits() | FLD_IRQ::ZB_RT_EN.bits() | FLD_IRQ::SYSTEM_TIMER.bits();
+        FakeMmio::set_reg32(0x648, platform_and_radio | PRODUCT_IRQ_SOURCES);
+        FakeMmio::set_reg32(0x640, platform_and_radio | PRODUCT_IRQ_SOURCES);
+
+        let product = read_irq_sources().product();
+
+        assert!(product.is_tmr1(), "TMR1 is product-owned");
+        assert!(product.is_gpio(), "GPIO is product-owned");
+        assert!(product.any(), "two product sources are pending");
+
+        // Only platform and radio sources pending: nothing is reported.
+        FakeMmio::set_reg32(0x648, platform_and_radio);
+        let product = read_irq_sources().product();
+        assert!(!product.is_tmr1());
+        assert!(!product.is_gpio());
+        assert!(
+            !product.any(),
+            "no platform or radio bit may leak into the product view"
+        );
+
+        // Each product source raises exactly its own predicate.
+        FakeMmio::set_reg32(0x648, FLD_IRQ::TMR1_EN.bits());
+        let product = read_irq_sources().product();
+        assert!(product.is_tmr1());
+        assert!(!product.is_gpio(), "TMR1 must not report GPIO");
+
+        FakeMmio::set_reg32(0x648, FLD_IRQ::GPIO_EN.bits());
+        let product = read_irq_sources().product();
+        assert!(product.is_gpio());
+        assert!(!product.is_tmr1(), "GPIO must not report TMR1");
+    }
+
+    /// Tests that a latched but masked product source is not reported.
+    #[test]
+    fn test_irq_product_sources_require_the_mask() {
+        FakeMmio::reset();
+        FakeMmio::set_reg32(0x648, FLD_IRQ::GPIO_EN.bits());
+        FakeMmio::set_reg32(0x640, FLD_IRQ::TMR1_EN.bits());
+
+        let product = read_irq_sources().product();
+
+        assert!(
+            !product.is_gpio(),
+            "a latched GPIO source that is still masked is not pending"
+        );
+        assert!(!product.any());
+    }
+
+    /// Tests that `irq_ack_gpio` writes exactly the GPIO bit, and only once.
+    ///
+    /// # Notes
+    ///
+    /// * `reg_irq_src` is write-one-to-clear, so the acknowledgement must be a
+    ///   plain write of the single bit and must not disturb the other pending
+    ///   sources in the register.
+    #[test]
+    fn test_irq_ack_gpio_writes_only_the_gpio_bit() {
+        FakeMmio::reset();
+        // Other sources are pending too; the ack must not touch them.
+        FakeMmio::set_reg32(
+            0x648,
+            FLD_IRQ::GPIO_EN.bits() | FLD_IRQ::TMR1_EN.bits() | FLD_IRQ::ZB_RT_EN.bits(),
+        );
+        FakeMmio::clear_writes();
+
+        irq_ack_gpio();
+
+        assert_eq!(
+            FakeMmio::writes(),
+            vec![RegWrite {
+                addr: 0x648 | REG_BASE_ADDR,
+                width: 4,
+                value: FLD_IRQ::GPIO_EN.bits(),
+            }],
+            "one write-one-to-clear access carrying only the GPIO bit"
+        );
+    }
+
+    /// Tests that `irq_enable_gpio` ORs only the GPIO mask bit.
+    ///
+    /// # Notes
+    ///
+    /// * The seeded mask holds unrelated bits (9, 11 and 13), which must
+    ///   survive the read-modify-write untouched.
+    #[test]
+    fn test_irq_enable_gpio_preserves_existing_mask_bits() {
+        const EXISTING_MASK: u32 = 0x0000_2A00;
+
+        FakeMmio::reset();
+        FakeMmio::set_reg32(0x640, EXISTING_MASK);
+        FakeMmio::clear_writes();
+
+        irq_enable_gpio();
+
+        assert_eq!(
+            FakeMmio::reg32(0x640),
+            EXISTING_MASK | FLD_IRQ::GPIO_EN.bits()
+        );
+        assert_eq!(
+            FakeMmio::writes(),
+            vec![RegWrite {
+                addr: 0x640 | REG_BASE_ADDR,
+                width: 4,
+                value: EXISTING_MASK | FLD_IRQ::GPIO_EN.bits(),
             }]
         );
     }

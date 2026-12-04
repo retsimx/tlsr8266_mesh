@@ -170,6 +170,27 @@ All addresses are offsets from `REG_BASE_ADDR = 0x800000`.
 
 **Default IRQ mask after `irq_init()`:** `TMR1_EN | ZB_RT_EN` = bits 1 + 13 = `0x2002`
 
+**Owner and product availability.** `tlsr8266_hal::mcu::irq_i::PRODUCT_IRQ_SOURCES`
+is exactly `TMR1_EN | GPIO_EN` (bits 1 + 18 = `0x0004_0002`); every other source is
+platform or radio code:
+
+| Bit | Symbol | Owner | Reaches the product |
+|-----|--------|-------|---------------------|
+| 1 | `TMR1_EN` | product | yes — `Product::on_irq` |
+| 18 | `GPIO_EN` | product (a pin the product claims) | yes — `Product::on_irq` |
+| 0 | `TMR0_EN` | platform (time base, OTA supervision) | never |
+| 4 | `DMA_EN` | platform (UART RX/TX via DMA channels 0/1) | never |
+| 13 | `ZB_RT_EN` | radio (RF packet TX/RX and state machine) | never |
+| 20 | `SYSTEM_TIMER` | radio (BLE state machine) | never |
+| 21–23 | `GPIO_RISC0/1/2_EN` | not routed — nothing unmasks them | never |
+
+`IrqSources::product()` is `reg_irq_src & reg_irq_mask & PRODUCT_IRQ_SOURCES`: a
+source the product never unmasked is neither reported nor acknowledged, even
+when its status bit is latched while another interrupt fires. The platform
+acknowledges each pending product source before `Product::on_irq` runs, and a
+`ProductIrqSources` cannot name a platform or radio bit. The platform never
+unmasks `GPIO_EN` or arms a pin interrupt itself.
+
 ### 2.2 RF Control Registers (0xF00–0xF2F)
 
 | Register | Offset | Width | Access | Description |
@@ -448,10 +469,39 @@ Each GPIO port (PA–PF) occupies an 8-byte register block:
 
 **Port base offsets:** PA=0x580, PB=0x588, PC=0x590, PD=0x598, PE=0x5A0, PF=0x5A8
 
+**HAL wrapper surface.** Three functions, using the same pin encoding as the
+other GPIO setters (`0xPBB`; `reg_offset = (pin >> 8) << 3`, `bit = pin & 0xff`):
+
+| Function | Register | Address |
+|----------|----------|---------|
+| `gpio_set_interrupt_en(pin, enable)` | `reg_gpio_irq_wakeup_en` | `0x587 + port*8` (port block `+7`) |
+| `gpio_set_interrupt_pol(pin, falling)` | `reg_gpio_pol` | `0x584 + port*8` (`+4`) |
+| `gpio_read(pin) -> bool` | `reg_gpio_in` | `0x580 + port*8` (`+0`) |
+
+`gpio_set_interrupt_en` and `gpio_set_interrupt_pol` are read-modify-write, so the
+other pins of the port keep their setting. On the interrupt-controller side,
+`irq_ack_gpio()` writes `FLD_IRQ::GPIO_EN` to `reg_irq_src` (0x648) and
+`irq_enable_gpio()` ORs `GPIO_EN` into `reg_irq_mask` (0x640). That is the whole
+surface: no debounce, no pin-change driver, no further setters.
+
+**Unverified on silicon.** The GPIO interrupt is host-tested only; no in-tree
+user drives a real pin interrupt. Four details are inferred rather than proven:
+
+- whether `GPIO_EN` is edge- or level-triggered;
+- that writing `BIT(18)` to `reg_irq_src` clears it (other sources clear by the
+  same write-one, but nothing in the tree drives this bit);
+- that `reg_gpio_pol` bit = 1 selects the falling edge / low level (only the PAC
+  comment, following the vendor SDK, says so);
+- whether `reg_gpio_wakeup_irq` (0x5B5) bit 3 `INTERRUPT_EN` must also be set.
+  The HAL does **not** write 0x5B5; if a product's pin interrupt never fires on
+  hardware, that bit is the first thing to try.
+
 
 ## 3. System Initialisation Sequence
 
-From cold boot to BLE operational. Entry point: `main_entrypoint()` in `lib.rs`, which delegates to `tlsr8266_platform::runtime::boot`.
+From cold boot to BLE operational. Entry point: `main_entrypoint()`, emitted by
+the product's one `tlsr8266_platform::entry!` call; its body delegates to
+`tlsr8266_platform::runtime::boot`.
 
 ### 3.1 Boot Sequence (Numbered Steps)
 
@@ -459,9 +509,11 @@ From cold boot to BLE operational. Entry point: `main_entrypoint()` in `lib.rs`,
 assembler bootstrap that branches to it lives in the HAL's `rt` module
 (`rust/crates/tlsr8266-hal/src/rt/mod.rs`).
 
-1. **OTA recovery** — `tlsr8266_platform::ota::handle_ota_update()` (the platform
-   boot entry, `#[link_section = ".ram_code"]`). Runs first, before any clock,
-   task or interrupt exists. If the `OtaReady` region
+1. **OTA recovery** — `runtime::boot` calls
+   `tlsr8266_platform::ota::handle_ota_update(ota::BOOT_CONFIG)` (the platform
+   boot entry, `#[link_section = ".ram_code"]`). `BOOT_CONFIG` is a platform
+   `const`, not a product input. Runs first, before any clock, task or interrupt
+   exists. If the `OtaReady` region
    (`FLASH_MAP.region(RegionKind::OtaReady).start`, 0x3F000) reads
    `FLASH_OTA_READY_FLAG` (0xA5), it enables the peripheral clocks and system
    tick for the copy (`ota_enable_clocks_for_copy()`: `reg_rst1` = 0,
@@ -471,7 +523,7 @@ assembler bootstrap that branches to it lives in the HAL's `rt` module
    (erasing each 4 KiB sector first), clears the ready flag, and latches an MCU
    reboot (`reg_pwdn_ctrl` = `Reboot`). A flash bus stall returns *before* the
    flag is cleared, so the copy is retried on the next boot. The staging-area
-   cleanup that runs later, in the product's boot, is described in §15.7.
+   cleanup that runs later, in `start` (§15.7), is described there.
 2. **CPU wakeup init** — `cpu_wakeup_init()` loads the 19-entry
    `TBL_CPU_WAKEUP_INIT` table through `load_tbl_cmd_set()`: it releases the
    module resets (`reg_rst0`–`reg_rst2` = 0), enables the peripheral clocks
@@ -483,108 +535,140 @@ assembler bootstrap that branches to it lives in the HAL's `rt` module
    image); `Executor::new()` wraps `embassy_executor::raw::Executor` with a null
    pender context.
 4. **Spawn the root task** — `executor.run(|spawner| spawn_main(&spawner))`,
-   where the product's `main_entrypoint` passes `app::spawn_main`. `Executor::run`
+   where `spawn_main` is the `entry!`-generated `__tlsr8266_spawn_main`, which
+   spawns the product's `main_task` through `spawn_boot_task`. `Executor::run`
    never returns; it polls the root task and every task the root task spawns
    later.
 
-The rest of the sequence runs inside `app::main_task` (the boot order is
-normative — design 018 §5):
+The rest of the sequence runs inside the product's root task
+(`app::main_task`), which calls two platform functions around its own hardware
+init (the boot order is normative — design 018 §5):
 
-5. **Clock init** — `clock_init()`:
-   1. Write `0xFF000000 | USB_EN` to `reg_rst_clk0` (0x060) — assert resets, enable USB clock.
-   2. Auto-detect the crystal: `detect_xtal_is_16mhz()` runs inside
-      `critical_section::with`. It saves `reg_clk_sel`, switches the source to
-      the crystal pad (`SEL_16M_PAD`, divider 0), aligns to a `32K_RC` tick
-      edge, counts system ticks over a fixed `32K_RC` window (~1 ms), restores
-      the saved `reg_clk_sel`, and caches the verdict in `IS_16MHZ_XTAL`
-      (`is_16mhz_xtal()`). A bounded or failed measurement reports 12 MHz so the
-      board still boots.
-   3. Write clock source = `SEL_HS_DIV` (1), divider = 6 to `reg_clk_sel` (0x066) → 192 MHz ÷ 6 = 32 MHz.
-   4. Write `reg_tmr_ctrl` (0x620) — enable Timer 0, set watchdog capture = `2000 × 32000 >> 18`, enable watchdog.
-6. **DMA init** — `dma_init()`: write 0 to `reg_dma_chn_irq_msk` (0x521) — disable all DMA IRQs.
-7. **GPIO init** — `gpio_init()`: for each port PA–PF:
-   1. Write `setting1` register (input enable, output enable inverted, initial output).
-   2. Write `setting2` register (drive strength, GPIO/peripheral function select).
-   3. Write analog registers 0x0A–0x14 for pull-up/pull-down configuration (2 bits per pin via `analog_write()`).
-8. **IRQ init** — `irq_init()`: write `0x2002` (`TMR1_EN | ZB_RT_EN`) to `reg_irq_mask` (0x640).
-9. **UART transport init** — `tlsr8266_platform::uart::init()` configures the
-   peripheral (GPIO, DMA buffers, 115200 baud) before the first log line, so the
-   boot banner reaches a host that is already attached. It is the only UART boot
-   call: the transport, its queues and its command routing all live in
-   `tlsr8266-platform`, so there are no seams left to wire around it.
-10. **Boot report** — `boot_init()` reports why the previous boot ended (clean,
-    watchdog or panic) and prints `Booting FW version <n>, xtal: 12MHz|16MHz`.
-11. **Callback seams** — there are none left to register. F-14 (#125) deleted the
-    last one (`light::set_status_update_hook`): the lamp publishes its on/off
-    state by calling the platform's node table directly
-    (`tlsr8266_platform::mesh::node::update_local_status`), and the OTA and mesh
-    edges are the platform's `RadioCoexistence` implementation rather than a
-    registry. The only injection before `rf_drv_init(true)` is the
-    `install_config` call in the next step.
-12. **Radio config and GATT identity** — `tlsr8266_platform::install_config(FIRMWARE_IDENTITY, MESH_DEFAULTS)`
-    installs `RadioConfig { vendor_id }` from the identity, remembers the
-    product's `FirmwareIdentity` and `MeshDefaults`, and seeds the pairing
-    credentials and the platform-owned GATT identity buffers,
-    so the first advertisement carries the vendor id and the first GATT read the
-    configured names and version. There is no separate GATT profile
-    initialisation call: the 28-handle profile is a compile-time `.rodata`
-    constant.
-13. **RF driver init** — `rf_drv_init(true)`:
-    1. Read deep-sleep flag from analog register 0x3F, mask with 0x40.
-    2. Load the `TBL_RF_INI` entries — all 61 on a 16 MHz part, the first 57 on a 12 MHz part (selected by `is_16mhz_xtal()`); each entry is an `(address, data, command)` tuple written to the appropriate register or analog address (command 0xC3 = digital register write, command 0xC8 = analog register write).
-    3. Load the first 6 AGC table entries from `TBL_AGC` (7 defined; the loop takes 6) into `reg_rf_rx_gain_agc` (0x480, indexed).
-    4. Read power calibration bytes from flash in the `Mac` region (`FLASH_MAP.region(RegionKind::Mac).start`) at `+ 0x11` and `+ 0x12`. If valid (≠ 0xFF):
-       - Set `RF_TP_BASE` from byte at offset 0x11.
-       - Calculate `RF_TP_GAIN = ((RF_TP_BASE − 0x19) << 8) / 80` if base > 0x19, else 0.
-       - Secondary calibration at offset 0x12 may override gain calculation.
-14. **User init** — `user_init()` → `rf_link_slave_init(interval)`:
-    1. Call `blc_ll_init_basic_mcu()`:
-       - `reg_rf_sys_timer_config` (0xF0A) = 700.
-       - DMA2 address → `LIGHT_RX_BUFF[0]`, DMA2 control = 0x104.
-       - `reg_dma_chn_irq_msk` = 0.
-       - Enable `ZB_RT_EN` in `reg_irq_mask`.
-       - Enable system tick mode bit 1 in `reg_system_tick_mode`.
-       - `reg_rf_irq_mask` = 0, then `reg_rf_irq_status` = 0xFFFE, then `reg_rf_irq_mask` = `IRQ_RX | IRQ_TX`.
-       - Set system tick IRQ with bit 31 set.
-       - `reg_rf_timing_config` (0xF2C) = 0xC00.
-    2. Set `CURRENT_RF_STATE = Advertising`.
-    3. Set `BLE_PERIPHERAL_LINK_STATE = Disconnected`.
-    4. Set `MESH_LISTEN_INTERVAL_US = interval × CLOCK_SYS_CLOCK_1US`.
-    5. Schedule first system tick IRQ: `tick + 100 ms`.
-    6. Write `0x68` to address 0xF04.
-    7. Read or generate 6-byte MAC from the `Mac` region (`FLASH_MAP.region(RegionKind::Mac).start`). If flash reads `0xFFFFFFFF`, generate random MAC via `rand()` and write to flash.
-    8. Copy MAC into `PKT_ADV.adv_a`.
-    9. Configure advertisement data via `rf_link_slave_set_adv()`.
-    10. Load pairing keys from flash via `pair_load_key()`.
-    11. Set RF access code to `PAIR_AC` (mesh access code).
-    12. Set device address in packet templates.
-    13. Enable advertising: `BLE_PERIPHERAL_ADVERTISING_ENABLED = true`.
-    14. Load group addresses from flash via `retrieve_dev_grp_address()`.
-    15. Init mesh node table via `mesh_node_table_init()`.
-    16. Publish the device info record (MAC + build version + CRC16) at `0x808004`.
-        The platform writes it via `tlsr8266_hal::mcu::ident::write_device_ident`
-        immediately after the MAC is retrieved; the radio no longer writes it.
-15. **Spawn the per-owner tasks** — `mesh_packet_sender`, `mesh_packet_rcv`,
-    `uart_rx`, `uart_tx`, `light_manager`, `panic_check`. The two UART tasks are
-    the platform's `uart::runtime` loops (`define_platform_tasks!` wrappers);
-    `uart_tx` parks on `UART_STARTED_SIGNAL` until the first valid host frame
-    arrives, so a headless light never retries DMA TX for the boot banners.
-16. **Enable interrupts** — `irq_enable()`: write 1 to `reg_irq_en` (0x643).
-17. **Send boot notification** — broadcast `LGT_POWER_ON` mesh message to address 0xFFFF.
-18. **Enter the heartbeat loop** — the product's `main_loop` awaits
-    `Timer::after(LOOP_INTERVAL_US)`, calls the platform's
-    `runtime::main_loop_iteration` (heartbeat, watchdog clear, drop report, UART
-    error clear and the factory-reset timing window) and then runs
-    `light_user_func`, `rf_link_slave_proc` and `led_indicate_step`. `HEARTBEAT`
-    is the `AtomicU32` in `tlsr8266_platform::runtime`.
-19. **Idle stall** — when no task is runnable, `Executor::run` writes
-    `reg_pwdn_ctrl` (0x6F) = `0x80` (`FldPwdnCtrl::Sleep`) with the wakeup mask
-    set to `reg_irq_mask & 0x00FF_FFFF`. The core sleeps until an enabled
-    interrupt fires; in the idle case that is the TMR0 alarm the embassy time
-    driver arms for the next deadline (capped at 1 s). `EXECUTOR_POLLS` counts
-    loop iterations, `EXECUTOR_STALLS` counts parks, and
-    `EXECUTOR_LOST_WAKES` counts parks that returned with no enabled source
-    latched (see [swire.md](swire.md)).
+5. **`runtime::platform_init(identity, mesh)`** — everything a product needs
+   before it touches its own hardware:
+   1. **Clock init** — `clock_init()`:
+      1. Write `0xFF000000 | USB_EN` to `reg_rst_clk0` (0x060) — assert resets, enable USB clock.
+      2. Auto-detect the crystal: `detect_xtal_is_16mhz()` runs inside
+         `critical_section::with`. It saves `reg_clk_sel`, switches the source to
+         the crystal pad (`SEL_16M_PAD`, divider 0), aligns to a `32K_RC` tick
+         edge, counts system ticks over a fixed `32K_RC` window (~1 ms), restores
+         the saved `reg_clk_sel`, and caches the verdict in `IS_16MHZ_XTAL`
+         (`is_16mhz_xtal()`). A bounded or failed measurement reports 12 MHz so the
+         board still boots.
+      3. Write clock source = `SEL_HS_DIV` (1), divider = 6 to `reg_clk_sel` (0x066) → 192 MHz ÷ 6 = 32 MHz.
+      4. Write `reg_tmr_ctrl` (0x620) — enable Timer 0, set watchdog capture = `2000 × 32000 >> 18`, enable watchdog.
+   2. **DMA init** — `dma_init()`: write 0 to `reg_dma_chn_irq_msk` (0x521) — disable all DMA IRQs.
+   3. **GPIO init** — `gpio_init()`: for each port PA–PF:
+      1. Write `setting1` register (input enable, output enable inverted, initial output).
+      2. Write `setting2` register (drive strength, GPIO/peripheral function select).
+      3. Write analog registers 0x0A–0x14 for pull-up/pull-down configuration (2 bits per pin via `analog_write()`).
+   4. **IRQ init** — `irq_init()`: write `0x2002` (`TMR1_EN | ZB_RT_EN`) to `reg_irq_mask` (0x640).
+   5. **TMR0 and USB pull-up** — `usb_dp_pullup_en(true)`,
+      `irq_enable_tmr0()` and `tmr0_configure_and_enable(CLOCK_SYS_CLOCK_1S)`.
+      TMR0 is the platform's time base (the embassy deadlines, the 64-bit clock
+      overflow and the OTA supervision tick), so no product claims it.
+   6. **UART transport init** — `tlsr8266_platform::uart::init()` configures the
+      peripheral (GPIO, DMA buffers, 115200 baud) before the first log line, so the
+      boot banner reaches a host that is already attached. It is the only UART boot
+      call: the transport, its queues and its command routing all live in
+      `tlsr8266-platform`, so there are no seams left to wire around it.
+   7. **Boot reset reason** — `boot_init()` reads the retained sentinel and
+      breadcrumb, classifies the previous boot (clean, watchdog or panic) and
+      re-arms the sentinel. It prints nothing: the platform prints the
+      `[WD_RESET]` / `[PANIC]` line itself (`log_boot_reset_reason`, called right
+      after `boot_init`), and the product prints its own
+      `Booting FW version <n>, xtal: 12MHz|16MHz` banner once `platform_init`
+      returns.
+   8. **Radio config and GATT identity** — `install_config(identity, mesh)`
+      installs `RadioConfig { vendor_id }` from the identity, remembers the
+      product's `FirmwareIdentity` and `MeshDefaults`, and seeds the pairing
+      credentials and the platform-owned GATT identity buffers,
+      so the first advertisement carries the vendor id and the first GATT read the
+      configured names and version. There is no separate GATT profile
+      initialisation call: the 28-handle profile is a compile-time `.rodata`
+      constant. There are no callback seams to register: the last one
+      (`light::set_status_update_hook`) was deleted in F-14 (#125).
+6. **Product hardware init** — the product's own code, after the platform
+   peripherals exist and before the radio starts. The lamp configures TMR1, both
+   PWM channels, their pins and the flash-store restore (`light_hw_init()`); the
+   fixture has no hardware to bring up.
+7. **`runtime::start::<P>(&spawner, power, status)`** — the ordered platform
+   steps, then the platform task set, then interrupts on:
+   1. **RF driver init** — `rf_drv_init(true, FLASH_MAP.region(RegionKind::Mac).start)`:
+      the second argument is the MAC region's start address, the calibration
+      sector the driver reads its power table from.
+      1. Read deep-sleep flag from analog register 0x3F, mask with 0x40.
+      2. Load the `TBL_RF_INI` entries — all 61 on a 16 MHz part, the first 57 on a 12 MHz part (selected by `is_16mhz_xtal()`); each entry is an `(address, data, command)` tuple written to the appropriate register or analog address (command 0xC3 = digital register write, command 0xC8 = analog register write).
+      3. Load the first 6 AGC table entries from `TBL_AGC` (7 defined; the loop takes 6) into `reg_rf_rx_gain_agc` (0x480, indexed).
+      4. Read power calibration bytes from flash in the `Mac` region (`FLASH_MAP.region(RegionKind::Mac).start`) at `+ 0x11` and `+ 0x12`. If valid (≠ 0xFF):
+         - Set `RF_TP_BASE` from byte at offset 0x11.
+         - Calculate `RF_TP_GAIN = ((RF_TP_BASE − 0x19) << 8) / 80` if base > 0x19, else 0.
+         - Secondary calibration at offset 0x12 may override gain calculation.
+   2. **OTA staging check** — `ota::check_ota_area_startup()` runs the boot rule in §15.7.
+   3. **Pairing and transmit power** — `rf_link_slave_pairing_enable(true)`, then
+      `rf_set_power_level_index(power as u32)` from the product's `RfPower`.
+   4. **Mesh re-pair state** — `mesh::repair::mesh_pair_init()`.
+   5. **Identity and address table** — `retrieve_dev_grp_address()` (loads or
+      generates the MAC in the `Mac` region, then scans the device/group address
+      log), `mesh::node::init_table()` and `publish_device_ident()` (MAC + build
+      version into the SRAM identity record at `0x808004`; the radio no longer
+      writes it).
+   6. **Radio link start** — `rf_link_slave_init::<PlatformRadio<P>>(40_000)`:
+      1. Call `blc_ll_init_basic_mcu()`:
+         - `reg_rf_sys_timer_config` (0xF0A) = 700.
+         - DMA2 address → `LIGHT_RX_BUFF[0]`, DMA2 control = 0x104.
+         - `reg_dma_chn_irq_msk` = 0.
+         - Enable `ZB_RT_EN` in `reg_irq_mask`.
+         - Enable system tick mode bit 1 in `reg_system_tick_mode`.
+         - `reg_rf_irq_mask` = 0, then `reg_rf_irq_status` = 0xFFFE, then `reg_rf_irq_mask` = `IRQ_RX | IRQ_TX`.
+         - Set system tick IRQ with bit 31 set.
+         - `reg_rf_timing_config` (0xF2C) = 0xC00.
+      2. Set `CURRENT_RF_STATE = Advertising`.
+      3. Set `BLE_PERIPHERAL_LINK_STATE = Disconnected`.
+      4. Set `MESH_LISTEN_INTERVAL_US = interval × CLOCK_SYS_CLOCK_1US`.
+      5. Schedule the first system tick IRQ at `now + 100 ms`
+         (`SLAVE_CONNECTED_TICK`), then write `0x68` to
+         `reg_rf_tx_wail_settle_time_lo` (0xF04).
+      6. Take the platform's link-identity snapshot
+         (`RadioCoexistence::link_identity()`): MAC into `PKT_ADV.adv_a`,
+         advertisement data via `rf_link_slave_set_adv()`, credentials via
+         `reload_security()`, mesh access code via `rf_set_ble_access_code()`.
+         The radio never reads or writes the address flash log.
+      7. Enable advertising: `BLE_PERIPHERAL_ADVERTISING_ENABLED = true`.
+   7. **Factory-reset boot sequence** — `factory_reset::handle_boot_sequence::<P>()`.
+      A boot that completes a five-cycle factory reset reboots inside `start`.
+   8. **Advertisement** — `advertising::publish()`, now that the MAC and the
+      identity are loaded.
+   9. **Initial status** — `mesh::node::update_local_status(status)` publishes the
+      product's two status bytes into the node table.
+   10. **Security** — `set_security_enabled(true)`.
+   11. **Breadcrumb** — `record_breadcrumb(CRUMB_INIT_DONE)`.
+   12. **Platform task set** — `spawn_platform_tasks::<P>(spawner)` starts
+       `mesh_tx`, `mesh_rx`, `uart_rx`, `uart_tx`, then the one-shot
+       `panic_check`. The two UART tasks are the platform's `uart::runtime` loops
+       (`define_platform_tasks!` wrappers); `uart_tx` parks on
+       `UART_STARTED_SIGNAL` until the first valid host frame arrives, so a
+       headless light never retries DMA TX for the boot banners.
+   13. **Enable interrupts and report** — `enable_and_report()`: `irq_enable()`
+       (write 1 to `reg_irq_en`, 0x643), `record_breadcrumb(CRUMB_MAIN_LOOP)` and
+       one `LGT_POWER_ON` broadcast to address 0xFFFF.
+8. **Product loop** — after `start` returns, the product runs its own boot work
+   (the lamp prints `MAC Address:` and spawns `light_manager`) and then loops: it
+   awaits `Timer::after(LOOP_INTERVAL_US)`, calls
+   `runtime::main_loop_iteration::<P>()` (heartbeat, watchdog clear, drop report,
+   UART error clear, the factory-reset timing window, `mesh_pair_proc_effect` and
+   `rf_link_slave_proc`) and then does its own work (lamp: flash-store save and
+   `led_indicate_step`; fixture: `report_if_due()`). Each product owns its
+   cadence; 10 ms is the deployed one. `HEARTBEAT` is the `AtomicU32` in
+   `tlsr8266_platform::runtime`.
+9. **Idle stall** — when no task is runnable, `Executor::run` writes
+   `reg_pwdn_ctrl` (0x6F) = `0x80` (`FldPwdnCtrl::Sleep`) with the wakeup mask
+   set to `reg_irq_mask & 0x00FF_FFFF`. The core sleeps until an enabled
+   interrupt fires; in the idle case that is the TMR0 alarm the embassy time
+   driver arms for the next deadline (capped at 1 s). `EXECUTOR_POLLS` counts
+   loop iterations, `EXECUTOR_STALLS` counts parks, and
+   `EXECUTOR_LOST_WAKES` counts parks that returned with no enabled source
+   latched (see [swire.md](swire.md)).
 
 ### 3.2 RF Init Table (TBL_RF_INI) — Full Contents
 
@@ -883,6 +967,10 @@ Additional sources enabled at runtime:
 | System Timer | `SYSTEM_TIMER` (bit 20) | BLE state machine tick (enabled during `blc_ll_init_basic_mcu`) |
 | Timer 0 | `TMR0_EN` (bit 0) | 64-bit clock overflow + OTA timeout |
 
+The GPIO pin interrupt (`GPIO_EN`, bit 18) is the only other product-available
+source. The platform never unmasks it: a product that claims a pin arms that pin
+(`gpio_set_interrupt_en`) and `irq_enable_gpio()` itself.
+
 ### 6.2 Global Interrupt Control
 
 | Operation | Code |
@@ -935,21 +1023,28 @@ LLVM fork).
 - The C function sees a normal calling environment on entry.
 - The function **must reside in RAM** (`.ram_code` section) because the flash instruction cache may be disabled during RF operations.
 - The startup code allocates a dedicated IRQ stack sized to the exact rounded worst case across the gated images: **0x700 bytes (1792 B)** (`IRQ_STK_SIZE`), and sets `r13` to the top-of-stack in IRQ mode (`mode = 0x12`). No stack setup is required in `irq_handler` itself. `make stack-check` fails if the measured IRQ maximum exceeds `IRQ_STK_SIZE`; `make stack-size-check` fails unless the constant equals `round_up(max IRQ max, 0x100)`.
+- `irq_handler` is not hand-written: `tlsr8266_platform::entry!` emits it, with `#[no_mangle]` and `#[link_section = ".ram_code"]`, for the product type it is given (`rust/crates/tlsr8266-platform/src/entry.rs`).
 
 ### 6.4 IRQ Dispatch Flow (`irq_handler`)
 
-`irq_handler()` is placed in `.ram_code`. `irq_handler` itself lives in
-`rust/src/irq.rs` (the product's fan-out: it reads the pending sources and
-calls the owner of each) and delegates the RF path to
-`tlsr8266_radio::irq::handle_rf_irq`, the BLE system-timer path to
-`tlsr8266_radio::irq::handle_ble_system_timer_irq` (through a product-side
-out-of-line shim so the IRQ stack gate can measure the chain), the TMR0 time
-base and OTA supervision to `tlsr8266_platform::runtime::service_tmr0`, and the
-UART path to `tlsr8266_platform::uart::take_rx_and_ack_tx_irq`. Execution
-sequence:
+`irq_handler()` is placed in `.ram_code`. `irq_handler`, the exported fan-out
+`tlsr8266_handle_system_interrupts` and the short out-of-line
+`handle_system_timer_irq` shim are all generated by
+`tlsr8266_platform::entry!` (`rust/crates/tlsr8266-platform/src/entry.rs`); no
+product has an `irq.rs`. `irq_handler` brackets the dispatch with the platform's
+`isr_timing_start`/`isr_timing_end` (a no-op unless the platform's `rtt` feature
+is on), delegates the RF path to `tlsr8266_radio::irq::handle_rf_irq`, and calls
+the fan-out. The fan-out reads the pending sources and calls the owner of each:
+the BLE system-timer path goes to `tlsr8266_radio::irq::handle_ble_system_timer_irq`
+through the out-of-line shim, TMR0's time base and OTA supervision to
+`tlsr8266_platform::runtime::service_tmr0`, the product-owned sources to
+`tlsr8266_platform::runtime::service_product_irq`, and the UART path to
+`tlsr8266_platform::uart::take_rx_and_ack_tx_irq`.
+
+Execution sequence:
 
 ```
-irq_handler()
+irq_handler()                                   ; .ram_code, entry!-generated
 ├── Read reg_rf_irq_status (0xF20)
 ├── If IRQ_TX set:
 │   └── handle_rf_transmission_complete()
@@ -969,9 +1064,10 @@ irq_handler()
 │           ├── Advertising: handle scan req (cmd=3) or connect req (cmd=5)
 │           ├── Mesh: handle_mesh_packet (decrypt, deduplicate, forward)
 │           └── Connected/Receiving: handle_ble_connection_data (SN check, timing adjust)
-└── handle_system_interrupts()
+└── tlsr8266_handle_system_interrupts()          ; entry!-generated fan-out
     ├── SYSTEM_TIMER IRQ (reg_irq_src bit 20):
     │   ├── Clear: write 0x00100000 to reg_irq_src (0x648)
+    │   ├── handle_system_timer_irq() → handle_ble_system_timer_irq::<PlatformRadio<P>>()
     │   └── Dispatch based on CURRENT_RF_STATE:
     │       ├── Advertising → handle_ble_advertisement_state()
     │       ├── Connected → handle_ble_connected_state()
@@ -979,17 +1075,29 @@ irq_handler()
     │       ├── MeshListening → handle_mesh_listening_state()
     │       └── Idle → (no action)
     ├── Timer 0 IRQ (reg_tmr_sta bit 0):
-    │   ├── Clear: write 0x01 to reg_tmr_sta (0x623)
-    │   ├── Advance 64-bit clock
-    │   └── OTA timeout decrement (if active)
-    ├── Timer 1 IRQ (reg_tmr_sta bit 1):
-    │   ├── Clear: write 0x02 to reg_tmr_sta (0x623)
-    │   └── Call light::transition_step()
+    │   └── service_tmr0::<P>() (#[inline(always)])
+    │       ├── Clear: write 0x01 to reg_tmr_sta (0x623)
+    │       ├── Deliver expired embassy timers and re-arm TMR0
+    │       └── Mesh OTA supervision countdown (ota::on_1s_tick)
+    ├── Product sources — IrqSources::product(), TMR1 and GPIO only:
+    │   ├── TMR1 pending: tmr1_ack_irq() (write 0x02 to reg_tmr_sta, 0x623)
+    │   ├── GPIO pending: irq_ack_gpio() (write BIT(18) to reg_irq_src)
+    │   └── Product::on_irq(ProductIrqSources) once, with the acknowledged set
+    │       (lamp: light::transition_step() when TMR1 fired)
     └── UART IRQ:
         └── Call tlsr8266_platform::uart::take_rx_and_ack_tx_irq()
             (frame queued for uart_rx; CRC, bridge start and
              status-report enabling run in that task)
 ```
+
+**Surviving-symbol rule.** The stack gate builds its call graph from ELF symbols
+only, so the dispatch layer must expose exactly three symbols: `irq_handler`,
+`tlsr8266_handle_system_interrupts` (in `OPT_PRESERVE_ROOTS` and the stack gate's
+strict indirect allowlist) and the `handle_system_timer_irq` shim, with the edge
+`tlsr8266_handle_system_interrupts → handle_system_timer_irq`. `service_tmr0` and
+`service_product_irq` are `#[inline(always)]` so that edge does not exist, and a
+stack-gate tripwire fails the build if any symbol whose demangled name starts with
+`tlsr8266_platform::runtime::service_` survives into the image.
 
 **Interrupt clear values (write-1-to-clear):**
 
@@ -1910,7 +2018,7 @@ When the last packet is received (`cur_idx == ota_pkt_total`):
 3. Verify that at least 3 packets were received.
 4. All checks passed → `OtaState::Ok` → device reboots and applies the staged firmware.
 
-The firmware itself never compares versions and cannot reject a downgrade — `rust/src/ota/mod.rs` checks only the packet count and CRC. The version check is entirely host-side and runs *before* the first packet is sent: the Python tools read the device version (Firmware Revision characteristic over BLE, `OTA_START_RESP` over UART) and the new version from image offset 2, then refuse to transfer when `dev_ver >= fw_ver` unless `--force` is given (`flash_fw.py`, `flash_fw_uart.py`).
+The firmware itself never compares versions and cannot reject a downgrade — the platform's OTA engine (§15.7; `rust/crates/tlsr8266-platform/src/ota/`) checks only the packet count and CRC. The boot copy's configuration is `tlsr8266_platform::ota::BOOT_CONFIG`, a platform `const`. The version check is entirely host-side and runs *before* the first packet is sent: the Python tools read the device version (Firmware Revision characteristic over BLE, `OTA_START_RESP` over UART) and the new version from image offset 2, then refuse to transfer when `dev_ver >= fw_ver` unless `--force` is given (`flash_fw.py`, `flash_fw_uart.py`).
 
 ### 15.6 Version Word
 
@@ -2094,7 +2202,7 @@ All connection timing is expressed in units of **1250 µs** (one BLE slot = 1250
 | Parameter | Value | Notes |
 |-----------|-------|-------|
 | ADV channel sequence | 37 → 38 → 39 | Fixed BLE primary advertising channels |
-| IRQ timer source | Timer 1 | `FLD_IRQ::TMR1_EN` |
+| IRQ timer source | Timer 1 | `FLD_IRQ::TMR1_EN`, forwarded to `Product::on_irq` |
 | RF IRQ source | ZigBee/BLE RT | `FLD_IRQ::ZB_RT_EN` |
 
 ### 18.4 OTA Timing

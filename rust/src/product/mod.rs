@@ -36,14 +36,16 @@ impl Product for LightProduct {
         events::on_event(event)
     }
 
+    fn on_irq(sources: tlsr8266_platform::api::ProductIrqSources) {
+        if sources.is_tmr1() {
+            crate::light::transition_step();
+        }
+    }
+
     fn on_pre_reboot(indication: RebootIndication) {
         events::on_pre_reboot(indication)
     }
 }
-
-pub type LightPlatformRadio = tlsr8266_platform::coex::PlatformRadio<LightProduct>;
-
-tlsr8266_platform::define_platform_tasks!(light_platform_tasks, LightProduct);
 
 #[cfg(test)]
 mod tests {
@@ -60,6 +62,9 @@ mod tests {
             core::mem::size_of::<tlsr8266_platform::gatt::PlatformGatt<LightProduct>>(),
             0
         );
-        assert_eq!(core::mem::size_of::<LightPlatformRadio>(), 0);
+        assert_eq!(
+            core::mem::size_of::<tlsr8266_platform::coex::PlatformRadio<LightProduct>>(),
+            0
+        );
     }
 }

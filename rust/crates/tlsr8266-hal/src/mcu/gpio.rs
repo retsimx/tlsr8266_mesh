@@ -2,12 +2,13 @@ use crate::mcu::gpio::GPIO_PIN_TYPE::*;
 use crate::BIT;
 use crate::{BM_CLR, BM_SET};
 use tlsr8266_pac::{
-    read_reg_gpio_gpio_func, read_reg_gpio_oen, read_reg_gpio_out, write_reg_gpio_gpio_func,
+    read_reg_gpio_gpio_func, read_reg_gpio_in, read_reg_gpio_irq_wakeup_en, read_reg_gpio_oen,
+    read_reg_gpio_out, read_reg_gpio_pol, write_reg_gpio_gpio_func, write_reg_gpio_irq_wakeup_en,
     write_reg_gpio_oen, write_reg_gpio_out, write_reg_gpio_pa_setting1, write_reg_gpio_pa_setting2,
     write_reg_gpio_pb_setting1, write_reg_gpio_pb_setting2, write_reg_gpio_pc_setting1,
     write_reg_gpio_pc_setting2, write_reg_gpio_pd_setting1, write_reg_gpio_pd_setting2,
     write_reg_gpio_pe_setting1, write_reg_gpio_pe_setting2, write_reg_gpio_pf_setting1,
-    write_reg_gpio_pf_setting2,
+    write_reg_gpio_pf_setting2, write_reg_gpio_pol,
 };
 
 pub const RF_FAST_MODE_1M: u8 = 1;
@@ -974,6 +975,125 @@ pub fn gpio_write(pin: u32, value: u32) {
     write_reg_gpio_out(val, reg_offset);
 }
 
+/// Enables or disables the interrupt for a GPIO pin.
+///
+/// This function arms the per-pin interrupt enable bit so that a level or edge
+/// change on the pin raises the shared GPIO interrupt (`FLD_IRQ::GPIO_EN`).
+/// The global source still has to be unmasked with
+/// `irq_i::irq_enable_gpio`.
+///
+/// # Parameters
+///
+/// * `pin` - The GPIO pin identifier (e.g. GPIO_PA0, GPIO_PB3, etc.)
+/// * `enable` - `true` arms the pin interrupt, `false` disarms it
+///
+/// # Algorithm
+///
+/// 1. Extract the pin bit from the pin identifier
+/// 2. Calculate the register offset based on the port number
+/// 3. Set or clear that bit in the port's interrupt enable register
+/// 4. Write the register back
+///
+/// # Notes
+///
+/// * Pin format: 0xPBB where P is port (0-5 for A-F) and BB is bit mask
+/// * The register is per-port: `0x587 + port * 8`, i.e. the byte at
+///   `0x587` for port A, `0x58F` for port B, `0x597` for port C, and so on.
+/// * Read-modify-write, so the other pins of the same port keep their setting
+/// * Host-tested only: no in-tree user drives a real pin interrupt yet
+pub fn gpio_set_interrupt_en(pin: u32, enable: bool) {
+    // Extract the bit position from the pin identifier
+    let bit = (pin & 0xff) as u8;
+
+    // Calculate the register offset based on port number
+    let reg_offset = (pin >> 8) << 3;
+
+    // Read current register value
+    let mut val = read_reg_gpio_irq_wakeup_en(reg_offset);
+
+    if enable {
+        BM_SET!(val, bit);
+    } else {
+        BM_CLR!(val, bit);
+    }
+
+    write_reg_gpio_irq_wakeup_en(val, reg_offset);
+}
+
+/// Selects the interrupt polarity of a GPIO pin.
+///
+/// # Parameters
+///
+/// * `pin` - The GPIO pin identifier (e.g. GPIO_PA0, GPIO_PB3, etc.)
+/// * `falling` - `true` selects the falling edge (low level), `false` selects
+///   the rising edge (high level)
+///
+/// # Algorithm
+///
+/// 1. Extract the pin bit from the pin identifier
+/// 2. Calculate the register offset based on the port number
+/// 3. Set the bit for `falling == true`, clear it otherwise
+/// 4. Write the register back
+///
+/// # Notes
+///
+/// * Pin format: 0xPBB where P is port (0-5 for A-F) and BB is bit mask
+/// * The register is per-port: `0x584 + port * 8`
+/// * 1 in `reg_gpio_pol` selects falling edge / low level per the PAC comment,
+///   which follows the vendor SDK; this is unverified on silicon
+/// * Read-modify-write, so the other pins of the same port keep their polarity
+pub fn gpio_set_interrupt_pol(pin: u32, falling: bool) {
+    // Extract the bit position from the pin identifier
+    let bit = (pin & 0xff) as u8;
+
+    // Calculate the register offset based on port number
+    let reg_offset = (pin >> 8) << 3;
+
+    // Read current register value
+    let mut val = read_reg_gpio_pol(reg_offset);
+
+    if falling {
+        BM_SET!(val, bit);
+    } else {
+        BM_CLR!(val, bit);
+    }
+
+    write_reg_gpio_pol(val, reg_offset);
+}
+
+/// Reads the digital level of a GPIO pin.
+///
+/// # Parameters
+///
+/// * `pin` - The GPIO pin identifier (e.g. GPIO_PA0, GPIO_PB3, etc.)
+///
+/// # Returns
+///
+/// * `true` if the pin currently reads high, `false` if it reads low
+///
+/// # Algorithm
+///
+/// 1. Extract the pin bit from the pin identifier
+/// 2. Calculate the register offset based on the port number
+/// 3. Read the port's input register and test that bit
+///
+/// # Notes
+///
+/// * Pin format: 0xPBB where P is port (0-5 for A-F) and BB is bit mask
+/// * The register is per-port: `0x580 + port * 8`
+/// * This read is the only non-setter on this surface, and it is required: the
+///   GPIO interrupt is one shared source (`FLD_IRQ::GPIO_EN`), so a handler
+///   cannot tell which pin fired without reading the pin state
+pub fn gpio_read(pin: u32) -> bool {
+    // Extract the bit position from the pin identifier
+    let bit = (pin & 0xff) as u8;
+
+    // Calculate the register offset based on port number
+    let reg_offset = (pin >> 8) << 3;
+
+    read_reg_gpio_in(reg_offset) & bit != 0
+}
+
 #[cfg(test)]
 #[coverage(off)]
 mod tests {
@@ -1299,5 +1419,148 @@ mod tests {
                 value: 0x00,
             }]
         );
+    }
+
+    // Interrupt-surface tests. The three per-port interrupt/input registers are
+    // addressed as `0x58x + port * 8`, exactly like the setters above.
+
+    /// Base addresses of the per-port interrupt and input registers.
+    const GPIO_IN: u32 = 0x580;
+    const GPIO_POL: u32 = 0x584;
+    const GPIO_IRQ_EN: u32 = 0x587;
+
+    /// Tests that `gpio_set_interrupt_en` sets and clears only the pin's bit.
+    ///
+    /// # Notes
+    ///
+    /// * GPIO_PC3 is `0x203`, so the port C offset is `(0x203 >> 8) << 3 = 16`
+    ///   and the register is `0x587 + 16 = 0x597`
+    /// * A neighbouring port (B, offset 8) is seeded too and must stay untouched
+    #[test]
+    fn test_gpio_set_interrupt_en_sets_and_clears_the_pin_bit() {
+        const PORT_B_OFFSET: u32 = 8;
+        const PORT_C_OFFSET: u32 = 16;
+
+        reset_fakes();
+        FakeMmio::set_reg8(GPIO_IRQ_EN + PORT_C_OFFSET, 0xF7); // PC3's bit clear
+        FakeMmio::set_reg8(GPIO_IRQ_EN + PORT_B_OFFSET, 0xF7);
+        FakeMmio::clear_writes();
+
+        gpio_set_interrupt_en(GPIO_PC3 as u32, true);
+
+        assert_eq!(FakeMmio::reg8(GPIO_IRQ_EN + PORT_C_OFFSET), 0xFF);
+        assert_eq!(
+            FakeMmio::writes(),
+            vec![RegWrite {
+                addr: (GPIO_IRQ_EN + PORT_C_OFFSET) | REG_BASE_ADDR,
+                width: 1,
+                value: 0xFF,
+            }]
+        );
+
+        FakeMmio::set_reg8(GPIO_IRQ_EN + PORT_C_OFFSET, 0xFF);
+        FakeMmio::clear_writes();
+
+        gpio_set_interrupt_en(GPIO_PC3 as u32, false);
+
+        assert_eq!(FakeMmio::reg8(GPIO_IRQ_EN + PORT_C_OFFSET), 0xF7);
+        assert_eq!(
+            FakeMmio::writes(),
+            vec![RegWrite {
+                addr: (GPIO_IRQ_EN + PORT_C_OFFSET) | REG_BASE_ADDR,
+                width: 1,
+                value: 0xF7,
+            }]
+        );
+        assert_eq!(
+            FakeMmio::reg8(GPIO_IRQ_EN + PORT_B_OFFSET),
+            0xF7,
+            "the neighbouring port's register is untouched"
+        );
+    }
+
+    /// Tests that `gpio_set_interrupt_pol` sets and clears the polarity bit.
+    ///
+    /// # Notes
+    ///
+    /// * GPIO_PB5 is `0x105`, so the port B offset is 8 and the register is
+    ///   `0x584 + 8 = 0x58C`
+    /// * `falling == true` sets the bit, which the PAC documents as falling
+    ///   edge / low level (unverified on silicon)
+    #[test]
+    fn test_gpio_set_interrupt_pol_sets_the_falling_bit() {
+        const PORT_B_OFFSET: u32 = 8;
+        const PORT_C_OFFSET: u32 = 16;
+
+        reset_fakes();
+        FakeMmio::set_reg8(GPIO_POL + PORT_B_OFFSET, 0xDF); // PB5's bit clear
+        FakeMmio::set_reg8(GPIO_POL + PORT_C_OFFSET, 0xDF);
+        FakeMmio::clear_writes();
+
+        gpio_set_interrupt_pol(GPIO_PB5 as u32, true);
+
+        assert_eq!(FakeMmio::reg8(GPIO_POL + PORT_B_OFFSET), 0xFF);
+        assert_eq!(
+            FakeMmio::writes(),
+            vec![RegWrite {
+                addr: (GPIO_POL + PORT_B_OFFSET) | REG_BASE_ADDR,
+                width: 1,
+                value: 0xFF,
+            }]
+        );
+
+        FakeMmio::set_reg8(GPIO_POL + PORT_B_OFFSET, 0xFF);
+        FakeMmio::clear_writes();
+
+        gpio_set_interrupt_pol(GPIO_PB5 as u32, false);
+
+        assert_eq!(FakeMmio::reg8(GPIO_POL + PORT_B_OFFSET), 0xDF);
+        assert_eq!(
+            FakeMmio::writes(),
+            vec![RegWrite {
+                addr: (GPIO_POL + PORT_B_OFFSET) | REG_BASE_ADDR,
+                width: 1,
+                value: 0xDF,
+            }]
+        );
+        assert_eq!(
+            FakeMmio::reg8(GPIO_POL + PORT_C_OFFSET),
+            0xDF,
+            "the neighbouring port's register is untouched"
+        );
+    }
+
+    /// Tests that `gpio_read` reads the pin's bit of the port input register.
+    ///
+    /// # Notes
+    ///
+    /// * GPIO_PC6 is `0x206`, so the port C input register is
+    ///   `0x580 + 16 = 0x590` and the bit under test is `0x40`
+    #[test]
+    fn test_gpio_read_reads_the_port_input_register() {
+        const PORT_B_OFFSET: u32 = 8;
+        const PORT_C_OFFSET: u32 = 16;
+
+        reset_fakes();
+        FakeMmio::set_reg8(GPIO_IN + PORT_C_OFFSET, 0x40);
+
+        assert!(gpio_read(GPIO_PC6 as u32), "PC6 reads high");
+
+        FakeMmio::set_reg8(GPIO_IN + PORT_C_OFFSET, 0xBF);
+
+        assert!(
+            !gpio_read(GPIO_PC6 as u32),
+            "only the pin's own bit counts, not the rest of the port"
+        );
+
+        // A high neighbouring port must not make a low pin read high.
+        FakeMmio::set_reg8(GPIO_IN + PORT_C_OFFSET, 0x00);
+        FakeMmio::set_reg8(GPIO_IN + PORT_B_OFFSET, 0xFF);
+
+        assert!(!gpio_read(GPIO_PC6 as u32), "PC6 reads low");
+
+        FakeMmio::set_reg8(GPIO_IN + PORT_C_OFFSET, 0xFF);
+
+        assert!(gpio_read(GPIO_PC6 as u32), "PC6 reads high again");
     }
 }

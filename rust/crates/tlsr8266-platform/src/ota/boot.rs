@@ -52,6 +52,34 @@ pub struct OtaBootConfig {
     pub sector_size: u32,
 }
 
+/// The boot copier's configuration, built only from platform constants.
+///
+/// Deliberately a `const`, never a `static`: a static would land in `.rodata`,
+/// which the copy itself erases, so the config must reach
+/// [`handle_ota_update`] by value before sector zero is gone.
+pub const BOOT_CONFIG: OtaBootConfig = OtaBootConfig {
+    ready_flag_addr: super::storage::flash_layout::FLASH_ADR_OTA_READY_FLAG,
+    ready_flag_value: super::storage::flash_layout::FLASH_OTA_READY_FLAG,
+    header_bin_size_offset: super::storage::flash_layout::HEADER_BIN_SIZE_OFFSET,
+    staging_addr: crate::config::FLASH_MAP
+        .region(crate::config::RegionKind::OtaStaging)
+        .start,
+    max_image_bytes: super::storage::flash_layout::FW_SIZE_MAX_K * 1024,
+    sector_size: crate::config::SECTOR_SIZE,
+};
+
+// The by-value boot configuration must agree with the published flash layout
+// contract: the copier would otherwise look for the sentinel in the wrong
+// sector, copy from the wrong address, or accept an impossible image size.
+const _: () =
+    assert!(BOOT_CONFIG.ready_flag_addr == super::storage::flash_layout::FLASH_ADR_OTA_READY_FLAG);
+const _: () =
+    assert!(BOOT_CONFIG.ready_flag_value == super::storage::flash_layout::FLASH_OTA_READY_FLAG);
+const _: () = assert!(
+    BOOT_CONFIG.max_image_bytes == super::storage::flash_layout::FW_SIZE_MAX_K * 1024,
+    "the image ceiling must stay the published staging-area bound"
+);
+
 /// Stage tag: the pre-erase header page read.
 const STAGE_HEADER: u8 = 1;
 /// Stage tag: the in-loop page read.

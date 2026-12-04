@@ -212,11 +212,12 @@ the firmware's `{app,irq,light,product}` modules. A `fn(&Spawner)` *parameter*
 (`runtime::boot`) and `impl Fn` bounds remain legal.
 
 The boot-time configuration injection is
-`tlsr8266_platform::install_config(identity, radio)`: it installs the radio
-configuration, remembers the product's `FirmwareIdentity` and derives the rest
-of the boot state from the two — the default mesh credentials and the
-platform-owned GATT identity (device name, manufacturer/mesh name and firmware
-version, clamped into the buffers in `tlsr8266-platform/src/gatt/base.rs`).
+`tlsr8266_platform::install_config(identity, mesh)`: it derives the radio's
+vendor-only `RadioConfig { vendor_id }` from the identity, remembers the
+product's `FirmwareIdentity` and the `MeshDefaults` it is handed, and seeds the
+platform-owned GATT identity (device name, manufacturer, model and firmware
+version, clamped into the buffers in `tlsr8266-platform/src/gatt/base.rs`) from
+`identity` and the default mesh credentials from `mesh`.
 There is no separate GATT profile initialisation call; the 28-handle profile is
 a compile-time `.rodata` constant reached through
 `PlatformGatt::<P>::legacy_profile()`.

@@ -10,18 +10,17 @@ pub const DEVICE_NAME: &[u8] = b"Telink tLight";
 
 /// The product's manufacturer and model, carried in the firmware identity.
 ///
-/// The deployed GATT profile has no config-driven manufacturer or model
-/// characteristic (handle 11 serves the mesh network name and handle 13 a static
-/// legacy string), so these describe the product in the identity record without
-/// changing a served byte.
+/// Both strings reach the wire: the Device Information service serves them
+/// directly, handle 11 (0x2A29 Manufacturer Name) returning [`MANUFACTURER`] and
+/// handle 13 (0x2A24 Model Number) returning [`MODEL`], each clamped to its
+/// characteristic's maximum length (16 and 12 bytes). The platform owns the
+/// characteristics; the product supplies only the values.
 pub const MANUFACTURER: &str = "Telink";
 pub const MODEL: &str = "tLight";
 
-/// Capability flags carried in the firmware identity.
-///
-/// The deployed protocol negotiates no capability bits yet, so the word is zero
-/// rather than guessed.
-pub const CAPABILITIES: u16 = 0;
+// The model characteristic clamps at 12 bytes, so a longer string would be
+// served truncated instead of failing at review time.
+const _: () = assert!(MODEL.len() <= 12);
 
 pub const MAX_LUM_BRIGHTNESS_VALUE: u16 = 0x7fff;
 

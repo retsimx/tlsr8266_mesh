@@ -205,7 +205,9 @@ impl<P: Product> GattBackend for PlatformGatt<P> {
                 PlatformAttrId::FirmwareVersion => {
                     GattReadOutcome::Value(base::read_firmware_version(request.out))
                 }
-                PlatformAttrId::ModelNumber => copy_read_value(request.out, base::MODEL_ID_VALUE),
+                PlatformAttrId::ModelNumber => {
+                    GattReadOutcome::Value(base::read_model_number(request.out))
+                }
                 PlatformAttrId::MeshStatus => {
                     GattReadOutcome::Value(base::read_status(request.out))
                 }

@@ -2,8 +2,9 @@
 //!
 //! Every value here is the fixture's own: the manufacturer, model and device
 //! name are visibly not the lamp's, so an image of this product is
-//! identifiable on the wire and in a flash dump. The mesh credentials are
-//! likewise this product's, not the deployed lamp's.
+//! identifiable on the wire and in a flash dump. The manufacturer id, product
+//! id and MAC the platform advertises all come from these values, and the mesh
+//! credentials are likewise this product's, not the deployed lamp's.
 //!
 //! Flash addresses are not configuration: `tlsr8266_platform::config::FLASH_MAP`
 //! is their one source.
@@ -14,14 +15,17 @@ use tlsr8266_platform::config::{claims_are_valid, PeripheralClaim, PeripheralId}
 pub const DEVICE_NAME: &[u8] = b"Fixture Switch";
 
 /// The product's manufacturer and model, carried in the firmware identity.
+///
+/// Both strings reach the wire: the Device Information service serves them
+/// directly, handle 11 (0x2A29) returning [`MANUFACTURER`] and handle 13
+/// (0x2A24) returning [`MODEL`], each clamped to its characteristic's maximum
+/// length (16 and 12 bytes).
 pub const MANUFACTURER: &str = "Fixture Devices";
 pub const MODEL: &str = "FS-1";
 
-/// Capability flags carried in the firmware identity.
-///
-/// The deployed protocol negotiates no capability bits, so the word is zero
-/// rather than guessed.
-pub const CAPABILITIES: u16 = 0;
+// The model characteristic clamps at 12 bytes, so a longer string would be
+// served truncated instead of failing at review time.
+const _: () = assert!(MODEL.len() <= 12);
 
 /// Vendor id stamped on this product's frames: distinct from the lamp's 0x0211.
 pub const VENDOR_ID: u16 = 0x02A5;
@@ -87,16 +91,15 @@ pub const FIRMWARE_IDENTITY: tlsr8266_platform::config::FirmwareIdentity =
         manufacturer: MANUFACTURER,
         model: MODEL,
         name: DEVICE_NAME,
-        capabilities: CAPABILITIES,
     };
 
-/// The board configuration the radio layer runs with.
-pub const RADIO_CONFIG: tlsr8266_radio::RadioConfig = tlsr8266_radio::RadioConfig {
-    vendor_id: VENDOR_ID,
-    default_mesh_name: MESH_NAME,
-    default_mesh_pwd: MESH_PWD,
-    default_mesh_pwd_encode_sk: MESH_PWD_ENCODE_SK,
-    default_mesh_ltk: MESH_LTK,
-    out_of_mesh_name: OUT_OF_MESH,
-    pair_valid_flag: PAIR_VALID_FLAG,
-};
+/// The default mesh credentials the platform seeds its pairing buffers from.
+pub const MESH_DEFAULTS: tlsr8266_platform::config::MeshDefaults =
+    tlsr8266_platform::config::MeshDefaults {
+        name: MESH_NAME,
+        pwd: MESH_PWD,
+        pwd_encode_sk: MESH_PWD_ENCODE_SK,
+        ltk: MESH_LTK,
+        out_of_mesh_name: OUT_OF_MESH,
+        pair_valid_flag: PAIR_VALID_FLAG,
+    };

@@ -7,7 +7,7 @@ use embassy_executor::Spawner;
 use embassy_time::{Duration, Timer};
 
 use crate::config::*;
-use crate::light::effects::{adv_private_to_bytes, build_vendor_adv_data, led_indicate_step};
+use crate::light::effects::led_indicate_step;
 use crate::light::{device_status_update, LightFlashStore, PMW_MAX_TICK};
 use crate::product::{LightPlatformRadio, LightProduct};
 use crate::version::BUILD_VERSION;
@@ -23,10 +23,10 @@ use tlsr8266_platform::uprintln;
 use tlsr8266_radio::ble::connection::{
     light_check_tick_per_us, rf_link_slave_pairing_enable, rf_link_slave_proc,
 };
+use tlsr8266_radio::check_auth_timeout;
 use tlsr8266_radio::mesh_ll::adv::RfPower;
 use tlsr8266_radio::rf::drv_8266::{rf_drv_init, rf_link_slave_init, rf_set_power_level_index};
 use tlsr8266_radio::types::*;
-use tlsr8266_radio::{check_auth_timeout, radio_config, set_adv_private_data};
 
 // One shared packet window owns BLE status and OTA staging. Keep the platform
 // window depth and the 48-byte Packet layout in sync at compile time.
@@ -36,34 +36,36 @@ mesh_protocol::const_assert!(size_of::<[Packet; 16]>() == 768);
 /// The firmware identity the platform stamps on this image.
 ///
 /// The composition root is the one place the build version and the product's own
-/// strings meet. `name` is the GATT device name the platform serves, and the
-/// record is published in SRAM after the MAC is retrieved.
+/// strings meet. `name` is the GATT device name the platform serves, `manufacturer`
+/// and `model` are the Device Information strings, `product_id` is the scan
+/// response's product UUID, and the record is published in SRAM after the MAC is
+/// retrieved.
 pub(crate) const FIRMWARE_IDENTITY: tlsr8266_platform::config::FirmwareIdentity =
     tlsr8266_platform::config::FirmwareIdentity {
         vendor_id: VENDOR_ID,
-        product_id: 0,
+        product_id: 0x0002,
         firmware_version: BUILD_VERSION,
         manufacturer: MANUFACTURER,
         model: MODEL,
         name: DEVICE_NAME,
-        capabilities: CAPABILITIES,
     };
 
-/// The board configuration the radio layer runs with.
+/// The default mesh credentials this product installs at boot.
 ///
 /// `sdk/` may not name `crate::config` or `crate::version` (design 031 / C-9), so
 /// this composition root is the single place the two meet: `main_task` installs
-/// the identity and configuration before the radio starts, and the default is
-/// only the host-test fallback.
-pub(crate) const RADIO_CONFIG: tlsr8266_radio::RadioConfig = tlsr8266_radio::RadioConfig {
-    vendor_id: crate::config::VENDOR_ID,
-    default_mesh_name: crate::config::MESH_NAME,
-    default_mesh_pwd: crate::config::MESH_PWD,
-    default_mesh_pwd_encode_sk: crate::config::MESH_PWD_ENCODE_SK,
-    default_mesh_ltk: crate::config::MESH_LTK,
-    out_of_mesh_name: crate::config::OUT_OF_MESH,
-    pair_valid_flag: crate::config::PAIR_VALID_FLAG,
-};
+/// the identity and the credentials before the radio starts, and the default is
+/// only the host-test fallback. The radio owns nothing but the vendor id; the
+/// platform seeds its pairing buffers from these values.
+pub(crate) const MESH_DEFAULTS: tlsr8266_platform::config::MeshDefaults =
+    tlsr8266_platform::config::MeshDefaults {
+        name: MESH_NAME,
+        pwd: MESH_PWD,
+        pwd_encode_sk: MESH_PWD_ENCODE_SK,
+        ltk: MESH_LTK,
+        out_of_mesh_name: OUT_OF_MESH,
+        pair_valid_flag: PAIR_VALID_FLAG,
+    };
 
 /// The application's single root task.
 ///
@@ -90,7 +92,7 @@ pub async fn main_task(spawner: Spawner) {
     // Install the board configuration and the firmware identity before the
     // radio starts: the first advertisement must already carry the vendor id,
     // and the platform seeds the pairing and GATT identity buffers from them.
-    tlsr8266_platform::install_config(FIRMWARE_IDENTITY, RADIO_CONFIG);
+    tlsr8266_platform::install_config(FIRMWARE_IDENTITY, MESH_DEFAULTS);
 
     rf_drv_init(
         true,
@@ -242,16 +244,11 @@ pub fn user_init() -> LightFlashStore {
     // and reboots, so it does not return on target.
     tlsr8266_platform::factory_reset::handle_boot_sequence::<LightProduct>();
 
-    // Brand the device: the light subsystem builds the two private advertisement
-    // payloads from the loaded MAC, the configured vendor id and the device
-    // address, and the radio facade installs them together with the manufacturer
-    // bytes the advertisement filter matches on.
-    let (pri, rsp) = build_vendor_adv_data(
-        tlsr8266_platform::mesh::addressing::mac_id(),
-        radio_config().vendor_id,
-        tlsr8266_platform::mesh::addressing::device_address(),
-    );
-    set_adv_private_data(pri, &adv_private_to_bytes(&pri), rsp);
+    // Brand the device: the platform builds the two private advertisement
+    // payloads from the installed identity, the loaded MAC and the device
+    // address, and publishes the manufacturer bytes the advertisement filter
+    // matches on.
+    tlsr8266_platform::advertising::publish();
 
     device_status_update();
     tlsr8266_platform::set_security_enabled(true);
@@ -348,8 +345,7 @@ mod tests {
     use tlsr8266_radio::rf::drv_8266::BLE_PERIPHERAL_ADVERTISING_ENABLED;
     use tlsr8266_radio::rf::drv_8266::{BLE_SCAN_RESPONSE_INTERVAL_US, PKT_ADV};
     use tlsr8266_radio::{
-        adv_private_data, first_connection_timestamp, flash_config_index,
-        set_first_connection_timestamp,
+        first_connection_timestamp, flash_config_index, set_first_connection_timestamp,
     };
 
     // The map's sectors, so no test pins a flash address of its own.
@@ -859,9 +855,9 @@ mod tests {
         // the USB DP pull-up, TMR0 and the GPIO init that rewrites the port
         // register, so it runs before the register is seeded below.
         tlsr8266_platform::runtime::platform_init();
-        // The boot installs the identity and radio configuration before the
-        // radio starts; `user_init` then publishes the identity record.
-        tlsr8266_platform::install_config(FIRMWARE_IDENTITY, RADIO_CONFIG);
+        // The boot installs the identity and mesh defaults before the radio
+        // starts; `user_init` then publishes the identity record.
+        tlsr8266_platform::install_config(FIRMWARE_IDENTITY, MESH_DEFAULTS);
         // Seed the port C GPIO-function register after the boot's GPIO init, so
         // the product's `gpio_set_func` calls are observable.
         FakeMmio::set_reg8(REG_GPIO_PC_FUNC, 0xff);
@@ -969,13 +965,17 @@ mod tests {
             0xFE,
             "a blank sector must start the sequence at step 1"
         );
-        // The light subsystem built both payloads from the loaded MAC and this
-        // node's address, and the facade installed them together with the
-        // primary payload's manufacturer bytes.
-        let (pri, rsp) = adv_private_data();
-        // The manufacturer block the radio facade installs is present in the
-        // advertisement's AD payload.
-        let adv_bytes = adv_private_to_bytes(&pri);
+        // The platform built both payloads from the installed identity, the
+        // loaded MAC and this node's address, and `advertising::publish` installed
+        // the primary payload's manufacturer bytes.
+        let (pri, rsp) = tlsr8266_platform::advertising::payloads();
+        let adv_bytes = tlsr8266_platform::advertising::private_bytes(&pri);
+        assert_eq!(
+            adv_bytes,
+            [0x11, 0x02, 0x11, 0x02, mac[0], mac[1], mac[2], mac[3]],
+            "manufacturer data: vendor id twice, then the MAC prefix"
+        );
+        // The manufacturer block is present in the advertisement's AD payload.
         {
             let pkt = PKT_ADV.lock();
             assert!(
@@ -986,25 +986,25 @@ mod tests {
                 "the manufacturer data must be installed into the advertisement"
             );
         }
-        let (pri_manufacture, pri_uuid, pri_mac) =
-            (pri.manufacture_id, pri.mesh_product_uuid, pri.mac_address);
-        let (rsp_uuid, rsp_status, rsp_addr, rsp_rsv) =
-            (rsp.product_uuid, rsp.status, rsp.device_address, rsp.rsv);
-        assert_eq!(pri_manufacture, VENDOR_ID, "manufacturer id");
-        assert_eq!(pri_uuid, VENDOR_ID, "mesh product uuid");
+        let scan = tlsr8266_platform::advertising::scan_response_bytes(&rsp);
         assert_eq!(
-            pri_mac,
-            u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]),
-            "the primary payload carries the first four MAC bytes"
+            &scan[0..4],
+            &[0x11, 0x02, 0x11, 0x02],
+            "manufacturer id and mesh product uuid are the vendor id"
         );
-        assert_eq!(rsp_uuid, 0x02, "product uuid 0x02 = CCT light");
-        assert_eq!(rsp_status, 0x01, "status 0x01 = advertising");
         assert_eq!(
-            rsp_addr,
-            tlsr8266_platform::mesh::addressing::device_address(),
+            &scan[4..8],
+            &mac[..4],
+            "the scan response carries the first four MAC bytes"
+        );
+        assert_eq!(&scan[8..10], &[0x02, 0x00], "product uuid 0x02 = CCT light");
+        assert_eq!(scan[10], 0x01, "status 0x01 = advertising");
+        assert_eq!(
+            &scan[11..13],
+            &tlsr8266_platform::mesh::addressing::device_address().to_le_bytes(),
             "the scan response carries this node's address"
         );
-        for (i, &byte) in rsp_rsv.iter().enumerate() {
+        for (i, &byte) in scan[13..].iter().enumerate() {
             assert_eq!(byte, i as u8, "rsv[{i}] must be {i}");
         }
         // Once from the on/off restore, once at the end of user_init.

@@ -1,17 +1,14 @@
-//! LED status indication and the device-identity advertisement payload.
+//! LED status indication for the lamp.
 //!
-//! Two independent jobs live here because both are pure value mapping:
-//!
-//! * the LED event machine, which blinks the lamp itself as a status indicator
-//!   and therefore talks only to the lamp API in [`super::transitions`];
-//! * [`build_vendor_adv_data`] / [`adv_private_to_bytes`], which turn the MAC,
-//!   vendor id and device address into the two advertisement payloads. They take
-//!   values and return values: no SDK, no globals, no pointer reinterpretation.
+//! One pure value-mapping job lives here: the LED event machine, which blinks
+//! the lamp itself as a status indicator and therefore talks only to the lamp
+//! API in [`super::transitions`]. The advertisement and scan-response payloads
+//! are built by the platform (`tlsr8266_platform::advertising`) from the
+//! installed identity, not here.
 
 use core::sync::atomic::AtomicU32;
 
 use fixed::types::I16F16;
-use mesh_protocol::packet_types::{AdvPrivate, AdvRspPrivate};
 
 use super::transitions::{is_light_off, light_adjust_cw, light_adjust_ww, light_onoff_hw};
 use crate::config::MAX_LUM_BRIGHTNESS_VALUE;
@@ -164,58 +161,6 @@ pub fn led_indicate_step() {
             if LED_CONTROLLER.led_selection_mask.get() & BIT!(5) != 0 {}
         }
     }
-}
-
-/// Build the two private advertisement payloads this device broadcasts.
-///
-/// Every field is initialised here rather than inherited from the statics'
-/// initialisers, so the payload is a function of the arguments alone:
-/// the vendor id fills the manufacturer and mesh-product fields, the first four
-/// MAC bytes (little-endian) identify the node, `product_uuid` declares a CCT
-/// light, the status byte is the advertising "present" marker, and the
-/// reservation block is the sequential `0..16` pattern the protocol expects.
-pub fn build_vendor_adv_data(
-    mac_id: [u8; 6],
-    vendor_id: u16,
-    dev_addr: u16,
-) -> (AdvPrivate, AdvRspPrivate) {
-    let mac_address = u32::from_le_bytes([mac_id[0], mac_id[1], mac_id[2], mac_id[3]]);
-
-    let pri = AdvPrivate {
-        manufacture_id: vendor_id,
-        mesh_product_uuid: vendor_id,
-        mac_address,
-    };
-
-    let mut rsv = [0u8; 16];
-    for (index, value) in rsv.iter_mut().enumerate() {
-        *value = index as u8;
-    }
-
-    let rsp = AdvRspPrivate {
-        manufacture_id: vendor_id,
-        mesh_product_uuid: vendor_id,
-        mac_address,
-        product_uuid: 0x02,
-        status: 0x01,
-        device_address: dev_addr,
-        rsv,
-    };
-
-    (pri, rsp)
-}
-
-/// Serialise the primary advertisement payload to its wire bytes.
-///
-/// `AdvPrivate` is `#[repr(C, packed)]` with integer fields only, so the eight
-/// bytes are exactly the little-endian field encodings — no raw pointer view
-/// (and therefore no pointer reinterpretation) is needed.
-pub fn adv_private_to_bytes(adv: &AdvPrivate) -> [u8; 8] {
-    let mut out = [0u8; 8];
-    out[0..2].copy_from_slice(&adv.manufacture_id.to_le_bytes());
-    out[2..4].copy_from_slice(&adv.mesh_product_uuid.to_le_bytes());
-    out[4..8].copy_from_slice(&adv.mac_address.to_le_bytes());
-    out
 }
 
 /// Clear the LED controller, so a test starts from a known-idle indicator.
@@ -648,88 +593,5 @@ mod tests {
         assert_eq!(state.timing_tick.load(Ordering::Relaxed), 0);
         assert_eq!(state.pattern_number.load(Ordering::Relaxed), 0);
         assert_eq!(state.is_on.load(Ordering::Relaxed), 0);
-    }
-
-    // --- Tests for build_vendor_adv_data ---
-
-    #[test]
-    fn test_build_vendor_adv_data_fills_every_field() {
-        let mac = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
-        let (pri, rsp) = build_vendor_adv_data(mac, 0x0211, 0x1F00);
-        let expected_mac = u32::from_le_bytes([0x11, 0x22, 0x33, 0x44]);
-
-        // Copy packed fields to locals before comparing: a reference to a packed
-        // field is unaligned, so `assert_eq!` cannot take one directly.
-        let (pri_manufacture, pri_uuid, pri_mac) =
-            (pri.manufacture_id, pri.mesh_product_uuid, pri.mac_address);
-        let (rsp_manufacture, rsp_uuid, rsp_mac) =
-            (rsp.manufacture_id, rsp.mesh_product_uuid, rsp.mac_address);
-        let (product_uuid, status, device_address, rsv) =
-            (rsp.product_uuid, rsp.status, rsp.device_address, rsp.rsv);
-
-        assert_eq!(pri_manufacture, 0x0211, "manufacturer id is the vendor id");
-        assert_eq!(pri_uuid, 0x0211, "mesh product uuid is the vendor id");
-        assert_eq!(pri_mac, expected_mac, "first four MAC bytes, little-endian");
-
-        assert_eq!(rsp_manufacture, 0x0211, "manufacturer id is the vendor id");
-        assert_eq!(rsp_uuid, 0x0211, "mesh product uuid is the vendor id");
-        assert_eq!(rsp_mac, expected_mac, "same node id as the primary payload");
-        assert_eq!(product_uuid, 0x02, "product uuid 0x02 = CCT light");
-        assert_eq!(status, 0x01, "status 0x01 = advertising");
-        assert_eq!(device_address, 0x1F00, "the mesh device address");
-        for (i, &byte) in rsv.iter().enumerate() {
-            assert_eq!(byte, i as u8, "rsv[{i}] must be {i}");
-        }
-    }
-
-    #[test]
-    fn test_build_vendor_adv_data_with_zero_mac_prefix() {
-        // A zero MAC prefix must still overwrite whatever the caller holds.
-        let (pri, rsp) = build_vendor_adv_data([0x00, 0x00, 0x00, 0x00, 0x05, 0x06], 0x0211, 0);
-
-        let (pri_mac, rsp_mac, device_address, product_uuid) = (
-            pri.mac_address,
-            rsp.mac_address,
-            rsp.device_address,
-            rsp.product_uuid,
-        );
-
-        assert_eq!(pri_mac, 0);
-        assert_eq!(rsp_mac, 0);
-        assert_eq!(device_address, 0);
-        assert_eq!(product_uuid, 0x02, "product uuid never comes from the MAC");
-    }
-
-    #[test]
-    fn test_adv_private_to_bytes_is_little_endian_and_eight_bytes() {
-        let pri = AdvPrivate {
-            manufacture_id: 0xABCD,
-            mesh_product_uuid: 0xEF01,
-            mac_address: 0x44332211,
-        };
-
-        let bytes = adv_private_to_bytes(&pri);
-
-        assert_eq!(bytes.len(), 8, "the primary payload is eight bytes on air");
-        assert_eq!(
-            bytes,
-            [0xCD, 0xAB, 0x01, 0xEF, 0x11, 0x22, 0x33, 0x44],
-            "each field is little-endian, in declaration order"
-        );
-    }
-
-    #[test]
-    fn test_adv_private_to_bytes_matches_the_built_payload() {
-        // The serialiser and the builder must agree byte for byte: this is the
-        // payload the RF driver copies into the advertising packet.
-        let (pri, _rsp) = build_vendor_adv_data([0x01, 0x02, 0x03, 0x04, 0x05, 0x06], 0x0211, 0x1F);
-
-        let bytes = adv_private_to_bytes(&pri);
-
-        assert_eq!(
-            bytes,
-            [0x11, 0x02, 0x11, 0x02, 0x01, 0x02, 0x03, 0x04],
-            "vendor id twice, then the four MAC bytes"
-        );
     }
 }

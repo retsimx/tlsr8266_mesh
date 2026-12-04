@@ -29,8 +29,8 @@ use crate::rf::tables::{TBL_AGC, TBL_RF_INI, TBL_RF_POWER};
 use crate::types::{LightRxBuff, RfOperationState, LIGHT_RX_BUFF_COUNT};
 use mesh_protocol::const_assert;
 use mesh_protocol::packet_types::{
-    AdvPrivate, AdvRspPrivate, Packet, PacketAttErrRsp, PacketAttRawValue, PacketCtrlUnknown,
-    PacketL2capHead, PacketLlInit, RfPacketAdvIndModuleT,
+    AdvPrivate, Packet, PacketAttErrRsp, PacketAttRawValue, PacketCtrlUnknown, PacketL2capHead,
+    PacketLlInit, RfPacketAdvIndModuleT,
 };
 use tlsr8266_hal::common::sync::{CriticalSectionMutex, SimplifyLS};
 use tlsr8266_hal::drivers::flash::flash_read_page;
@@ -54,53 +54,6 @@ use tlsr8266_pac::{
 use tlsr8266_pac::{rega_deepsleep_flag, write_reg_rf_rx_gain_agc, write_reg_rf_rx_mode};
 
 const RF_TRX_OFF: u8 = 0x45;
-
-/// Private advertising data structure used in BLE advertisements.
-/// Contains manufacturer ID, mesh product UUID, and MAC address for device identification.
-/// Broadcast during BLE advertising to allow discovery by mesh controllers.
-///
-/// The vendor id starts at the factory value and is overwritten by
-/// [`apply_vendor_id`] when the injected configuration is installed.
-///
-/// Visibility is `pub(crate)`: the facade module is the only entry point from
-/// outside this crate, and the crate boundary is the fence C-10 established.
-pub(crate) static ADV_PRI_DATA: CriticalSectionMutex<AdvPrivate> =
-    CriticalSectionMutex::new(AdvPrivate {
-        manufacture_id: 0x0211,
-        mesh_product_uuid: 0x0211,
-        mac_address: 0,
-    });
-
-/// Private advertising response data sent in response to scan requests.
-/// Extended version of advertising data including device status, product UUID,
-/// device address, and additional reserved fields for future use.
-pub(crate) static ADV_RSP_PRI_DATA: CriticalSectionMutex<AdvRspPrivate> =
-    CriticalSectionMutex::new(AdvRspPrivate {
-        manufacture_id: 0x0211,
-        mesh_product_uuid: 0x0211,
-        mac_address: 0,
-        product_uuid: 0x1234,
-        status: 0x01,
-        device_address: 0,
-        rsv: [0; 16],
-    });
-
-/// Propagate the configured vendor id into both private advertising payloads.
-///
-/// Called by `set_radio_config`; both the manufacturer id and the mesh product
-/// UUID must carry the vendor id.
-pub(crate) fn apply_vendor_id(vendor_id: u16) {
-    {
-        let mut adv = ADV_PRI_DATA.lock();
-        adv.manufacture_id = vendor_id;
-        adv.mesh_product_uuid = vendor_id;
-    }
-    {
-        let mut adv = ADV_RSP_PRI_DATA.lock();
-        adv.manufacture_id = vendor_id;
-        adv.mesh_product_uuid = vendor_id;
-    }
-}
 
 /// Current RF operation state indicating which mode is active.
 /// Tracks whether the device is in advertising, connected, receiving, mesh listening, or idle state.
@@ -974,7 +927,9 @@ mod tests {
 
     use crate::ble::connection::SLAVE_LINK_INTERVAL;
     use crate::rf::tables::{TBL_AGC, TBL_RF_INI};
-    use mesh_protocol::packet_types::{PacketAttWrite, PacketL2capHead, RfPacketAdvIndModuleT};
+    use mesh_protocol::packet_types::{
+        AdvRspPrivate, PacketAttWrite, PacketL2capHead, RfPacketAdvIndModuleT,
+    };
     use tlsr8266_hal::common::sync::SimplifyLS;
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
     use tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog;
@@ -2177,17 +2132,10 @@ mod tests {
         let vendor_id =
             u16::from_str_radix(fixture.str("advertising.vendor_id").unwrap(), 16).unwrap();
         assert_eq!(vendor_id, 0x0211);
-        let pri_static = ADV_PRI_DATA.lock();
-        let pri_manufacture = pri_static.manufacture_id;
-        let pri_mesh_uuid = pri_static.mesh_product_uuid;
-        drop(pri_static);
-        assert_eq!(pri_manufacture, vendor_id);
-        assert_eq!(pri_mesh_uuid, vendor_id);
         assert_eq!(
             size_of::<AdvPrivate>(),
             fixture.u8("advertising.private_len").unwrap() as usize
         );
-
         let canonical_mac = fixture.bytes("advertising.canonical.mac").unwrap();
         let canonical_mac_prefix = fixture.bytes("advertising.canonical.mac_prefix").unwrap();
         assert_eq!(canonical_mac_prefix, canonical_mac[..4]);

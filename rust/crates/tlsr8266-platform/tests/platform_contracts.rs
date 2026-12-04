@@ -45,30 +45,74 @@ fn configuration_types_round_trip_their_fields() {
         manufacturer: "Telink",
         model: "tLight",
         name: b"Telink tLight",
-        capabilities: 0,
         ..identity
     };
     assert_eq!(composed.manufacturer, "Telink");
     assert_eq!(composed.model, "tLight");
     assert_eq!(composed.name, b"Telink tLight");
     assert_eq!(composed.vendor_id, 0x0211);
+    assert_eq!(composed.product_id, 0);
     assert_eq!(composed.firmware_version, 3543);
-    assert_eq!(composed.capabilities, 0);
+}
+
+#[test]
+fn mesh_defaults_round_trip_their_fields() {
+    let mesh = tlsr8266_platform::config::MeshDefaults {
+        name: "mesh",
+        pwd: "pw",
+        pwd_encode_sk: "0123456789ABCDEF",
+        ltk: [0x5A; 16],
+        out_of_mesh_name: "out_of_mesh",
+        pair_valid_flag: 0xFA,
+    };
+    assert_eq!(mesh.name, "mesh");
+    assert_eq!(mesh.pwd, "pw");
+    assert_eq!(mesh.pwd_encode_sk, "0123456789ABCDEF");
+    assert_eq!(mesh.ltk, [0x5A; 16]);
+    assert_eq!(mesh.out_of_mesh_name, "out_of_mesh");
+    assert_eq!(mesh.pair_valid_flag, 0xFA);
 }
 
 #[test]
 fn coexistence_reports_the_platform_identity_and_accepts_frames() {
-    // Production injects the board configuration before the radio starts; the
-    // host fixture is installed through the same `set_radio_config` seam.
+    // Production installs the product's identity and MAC before the radio starts;
+    // the host fixture is installed through the same platform seam.
     tlsr8266_radio::reset_radio_state_for_test();
+    tlsr8266_platform::mesh::admin::set_firmware_identity(FirmwareIdentity {
+        vendor_id: 0x0211,
+        product_id: 0x0002,
+        ..FirmwareIdentity::default()
+    });
+    tlsr8266_platform::mesh::addressing::set_mac_id([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+    tlsr8266_platform::mesh::addressing::set_device_address(0x001f);
 
-    // The radio reads the platform-owned identity: address, vendor id and the
-    // exact advertisement payload shapes the first advertisement carries.
+    // The platform builds both payloads from the identity, the MAC and the live
+    // device address: address, vendor id and the exact advertisement shapes.
     let identity = PlatformRadio::<FixtureProduct>::link_identity();
-    assert_eq!(identity.device_address, 0);
+    assert_eq!(identity.device_address, 0x001f);
     assert_eq!(identity.vendor_id, 0x0211);
     assert_eq!(identity.adv_len, 8);
+    assert_eq!(
+        &identity.adv_payload[..8],
+        &[0x11, 0x02, 0x11, 0x02, 0x11, 0x22, 0x33, 0x44],
+        "the primary payload is the identity's manufacturer data"
+    );
     assert_eq!(identity.scan_rsp_len, 31);
+    assert_eq!(
+        &identity.scan_rsp_payload[8..13],
+        &[0x02, 0x00, 0x01, 0x1f, 0x00],
+        "product uuid, status and live device address"
+    );
+    assert_eq!(
+        &identity.scan_rsp_payload[13..29],
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        "the reserved block is the fixed ascending sequence"
+    );
+    assert_eq!(
+        &identity.scan_rsp_payload[29..],
+        &[0, 0],
+        "the tail of the 31-byte slot stays zero"
+    );
 
     let frame = RadioFrame {
         tag: FrameIngressTag::GattBridge,

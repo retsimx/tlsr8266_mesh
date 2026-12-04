@@ -9,8 +9,10 @@
 //! accident.
 
 // The read path and the write path are both public: the firmware reads the
-// active profile (`app::RADIO_CONFIG` is a copy of it) and installs a new one
-// through `set_radio_config`.
+// active profile (`radio_config()` returns a copy) and installs a new one
+// through `set_radio_config`. The profile is one field — the vendor id — which
+// `tlsr8266_platform::install_config` derives from the product's installed
+// `FirmwareIdentity`; the product's `MeshDefaults` never reach the radio.
 pub use crate::config::radio_config;
 pub use crate::config::{set_radio_config, RadioConfig};
 
@@ -22,9 +24,7 @@ pub use crate::ble::flash_config::access_code;
 use crate::coex::RadioCoexistence;
 use crate::mesh_ll::adv::{set_advertisement_manufacturer_data, set_advertisement_mesh_name};
 use crate::mesh_ll::packet_processing::{is_add_packet_buf_ready, rf_link_add_tx_packet};
-use crate::rf::drv_8266::{
-    ADV_PRI_DATA, ADV_RSP_PRI_DATA, FLASH_CONFIGURATION_INDEX, PKT_TERMINATE,
-};
+use crate::rf::drv_8266::{FLASH_CONFIGURATION_INDEX, PKT_TERMINATE};
 use tlsr8266_hal::common::sync::SimplifyLS;
 use tlsr8266_hal::mcu::clock::{clock_time_exceed, CLOCK_SYS_CLOCK_1US};
 
@@ -59,41 +59,26 @@ pub fn flash_config_index() -> Option<u32> {
     }
 }
 
-/// Install both private advertising payloads and the manufacturer bytes the
-/// advertisement filter matches on.
-///
-/// The order is fixed: the primary payload is stored, then the manufacturer
-/// bytes the ceiling packet carries, then the scan-response payload.
-pub fn set_adv_private_data(pri: AdvPrivate, pri_bytes: &[u8; 8], rsp: AdvRspPrivate) {
-    *ADV_PRI_DATA.lock() = pri;
-    crate::mesh_ll::adv::set_advertisement_manufacturer_data(pri_bytes);
-    *ADV_RSP_PRI_DATA.lock() = rsp;
-}
-
 //------------------------------------------------------------------------------
 // Advertised identity
 //------------------------------------------------------------------------------
 
+/// Install the 8 manufacturer-data bytes the advertisement carries.
+///
+/// The bytes are the serialised private advertisement payload; the platform
+/// builds them from the installed identity and the MAC. The mesh name is
+/// owned by pairing, so this never touches it.
+pub fn publish_manufacturer_data(manufacturer: &[u8; 8]) {
+    set_advertisement_manufacturer_data(manufacturer);
+}
+
 /// Publish the mesh name and the private manufacturer data in the
 /// advertisement.
 ///
-/// The name is written first, then the manufacturer bytes taken from the live
-/// private advertising data.
-pub fn publish_advertised_identity(name: &[u8]) {
+/// The name is written first, then the supplied manufacturer bytes.
+pub fn publish_advertised_identity(name: &[u8], manufacturer: &[u8; 8]) {
     set_advertisement_mesh_name(name);
-    let adv_data = *ADV_PRI_DATA.lock();
-    // SAFETY: (4) audited packed-wire view. `AdvPrivate` is `repr(C, packed)` with
-    // only primitive integer types (u16, u16, u32), so reinterpreting it as a byte
-    // slice is valid: the struct has a fixed size, and all bit patterns are valid.
-    // This is necessary because `AdvPrivate` cannot implement `Pod` due to its
-    // packed representation.
-    let adv_data_bytes = unsafe {
-        core::slice::from_raw_parts(
-            &adv_data as *const AdvPrivate as *const u8,
-            core::mem::size_of::<AdvPrivate>(),
-        )
-    };
-    set_advertisement_manufacturer_data(adv_data_bytes);
+    set_advertisement_manufacturer_data(manufacturer);
 }
 
 //------------------------------------------------------------------------------
@@ -215,13 +200,6 @@ pub fn set_first_connection_timestamp(timestamp: u32) {
 #[cfg(not(target_os = "none"))]
 pub fn first_connection_timestamp() -> u32 {
     BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.get()
-}
-
-/// Read both private advertising payloads.
-///
-/// The platform builds the radio identity from them; no hardware access.
-pub fn adv_private_data() -> (AdvPrivate, AdvRspPrivate) {
-    (*ADV_PRI_DATA.lock(), *ADV_RSP_PRI_DATA.lock())
 }
 
 #[cfg(test)]

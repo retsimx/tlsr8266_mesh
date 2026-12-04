@@ -28,9 +28,11 @@ const _: () = assert!(PANIC_VALID_FLAG == 0xDE);
 ///
 /// It is platform-owned and composed once by the product from the build version
 /// and the product's own strings. `firmware_version` is the word the retained
-/// SRAM identification record and the mesh OTA start answer carry, and `name` is
-/// the GATT device name; `manufacturer`, `model` and `capabilities` describe the
-/// product in the same record.
+/// SRAM identification record and the mesh OTA start answer carry, `name` is the
+/// GATT device name, and `manufacturer`/`model` are the Device Information
+/// strings (clamped to 16 and 12 bytes when served); `vendor_id` is the
+/// manufacturer id in the advertisement and mesh frames, and `product_id` is the
+/// scan-response product UUID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FirmwareIdentity {
     pub vendor_id: u16,
@@ -39,7 +41,6 @@ pub struct FirmwareIdentity {
     pub manufacturer: &'static str,
     pub model: &'static str,
     pub name: &'static [u8],
-    pub capabilities: u16,
 }
 
 impl FirmwareIdentity {
@@ -57,7 +58,6 @@ impl FirmwareIdentity {
             manufacturer: "",
             model: "",
             name: b"",
-            capabilities: 0,
         }
     }
 }
@@ -66,4 +66,26 @@ impl Default for FirmwareIdentity {
     fn default() -> Self {
         Self::new(0, 0, 0)
     }
+}
+
+/// The default mesh credentials a product installs at boot.
+///
+/// The credentials belong to the platform, not to the radio: the pairing state
+/// seeds its 16-byte buffers from them and the out-of-mesh record is rebuilt
+/// from them. Every string is clamped to the 16-byte block on seeding; the LTK
+/// is copied verbatim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeshDefaults {
+    /// Mesh network name seeded into the pairing config; clamped to 16 bytes.
+    pub name: &'static str,
+    /// Mesh network password seeded into the pairing config; clamped to 16 bytes.
+    pub pwd: &'static str,
+    /// Password-encoding session key; clamped to 16 bytes.
+    pub pwd_encode_sk: &'static str,
+    /// Mesh long-term key seeded into the pairing config.
+    pub ltk: [u8; 16],
+    /// Network name advertised while the device is out of a mesh.
+    pub out_of_mesh_name: &'static str,
+    /// Magic byte marking a valid pairing record in flash.
+    pub pair_valid_flag: u8,
 }

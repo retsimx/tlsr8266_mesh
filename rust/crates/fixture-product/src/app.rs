@@ -3,9 +3,10 @@
 //! Boot order is the platform's normative order: `runtime::boot` in
 //! `main_entrypoint` runs the OTA recovery before any clock exists, then this
 //! task brings the peripherals up through `runtime::platform_init`, installs
-//! the fixture's identity and radio configuration, seeds the platform's node
-//! table from flash, starts the radio, spawns the stamped platform task set and
-//! enters the main loop.
+//! the fixture's identity and mesh defaults, seeds the platform's node table
+//! from flash, starts the radio, publishes the advertisement the platform built
+//! from that identity, spawns the stamped platform task set and enters the main
+//! loop.
 //!
 //! There is no product work beyond that: the switch has no lamp to restore, no
 //! transition to step and no indicator to blink. Where the lamp's `user_init`
@@ -26,7 +27,7 @@ use tlsr8266_radio::ble::connection::{
 use tlsr8266_radio::mesh_ll::adv::RfPower;
 use tlsr8266_radio::rf::drv_8266::{rf_drv_init, rf_link_slave_init, rf_set_power_level_index};
 
-use crate::config::{FIRMWARE_IDENTITY, LOOP_INTERVAL_US, RADIO_CONFIG};
+use crate::config::{FIRMWARE_IDENTITY, LOOP_INTERVAL_US, MESH_DEFAULTS};
 use crate::product::{report, report_if_due, FixturePlatformRadio, FixtureProduct};
 use crate::version::BUILD_VERSION;
 
@@ -42,7 +43,7 @@ pub async fn main_task(spawner: Spawner) {
 
     // Install the board configuration and the firmware identity before the
     // radio starts: the first advertisement must already carry the vendor id.
-    tlsr8266_platform::install_config(FIRMWARE_IDENTITY, RADIO_CONFIG);
+    tlsr8266_platform::install_config(FIRMWARE_IDENTITY, MESH_DEFAULTS);
 
     rf_drv_init(true, FLASH_MAP.region(RegionKind::Mac).start);
 
@@ -64,6 +65,11 @@ pub async fn main_task(spawner: Spawner) {
     // sequence this erases the configuration, tells the product and reboots, so
     // it does not return on target.
     tlsr8266_platform::factory_reset::handle_boot_sequence::<FixtureProduct>();
+
+    // Publish the manufacturer data built from the installed identity and the
+    // MAC just loaded, so this product advertises its own MAC prefix and product
+    // id rather than the radio's unconfigured zeros.
+    tlsr8266_platform::advertising::publish();
 
     // The node table starts empty; publish the switch's real state once so this
     // device's node record is truthful from boot instead of advertising [0, 0]

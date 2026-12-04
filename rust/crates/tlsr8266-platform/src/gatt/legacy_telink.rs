@@ -222,7 +222,7 @@ macro_rules! legacy_attrs {
                 max_len: 1,
                 binding: $crate::gatt::AttrBinding::Static,
             },
-            // 11: Manufacturer Name (the mesh network name).
+            // 11: Manufacturer Name.
             ::tlsr8266_radio::CompiledAttr {
                 role: ::tlsr8266_radio::AttrRole::CharacteristicValue {
                     permissions: $crate::gatt::legacy_telink::READ_ONLY,
@@ -230,7 +230,7 @@ macro_rules! legacy_attrs {
                 uuid: ::tlsr8266_radio::AttrUuid::Uuid16(
                     $crate::gatt::legacy_telink::CHARACTERISTIC_UUID_MANU_NAME_STRING,
                 ),
-                len: 11,
+                len: 6,
                 max_len: 16,
                 binding: $crate::gatt::AttrBinding::Platform(
                     $crate::gatt::PlatformAttrId::ManufacturerName,
@@ -257,7 +257,7 @@ macro_rules! legacy_attrs {
                 uuid: ::tlsr8266_radio::AttrUuid::Uuid16(
                     $crate::gatt::legacy_telink::CHARACTERISTIC_UUID_MODEL_NUM_STRING,
                 ),
-                len: 12,
+                len: 6,
                 max_len: 12,
                 binding: $crate::gatt::AttrBinding::Platform(
                     $crate::gatt::PlatformAttrId::ModelNumber,

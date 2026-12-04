@@ -1,6 +1,7 @@
 #![feature(coverage_attribute)]
 #![cfg_attr(target_os = "none", no_std)]
 
+pub mod advertising;
 pub mod api;
 pub mod coex;
 pub mod config;
@@ -40,22 +41,24 @@ pub use mesh::security::{
 #[cfg(not(target_os = "none"))]
 pub use mesh::security::{reset_security_state_for_test, set_pair_config_mesh_credentials};
 
-/// Install the firmware identity and `radio` configuration and seed the buffers
-/// the platform owns from them.
+/// Install the firmware identity and the default mesh credentials, then seed
+/// every platform-owned buffer from them.
 ///
-/// The radio owns its configuration; the platform owns the credential and GATT
-/// identity buffers. The GATT identity (device name, firmware revision and the
-/// mesh network name it serves as the manufacturer value) is seeded from
-/// `identity` plus `radio`, the default mesh credentials from `radio`, and the
-/// identity is remembered for the mesh OTA start answer. Call it before the
-/// radio starts advertising.
+/// The radio owns nothing but the vendor id, fed from `identity`. The platform
+/// owns the credential and GATT identity buffers: the GATT identity (device
+/// name, manufacturer name, model number and firmware revision) is seeded from
+/// `identity`, the default mesh credentials from `mesh`, and the identity is
+/// remembered for the mesh OTA start answer. Call it before the radio starts
+/// advertising.
 pub fn install_config(
     identity: crate::config::FirmwareIdentity,
-    radio: tlsr8266_radio::RadioConfig,
+    mesh: crate::config::MeshDefaults,
 ) {
-    tlsr8266_radio::set_radio_config(radio);
-    gatt::seed_identity(&identity, &radio);
-    mesh::security::seed_pair_config(&radio);
+    tlsr8266_radio::set_radio_config(tlsr8266_radio::RadioConfig {
+        vendor_id: identity.vendor_id,
+    });
+    gatt::seed_identity(&identity);
+    mesh::security::install_mesh_defaults(mesh);
     mesh::admin::set_firmware_identity(identity);
 }
 
@@ -79,17 +82,16 @@ pub fn publish_device_ident() {
 }
 
 /// Restore every radio and platform static a host test can reach to its
-/// power-on value, and re-seed the default credentials from the factory
-/// configuration.
+/// power-on value, and re-seed the GATT identity and the default credentials
+/// from the installed identity and the host-test mesh fixture.
 #[cfg(not(target_os = "none"))]
 pub fn reset_radio_state_for_test() {
     tlsr8266_radio::reset_radio_state_for_test();
     mesh::pairing::reset_pairing_state_for_test();
     mesh::repair::reset_repair_state_for_test();
     mesh::security::reset_security_state_for_test();
-    let radio = tlsr8266_radio::radio_config();
-    gatt::seed_identity(&mesh::admin::firmware_identity(), &radio);
-    mesh::security::seed_pair_config(&radio);
+    mesh::security::install_mesh_defaults(mesh::security::TEST_MESH_DEFAULTS);
+    gatt::seed_identity(&mesh::admin::firmware_identity());
 }
 
 #[cfg(test)]
@@ -102,17 +104,22 @@ mod tests {
     /// same call installs the firmware identity the OTA answer reports.
     #[test]
     fn install_config_seeds_all_four_pair_credential_buffers_and_the_identity() {
-        let mut cfg = tlsr8266_radio::radio_config();
-        cfg.default_mesh_name = "mesh";
-        cfg.default_mesh_pwd = "pw";
-        cfg.default_mesh_pwd_encode_sk = "0123456789ABCDEFGHIJ";
-        cfg.default_mesh_ltk = [0x5A; 16];
+        let mesh = crate::config::MeshDefaults {
+            name: "mesh",
+            pwd: "pw",
+            pwd_encode_sk: "0123456789ABCDEFGHIJ",
+            ltk: [0x5A; 16],
+            out_of_mesh_name: "out_of_mesh",
+            pair_valid_flag: 0xFA,
+        };
         let identity = crate::config::FirmwareIdentity::new(0x0211, 0, 3543);
-        install_config(identity, cfg);
+        install_config(identity, mesh);
 
         let (name, pwd, ltk) = pair_config_defaults();
         let sk = mesh::security::pair_config_encode_key();
         let installed = mesh::admin::firmware_identity();
+        let installed_vendor = tlsr8266_radio::radio_config().vendor_id;
+        let installed_mesh = mesh::security::mesh_defaults();
         reset_radio_state_for_test();
 
         let mut expected_name = [0u8; 16];
@@ -130,6 +137,14 @@ mod tests {
         assert_eq!(
             installed, identity,
             "install_config remembers the identity for the OTA answer"
+        );
+        assert_eq!(
+            installed_vendor, identity.vendor_id,
+            "the radio's only configuration value comes from the identity"
+        );
+        assert_eq!(
+            installed_mesh, mesh,
+            "install_config stores the mesh defaults for the persistence path"
         );
     }
 

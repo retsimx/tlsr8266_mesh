@@ -27,17 +27,20 @@ use core::cmp::min;
 use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_read_page, flash_write_page};
 use tlsr8266_hal::mcu::crypto::{decode_password, encode_password};
 use tlsr8266_radio::{
-    access_code, flash_config_index, publish_advertised_identity, radio_config,
-    set_flash_config_index, MAX_MESH_NAME_LEN,
+    access_code, flash_config_index, publish_advertised_identity, set_flash_config_index,
+    MAX_MESH_NAME_LEN,
 };
 
+use crate::advertising;
 use crate::config::{RegionKind, FLASH_MAP};
 
 use super::addressing::{set_validation_pending, validation_pending};
 use super::pairing::{
     is_mesh_pair_enabled, pair_name_and_password, pair_record_credentials, store_loaded_credentials,
 };
-use super::security::{pair_config_defaults, pair_config_encode_key, set_current_access_code};
+use super::security::{
+    mesh_defaults, pair_config_defaults, pair_config_encode_key, set_current_access_code,
+};
 
 /// Flag byte that marks a record (and its encoded password) as valid.
 pub const PAIR_CONFIG_VALID_FLAG: u8 = 0xFA;
@@ -232,17 +235,17 @@ pub fn pair_save_key() {
 /// Returns `true` when the record was committed, `false` when a payload write
 /// failed and the flag block was withheld.
 pub fn write_out_of_mesh_credentials() -> bool {
-    let cfg = radio_config();
+    let mesh = mesh_defaults();
     let mut flags: [u8; 16] = [0; 16];
     let mut name: [u8; 16] = [0; 16];
     let mut password: [u8; 16] = [0; 16];
 
-    flags[0] = cfg.pair_valid_flag;
-    flags[15] = cfg.pair_valid_flag;
-    let len = min(cfg.out_of_mesh_name.len(), name.len());
-    name[0..len].copy_from_slice(&cfg.out_of_mesh_name.as_bytes()[0..len]);
-    let len = min(cfg.default_mesh_pwd.len(), password.len());
-    password[0..len].copy_from_slice(&cfg.default_mesh_pwd.as_bytes()[0..len]);
+    flags[0] = mesh.pair_valid_flag;
+    flags[15] = mesh.pair_valid_flag;
+    let len = min(mesh.out_of_mesh_name.len(), name.len());
+    name[0..len].copy_from_slice(&mesh.out_of_mesh_name.as_bytes()[0..len]);
+    let len = min(mesh.pwd.len(), password.len());
+    password[0..len].copy_from_slice(&mesh.pwd.as_bytes()[0..len]);
 
     // Encode the password before storing it, with no lock held (AES masks
     // interrupts).
@@ -291,7 +294,8 @@ pub fn mark_device_address_validated() {
 ///
 /// The access code is derived first because it decides the radio-level packet
 /// filter; the name stops at the first NUL (or the full buffer) and is clamped to
-/// `MAX_MESH_NAME_LEN`.
+/// `MAX_MESH_NAME_LEN`. The manufacturer bytes are the platform-built primary
+/// payload, so they carry the installed identity and the loaded MAC.
 pub fn pair_update_key() {
     // A copy: the AES behind `access_code` must not run with a lock held. Only
     // the name and password are copied, because this runs on the IRQ stack.
@@ -305,7 +309,8 @@ pub fn pair_update_key() {
         .unwrap_or(name.len())
         .min(MAX_MESH_NAME_LEN);
 
-    publish_advertised_identity(&name[..name_len]);
+    let (private, _scan) = advertising::payloads();
+    publish_advertised_identity(&name[..name_len], &advertising::private_bytes(&private));
 }
 
 /// Read the active record into `name`, `pass` and `ltk`.
@@ -409,7 +414,6 @@ mod tests {
     use tlsr8266_hal::mcu::clock::fake_clock;
     use tlsr8266_hal::mcu::crypto::aes_att_encryption;
     use tlsr8266_hal::mcu::crypto::fake_crypto;
-    use tlsr8266_radio::adv_private_data;
     use tlsr8266_radio::rf::drv_8266::PKT_ADV;
 
     /// Reset every process-wide host fake and the radio state so a test never
@@ -566,14 +570,24 @@ mod tests {
     }
 
     /// The 8 manufacturer-data bytes `pair_update_key` publishes, i.e. the wire
-    /// image of the current `ADV_PRI_DATA`.
+    /// image of the platform-built primary payload.
     fn adv_private_bytes() -> [u8; 8] {
-        let adv = adv_private_data().0;
-        let mut out = [0u8; 8];
-        out[0..2].copy_from_slice(&{ adv.manufacture_id }.to_le_bytes());
-        out[2..4].copy_from_slice(&{ adv.mesh_product_uuid }.to_le_bytes());
-        out[4..8].copy_from_slice(&{ adv.mac_address }.to_le_bytes());
-        out
+        let (private, _scan) = crate::advertising::payloads();
+        crate::advertising::private_bytes(&private)
+    }
+
+    /// Install a non-empty identity and MAC so the published manufacturer data
+    /// is not all zeros.
+    fn seed_advertised_identity() {
+        crate::mesh::admin::set_firmware_identity(crate::config::FirmwareIdentity {
+            vendor_id: 0x0211,
+            product_id: 0x0002,
+            firmware_version: 0,
+            manufacturer: "Telink",
+            model: "tLight",
+            name: b"Telink tLight",
+        });
+        crate::mesh::addressing::set_mac_id([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
     }
 
     /// The credentials currently in the pairing state, copied out.
@@ -872,6 +886,7 @@ mod tests {
     #[test]
     fn test_pair_update_key_updates_advertisement() {
         reset_host_fakes();
+        seed_advertised_identity();
         // Setup test pairing state
         let mut pair_state = pair_state_lock();
         pair_state.pair_nn = [0u8; MAX_MESH_NAME_LEN];
@@ -891,8 +906,13 @@ mod tests {
         );
         assert_eq!(
             adv_payload(ADV_TYPE_MANUFACTURER).as_deref(),
+            Some(&[0x11, 0x02, 0x11, 0x02, 0x11, 0x22, 0x33, 0x44][..]),
+            "the manufacturer data must be the platform-built primary payload"
+        );
+        assert_eq!(
+            adv_payload(ADV_TYPE_MANUFACTURER).as_deref(),
             Some(&adv_private_bytes()[..]),
-            "the manufacturer data must be republished from ADV_PRI_DATA"
+            "the published bytes are exactly `advertising::payloads().0`"
         );
 
         // Verify PAIR_AC was derived from the state's credentials
@@ -903,6 +923,7 @@ mod tests {
     #[test]
     fn test_pair_update_key_handles_null_terminated_name() {
         reset_host_fakes();
+        seed_advertised_identity();
         // Setup pairing state with null-terminated name
         let mut pair_state = pair_state_lock();
         pair_state.pair_nn = [0u8; MAX_MESH_NAME_LEN];
@@ -921,7 +942,7 @@ mod tests {
         );
         assert_eq!(
             adv_payload(ADV_TYPE_MANUFACTURER).as_deref(),
-            Some(&adv_private_bytes()[..])
+            Some(&[0x11, 0x02, 0x11, 0x02, 0x11, 0x22, 0x33, 0x44][..])
         );
     }
 

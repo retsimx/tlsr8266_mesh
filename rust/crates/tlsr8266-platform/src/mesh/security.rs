@@ -23,8 +23,9 @@ use mesh_protocol::packet_types::{
 use tlsr8266_hal::common::sync::{CriticalSectionMutex, SimplifyLS};
 use tlsr8266_hal::mcu::clock::clock_time;
 use tlsr8266_hal::mcu::crypto::{aes_att_decryption_packet, aes_att_encryption_packet};
-use tlsr8266_radio::{FrameAuth, RadioConfig};
+use tlsr8266_radio::FrameAuth;
 
+use crate::config::MeshDefaults;
 use crate::mesh::addressing::mac_id;
 
 use super::pairing::{mesh_ltk as pair_mesh_ltk, session_key as pair_session_key};
@@ -71,28 +72,77 @@ pub(crate) static SECURITY_ENABLE: AtomicBool = AtomicBool::new(false);
 /// traffic on it.
 pub(crate) static PAIR_AC: AtomicU32 = AtomicU32::new(0);
 
-/// Seed the default-credential buffers from an injected [`RadioConfig`].
+/// The mesh credential defaults installed by the composition root.
+///
+/// Starts as all-empty/no-flag: nothing installs a shippable credential in
+/// production except `install_config`, and host tests re-seed the explicit
+/// fixture through [`install_mesh_defaults`].
+static INSTALLED_MESH_DEFAULTS: CriticalSectionMutex<MeshDefaults> =
+    CriticalSectionMutex::new(MeshDefaults {
+        name: "",
+        pwd: "",
+        pwd_encode_sk: "",
+        ltk: [0; 16],
+        out_of_mesh_name: "",
+        pair_valid_flag: 0,
+    });
+
+/// The mesh defaults host tests install through [`install_mesh_defaults`].
+///
+/// Gated on `not(target_os = "none")` rather than `cfg(test)`: the product and
+/// platform host tests reach it through
+/// `tlsr8266_platform::reset_radio_state_for_test`, and they link the platform
+/// as a plain dependency (no `cfg(test)`).
+#[cfg(not(target_os = "none"))]
+pub(crate) const TEST_MESH_DEFAULTS: MeshDefaults = MeshDefaults {
+    name: "out_of_mesh",
+    pwd: "123",
+    pwd_encode_sk: "0123456789ABCDEF",
+    ltk: [
+        0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde,
+        0xdf,
+    ],
+    out_of_mesh_name: "out_of_mesh",
+    pair_valid_flag: 0xFA,
+};
+
+/// Install `mesh` as the platform's default mesh credentials and seed the
+/// pairing buffers from it.
+///
+/// The installed copy is what the out-of-mesh record rebuild and the tests read
+/// back; the seeded buffers are what the pairing state actually uses.
+pub fn install_mesh_defaults(mesh: MeshDefaults) {
+    *INSTALLED_MESH_DEFAULTS.lock() = mesh;
+    seed_pair_config(&mesh);
+}
+
+/// The installed default mesh credentials, copied out.
+pub fn mesh_defaults() -> MeshDefaults {
+    *INSTALLED_MESH_DEFAULTS.lock()
+}
+
+/// Seed the default-credential buffers from the installed [`MeshDefaults`].
 ///
 /// Each 16-byte buffer is rebuilt from zero, so a short configured value leaves
 /// trailing NULs and a value longer than the buffer is clamped with `min`,
 /// never overflowing it.
-pub fn seed_pair_config(cfg: &RadioConfig) {
+pub fn seed_pair_config(mesh: &MeshDefaults) {
     let mut encode_sk = [0u8; 16];
-    let len = min(cfg.default_mesh_pwd_encode_sk.len(), encode_sk.len());
-    encode_sk[..len].copy_from_slice(&cfg.default_mesh_pwd_encode_sk.as_bytes()[..len]);
+    let len = min(mesh.pwd_encode_sk.len(), encode_sk.len());
+    encode_sk[..len].copy_from_slice(&mesh.pwd_encode_sk.as_bytes()[..len]);
     *PAIR_CONFIG_PWD_ENCODE_SK.lock() = encode_sk;
 
     let mut mesh_name = [0u8; 16];
-    let len = min(cfg.default_mesh_name.len(), mesh_name.len());
-    mesh_name[..len].copy_from_slice(&cfg.default_mesh_name.as_bytes()[..len]);
+    let len = min(mesh.name.len(), mesh_name.len());
+    mesh_name[..len].copy_from_slice(&mesh.name.as_bytes()[..len]);
     *PAIR_CONFIG_MESH_NAME.lock() = mesh_name;
 
     let mut mesh_pwd = [0u8; 16];
-    let len = min(cfg.default_mesh_pwd.len(), mesh_pwd.len());
-    mesh_pwd[..len].copy_from_slice(&cfg.default_mesh_pwd.as_bytes()[..len]);
+    let len = min(mesh.pwd.len(), mesh_pwd.len());
+    mesh_pwd[..len].copy_from_slice(&mesh.pwd.as_bytes()[..len]);
     *PAIR_CONFIG_MESH_PWD.lock() = mesh_pwd;
 
-    *PAIR_CONFIG_MESH_LTK.lock() = cfg.default_mesh_ltk;
+    *PAIR_CONFIG_MESH_LTK.lock() = mesh.ltk;
 }
 
 /// The configured default mesh credentials: name, password and LTK, copied out.
@@ -171,7 +221,7 @@ pub fn set_pair_config_mesh_credentials(name: [u8; 16], pwd: [u8; 16], ltk: [u8;
 /// Restore the login, encryption, FSM and access-code statics to power-on.
 ///
 /// The default-credential buffers are not touched: they are seeded from the
-/// radio configuration, and `reset_radio_state_for_test` re-seeds them.
+/// installed [`MeshDefaults`], and `reset_radio_state_for_test` re-seeds them.
 #[cfg(not(target_os = "none"))]
 pub fn reset_security_state_for_test() {
     PAIR_LOGIN_OK.set(false);

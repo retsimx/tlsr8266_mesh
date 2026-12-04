@@ -28,8 +28,8 @@
 //!
 //! The platform does not compile in a build version. The composition root
 //! installs the firmware identity at boot with [`set_firmware_identity`]; the
-//! OTA start answer carries [`firmware_identity`]'s version word and the
-//! configured vendor id.
+//! OTA start answer carries [`firmware_identity`] unmodified, and the response
+//! prologue carries the configured vendor id.
 //!
 //! # Kick-out reset policy
 //!
@@ -285,15 +285,9 @@ pub fn respond_to_request<P: Product>(
     rsp.val[1] = (vendor_id & 0xFF) as u8;
     rsp.val[2] = ((vendor_id >> 8) & 0xff) as u8;
 
-    // The identity is installed by the composition root at boot; the vendor is
-    // the configured one, matching the product's `FirmwareIdentity`.
-    let installed = firmware_identity();
-    let identity = FirmwareIdentity {
-        vendor_id,
-        product_id: 0,
-        firmware_version: installed.firmware_version,
-        ..installed
-    };
+    // The identity is installed by the composition root at boot; the OTA start
+    // answer reports it unmodified.
+    let identity = firmware_identity();
 
     match rsp.val[15] {
         IND_START_OTA => {

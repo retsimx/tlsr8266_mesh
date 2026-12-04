@@ -162,9 +162,9 @@ gatt.row.10.behavior = ro_static
 gatt.row.11.span = 0
 gatt.row.11.uuid_len = 2
 gatt.row.11.uuid = 29 2a
-gatt.row.11.default_len = 11
+gatt.row.11.default_len = 6
 gatt.row.11.max_len = 16
-gatt.row.11.value = 6f 75 74 5f 6f 66 5f 6d 65 73 68
+gatt.row.11.value = 54 65 6c 69 6e 6b
 gatt.row.11.behavior = ro_dynamic_config
 
 gatt.row.12.span = 0
@@ -178,10 +178,10 @@ gatt.row.12.behavior = ro_static
 gatt.row.13.span = 0
 gatt.row.13.uuid_len = 2
 gatt.row.13.uuid = 24 2a
-gatt.row.13.default_len = 12
+gatt.row.13.default_len = 6
 gatt.row.13.max_len = 12
-gatt.row.13.value = 6d 6f 64 65 6c 20 69 64 20 31 32 33
-gatt.row.13.behavior = ro_static
+gatt.row.13.value = 74 4c 69 67 68 74
+gatt.row.13.behavior = ro_dynamic_config
 
 gatt.row.14.span = 0
 gatt.row.14.uuid_len = 2

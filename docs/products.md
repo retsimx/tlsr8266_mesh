@@ -3,7 +3,7 @@
 The firmware is a platform plus a product. `tlsr8266-platform` owns everything
 that is not specific to an appliance — the mesh runtime, the GATT profile, OTA,
 the UART bridge, pairing, the boot order, the flash map and the diagnostics —
-and a *product* supplies the rest: an identity, a radio configuration, an OTA
+and a *product* supplies the rest: an identity, its mesh defaults, an OTA
 boot configuration, the `Product` behaviour and the ABI entry points the final
 TC32 image needs.
 
@@ -136,14 +136,26 @@ stored hook — `sdk/check_layering.py` rejects stored `fn(...)` fields.
 ### Identity and configuration
 
 A product supplies its own values; the platform installs them and derives the
-rest:
+rest. `install_config(identity, mesh)` takes exactly two inputs:
 
-| Value | Type | Consumed by |
+| Value | Owner | Consumed by |
 |---|---|---|
-| manufacturer, model, device name, vendor id, product id, capabilities | `config::FirmwareIdentity` | `install_config`, the GATT identity and the vendor advertisement |
-| mesh name, password, password-encode key, LTK, out-of-mesh name, pairing flag | `tlsr8266_radio::RadioConfig` | `install_config`, the pairing state machine |
+| `vendor_id` | `config::FirmwareIdentity` | the primary advertisement and the scan response (`manufacture_id` and `mesh_product_uuid`), and every mesh frame's vendor id |
+| `product_id` | `config::FirmwareIdentity` | the scan response's `product_uuid` |
+| `firmware_version` | `config::FirmwareIdentity` | DIS Firmware Revision (0x2A26), the SRAM identity record and the mesh OTA start answer |
+| `manufacturer`, clamped to 16 bytes | `config::FirmwareIdentity` | DIS Manufacturer Name (0x2A29) |
+| `model`, clamped to 12 bytes | `config::FirmwareIdentity` | DIS Model Number (0x2A24) |
+| `name`, clamped to 19 bytes | `config::FirmwareIdentity` | GAP Device Name (0x2A00) |
+| mesh name, password, password-encode key, LTK, out-of-mesh name, pairing flag | `config::MeshDefaults` | `install_config`, the pairing state machine and credential persistence |
 | ready-flag address/value, staging address, header offset, image ceiling, sector size | `tlsr8266_platform::ota::OtaBootConfig` | `runtime::boot`'s OTA recovery |
 | peripheral claims | `config::PeripheralClaim` slice | `claims_are_valid` at compile time, and the `reserved-peripheral` rule |
+
+`MeshDefaults` replaces `RadioConfig` as the home of the mesh credentials. The
+radio's own configuration is only `RadioConfig { vendor_id }`, fed from the
+identity, so no mesh credential lives in a struct named "radio". The platform
+builds both identity-derived payloads — the advertisement's manufacturer data
+and the scan response — from the identity, the MAC and the device address; see
+[`ble_hardware_reference.md` §8.2](ble_hardware_reference.md#82-advertising-data-construction).
 
 `OtaBootConfig` is a by-value `const`, never a `static`: the boot copy erases
 `.rodata`, so the configuration has to be materialised as immediates before the
@@ -307,12 +319,18 @@ appliance.
 
 | It has | It does not have |
 |---|---|
-| its own `Product` impl, entry points, identity, `RadioConfig` and `OtaBootConfig` | PWM channels, light transitions or any lamp behaviour |
+| its own `Product` impl, entry points, identity, `MeshDefaults` and `OtaBootConfig` | PWM channels, light transitions or any lamp behaviour |
 | two mesh opcodes: `0x3c` query and `0x3d` toggle, answered with `0x3e` plus one byte of state | a product GATT profile larger than its one four-row service |
 | a four-row product GATT service at handles 29–32 (`GattId = FixtureAttr`): a 16-byte service UUID, a read/write state characteristic (`0x1a`), its CCCD descriptor and a state notification when the central has subscribed | indications, or notifications longer than 20 bytes |
-| two UART opcodes: `0x80` read-state, answered with one byte of switch state, and `0x81` state reports sent to the host | a vendor advertisement payload |
+| two UART opcodes: `0x80` read-state, answered with one byte of switch state, and `0x81` state reports sent to the host; a platform-built vendor advertisement carrying its own MAC prefix and `product_uuid` | a hand-written advertisement payload — the platform builds both payloads from the identity, the MAC and the device address |
 | a status publish through `update_local_status`, on every state change and once after the boot sequence | a release path, a CI artifact or a default `make` target |
 | its own vendor id `0x02A5`, identity strings, mesh credentials, `BUILD_VERSION` file, image ceiling, a 10 ms loop cadence and one peripheral claim (TMR1, proved by `claims_are_valid`) | support as a shipped product |
+
+Both products call `advertising::publish()` after the boot sequence, so the
+fixture's manufacturer data carries its own MAC prefix and its scan response
+`product_uuid` is `0x0001` — not the MAC `0` and `0x1234` the radio statics used
+to serve. A MAC that has not loaded yet reads as `0`, and nothing is transmitted
+before interrupts are enabled.
 
 The state characteristic and the mesh toggle share one latch: `set_state` stores
 the state and raises `REPORT_DUE`, and a one-byte `0`/`1` write to `State` does

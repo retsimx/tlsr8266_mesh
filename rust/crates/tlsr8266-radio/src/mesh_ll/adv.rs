@@ -467,12 +467,12 @@ mod tests {
         });
     }
 
-    /// Tests rf_link_slave_set_adv_private_data with empty advertisement data
+    /// Tests set_advertisement_manufacturer_data with empty advertisement data
     ///
     /// Verifies that the function correctly initializes manufacturer-specific data
     /// when the advertisement data section is empty.
     #[test]
-    fn test_set_adv_private_data_empty() {
+    fn test_set_adv_manufacturer_data_empty() {
         reset_test_state();
 
         let private_data = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
@@ -499,12 +499,12 @@ mod tests {
         });
     }
 
-    /// Tests rf_link_slave_set_adv_private_data with existing manufacturer data
+    /// Tests set_advertisement_manufacturer_data with existing manufacturer data
     ///
     /// Verifies that the function correctly replaces existing manufacturer data
     /// with the expected length (10 bytes total including type).
     #[test]
-    fn test_set_adv_private_data_replace_existing() {
+    fn test_set_adv_manufacturer_data_replace_existing() {
         reset_test_state();
 
         // Set up existing manufacturer data with correct length (9 data + 1 type = 10 total)
@@ -543,12 +543,12 @@ mod tests {
         });
     }
 
-    /// Tests rf_link_slave_set_adv_private_data preserving other data
+    /// Tests set_advertisement_manufacturer_data preserving other data
     ///
     /// Verifies that the function preserves other advertisement data structures
     /// while updating only the manufacturer-specific data.
     #[test]
-    fn test_set_adv_private_data_preserve_other() {
+    fn test_set_adv_manufacturer_data_preserve_other() {
         reset_test_state();
 
         // Set up data with mesh name and wrong-length manufacturer data
@@ -587,7 +587,7 @@ mod tests {
         });
     }
 
-    /// Tests rf_link_slave_set_adv_uuid_data first time setting
+    /// Tests set_advertisement_uuid first time setting
     ///
     /// Verifies that UUID data is correctly inserted at position 3 and existing
     /// payload is shifted when UUID is set for the first time.
@@ -632,7 +632,7 @@ mod tests {
         });
     }
 
-    /// Tests rf_link_slave_set_adv_uuid_data replacing existing UUID
+    /// Tests set_advertisement_uuid replacing existing UUID
     ///
     /// Verifies that existing UUID data is correctly replaced when UUID flag
     /// is already set.
@@ -662,7 +662,7 @@ mod tests {
         });
     }
 
-    /// Tests rf_link_slave_set_adv_uuid_data exceeding maximum length
+    /// Tests set_advertisement_uuid exceeding maximum length
     ///
     /// Verifies that the function correctly handles cases where adding UUID data
     /// would exceed the maximum advertisement data length.

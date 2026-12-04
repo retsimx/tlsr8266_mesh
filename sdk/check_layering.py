@@ -556,6 +556,8 @@ RESERVED_HAL_OWNERS = frozenset({"light", "product", "app", "irq", "config"})
 # total as the baseline.  Every ceiling already equals its measured count, so
 # there was nothing to lower; the non-shipping fixture product has no ceiling
 # and is not part of this total.
+# F-22 (#149) deleted the `publish_advertised_identity` packed byte view, so
+# `tlsr8266-radio` goes 3 -> 2 and the workspace total falls to 99.
 #
 # `sdk/tests` asserts `measured == ceiling` for all six shipping roots.  The tool
 # only fails on an *excess*, so an improvement never blocks a developer; that
@@ -564,7 +566,7 @@ MAX_PRODUCTION_UNSAFE_BY_CRATE = {
     "tlsr8266_mesh": 0,
     "tlsr8266-pac": 6,
     "tlsr8266-hal": 20,
-    "tlsr8266-radio": 3,
+    "tlsr8266-radio": 2,
     "tlsr8266-platform": 26,
     "mesh-protocol": 45,
 }

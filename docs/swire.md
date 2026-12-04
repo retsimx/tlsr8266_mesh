@@ -228,7 +228,7 @@ The non-volatile block is six 4 KiB sectors ending just below the application:
 |---|---|
 | `0x76000` | MAC address |
 | `0x77000` | Pairing keys |
-| `0x78000` | Luminance |
+| `0x78000` | Product |
 | `0x79000` | Group address |
 | `0x7A000` | Reset counter |
 | `0x7B000` | Panic record |

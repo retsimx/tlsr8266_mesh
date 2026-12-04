@@ -122,12 +122,31 @@ def _cargo_dependency(name: str, kind: str | None = None) -> dict:
     return dependency
 
 
+def _package_lib_path(name: str) -> Path:
+    """The real ``lib.rs`` path a metadata package's ``lib`` target names."""
+    if name == "tlsr8266_mesh":
+        return REPO_ROOT / "rust" / "src" / "lib.rs"
+    return REPO_ROOT / "rust" / "crates" / name / "src" / "lib.rs"
+
+
 def _cargo_package(name: str, dependencies: list[dict]) -> dict:
     return {
         "name": name,
         "version": "0.1.0",
         "id": f"path+file:///repo/rust#{name}@0.1.0",
         "dependencies": dependencies,
+        # `workspace_crate_roots` reads the lib target, so the synthetic
+        # metadata a CLI test feeds `main` must carry one.  It points at the
+        # real tree so a mocked `load_cargo_metadata` audits the same roots the
+        # live run does.
+        "targets": [
+            {
+                "kind": ["lib"],
+                "crate_types": ["lib"],
+                "name": name.replace("-", "_"),
+                "src_path": str(_package_lib_path(name)),
+            }
+        ],
     }
 
 
@@ -233,8 +252,8 @@ class TestRealTrees(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        # The no-argument run audits ~80 files in six roots, so the two tests
-        # that assert on its output share one run rather than paying twice.
+        # The no-argument run audits every derived root, so the two tests that
+        # assert on its output share one run rather than paying twice.
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             cls.exit_code = check_layering.main([])
@@ -246,27 +265,20 @@ class TestRealTrees(unittest.TestCase):
             Path(check_layering.DEFAULT_SRC_ROOT).resolve(), SRC_ROOT.resolve()
         )
 
-    def test_default_crate_root_is_the_workspace_crate(self) -> None:
+    def test_default_audit_roots_are_derived_from_cargo_metadata(self) -> None:
+        # The audited roots are no longer a hand-maintained tuple: every
+        # workspace member contributes the parent of its `lib`/`bin` source
+        # path, so a new crate is audited by existing.
+        metadata = check_layering.load_cargo_metadata(str(REPO_ROOT))
+        roots = check_layering.workspace_crate_roots(metadata)
+        expected = {
+            name: path.resolve()
+            for path, name in {**SHIPPING_ROOTS, **NON_SHIPPING_ROOTS}.items()
+        }
         self.assertEqual(
-            Path(check_layering.DEFAULT_CRATE_ROOT).resolve(), CRATE_ROOT.resolve()
+            {name: Path(path).resolve() for name, path in roots}, expected
         )
-
-    def test_default_crate_roots_cover_every_workspace_crate(self) -> None:
-        # C-4 added the HAL, C-10 (#72) the radio crate, F-5 the platform crate
-        # and F-14 (#125) the non-shipping fixture product: the no-argument run
-        # audits the composition root plus these six.
-        roots = [Path(item).resolve() for item in check_layering.DEFAULT_CRATE_ROOTS]
-        self.assertEqual(
-            roots,
-            [
-                CRATE_ROOT.resolve(),
-                PAC_ROOT.resolve(),
-                HAL_ROOT.resolve(),
-                RADIO_ROOT.resolve(),
-                PLATFORM_ROOT.resolve(),
-                FIXTURE_ROOT.resolve(),
-            ],
-        )
+        self.assertEqual({name for name, _path in roots}, set(check_layering.CARGO_DAG))
 
     def test_real_trees_are_clean(self) -> None:
         # The no-argument run is what CI executes: the Cargo DAG, the
@@ -276,7 +288,7 @@ class TestRealTrees(unittest.TestCase):
         self.assertEqual(self.stdout.count("0 violations"), 9)
         self.assertEqual(self.stderr, "")
         # Every tree is named in the summary, relative to the repo, so a root
-        # silently dropped from the default list fails here.
+        # silently dropped from the derived list fails here.
         for root in list(SHIPPING_ROOTS) + list(NON_SHIPPING_ROOTS):
             self.assertIn(str(root.relative_to(REPO_ROOT)), self.stdout)
 
@@ -352,14 +364,16 @@ class TestRealTrees(unittest.TestCase):
                     "map must equal the measured count",
                 )
 
-    def test_root_crate_names_maps_the_firmware_root(self) -> None:
+    def test_crate_name_falls_back_to_the_firmware_package(self) -> None:
         # `rust/src` is the firmware crate even though its directory is not the
-        # package name; every crate root takes its manifest directory's name.
+        # package name.  The full run takes every package name from metadata;
+        # this fallback is what a hermetic `--src-root rust/src` run uses.
         self.assertEqual(
-            check_layering.ROOT_CRATE_NAMES,
-            {os.path.normpath(str(SRC_ROOT)): "tlsr8266_mesh"},
+            check_layering._crate_name(str(SRC_ROOT)), "tlsr8266_mesh"
         )
         for root, name in SHIPPING_ROOTS.items():
+            if root == SRC_ROOT:
+                continue
             with self.subTest(crate=name):
                 self.assertEqual(check_layering._crate_name(str(root)), name)
 
@@ -486,6 +500,87 @@ class TestRealTrees(unittest.TestCase):
                     ),
                     f"{path} logs from a stack-gate-sensitive platform module",
                 )
+
+
+class TestWorkspaceCrateRoots(unittest.TestCase):
+    """`workspace_crate_roots` derives every audited root from metadata."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "src").mkdir()
+        _write(self.root / "src" / "lib.rs", _lines("pub fn f() {}"))
+        _write(self.root / "src" / "main.rs", _lines("fn main() {}"))
+
+    def _package(self, name: str, *targets: tuple[str, str]) -> dict:
+        return {
+            "name": name,
+            "targets": [
+                {"kind": [kind], "src_path": str(self.root / src)}
+                for kind, src in targets
+            ],
+        }
+
+    def _metadata(self, *packages: dict) -> dict:
+        return {"packages": list(packages), "version": 1}
+
+    def test_lib_target_source_directory_is_the_root(self) -> None:
+        metadata = self._metadata(
+            self._package("alpha", ("lib", "src/lib.rs")),
+            self._package("beta", ("lib", "src/lib.rs")),
+        )
+        self.assertEqual(
+            check_layering.workspace_crate_roots(metadata),
+            [
+                ("alpha", str(self.root / "src")),
+                ("beta", str(self.root / "src")),
+            ],
+        )
+
+    def test_bin_target_is_the_fallback(self) -> None:
+        metadata = self._metadata(
+            self._package(
+                "binary",
+                ("test", "src/lib.rs"),
+                ("bin", "src/main.rs"),
+            )
+        )
+        self.assertEqual(
+            check_layering.workspace_crate_roots(metadata),
+            [("binary", str(self.root / "src"))],
+        )
+
+    def test_lib_target_wins_over_a_bin_target(self) -> None:
+        nested = self.root / "bin-src"
+        nested.mkdir()
+        metadata = self._metadata(
+            {
+                "name": "both",
+                "targets": [
+                    {"kind": ["bin"], "src_path": str(nested / "main.rs")},
+                    {"kind": ["lib"], "src_path": str(self.root / "src" / "lib.rs")},
+                ],
+            }
+        )
+        self.assertEqual(
+            check_layering.workspace_crate_roots(metadata),
+            [("both", str(self.root / "src"))],
+        )
+
+    def test_a_member_without_a_lib_or_bin_target_is_a_gate_error(self) -> None:
+        metadata = self._metadata(
+            self._package("tests-only", ("test", "src/lib.rs"))
+        )
+        with self.assertRaises(check_layering.GateError):
+            check_layering.workspace_crate_roots(metadata)
+
+    def test_a_missing_source_directory_is_a_gate_error(self) -> None:
+        metadata = self._metadata(
+            self._package("gone", ("lib", "absent/lib.rs"))
+        )
+        with self.assertRaises(check_layering.GateError):
+            check_layering.workspace_crate_roots(metadata)
 
 
 class _TempSrcTree(unittest.TestCase):
@@ -1087,7 +1182,7 @@ class TestCargoDag(unittest.TestCase):
         )
         self.assertIn("tlsr8266-hal", " ".join(item.violation for item in violations))
 
-    def test_platform_crate_may_not_reach_the_pac_or_firmware(self) -> None:
+    def test_platform_crate_may_not_reach_the_pac_or_a_product(self) -> None:
         pac_violations = check_layering.audit_cargo_dag(
             _metadata_with("tlsr8266-platform", _cargo_dependency("tlsr8266-pac"))
         )
@@ -1096,10 +1191,11 @@ class TestCargoDag(unittest.TestCase):
             [item.violation for item in pac_violations],
         )
         firmware_violations = check_layering.audit_cargo_dag(
-            _metadata_with("tlsr8266-platform", _cargo_dependency("tlsr8266_mesh"))
+            _metadata_with("tlsr8266-platform", _cargo_dependency("tlsr8266_mesh")),
+            product_crates={"tlsr8266_mesh"},
         )
         self.assertTrue(
-            any("firmware crate" in item.violation for item in firmware_violations),
+            any("product crate" in item.violation for item in firmware_violations),
             [item.violation for item in firmware_violations],
         )
 
@@ -1131,16 +1227,41 @@ class TestCargoDag(unittest.TestCase):
             [item.violation for item in violations],
         )
 
-    def test_library_crate_depending_on_the_firmware_crate_fails(self) -> None:
-        violations = check_layering.audit_cargo_dag(
-            _metadata_with("tlsr8266-pac", _cargo_dependency("tlsr8266_mesh"))
-        )
-        # The edge also closes a cycle, so more than one message is expected;
-        # the firmware-crate one is the invariant this test pins.
-        self.assertTrue(
-            any("firmware crate" in item.violation for item in violations),
-            [item.violation for item in violations],
-        )
+    def test_a_member_depending_on_a_product_crate_fails(self) -> None:
+        # A product is a leaf: no other workspace member may depend on it,
+        # whatever the dependency kind.  The lamp is the product the generic
+        # rule exists for; the fixture is caught by the non-shipping rule too.
+        for kind in (None, "dev", "build"):
+            with self.subTest(kind=kind):
+                violations = check_layering.audit_cargo_dag(
+                    _metadata_with(
+                        "tlsr8266-pac", _cargo_dependency("tlsr8266_mesh", kind)
+                    ),
+                    product_crates={"tlsr8266_mesh"},
+                )
+                # The edge also closes a cycle, so more than one message is
+                # expected; the product-crate one is the invariant here.
+                self.assertTrue(
+                    any("product crate" in item.violation for item in violations),
+                    [item.violation for item in violations],
+                )
+
+    def test_a_member_depending_on_the_fixture_fails_as_non_shipping(self) -> None:
+        # `fixture-product` is a product tree *and* a `NON_SHIPPING_CRATES`
+        # entry.  The non-shipping message stays the specific one, whether or
+        # not the product set (derived by `main`) names it.
+        for product_crates in (frozenset(), frozenset({"fixture-product"})):
+            with self.subTest(product_crates=product_crates):
+                violations = check_layering.audit_cargo_dag(
+                    _metadata_with(
+                        "tlsr8266-hal", _cargo_dependency("fixture-product")
+                    ),
+                    product_crates=product_crates,
+                )
+                self.assertTrue(
+                    any("non-shipping crate" in item.violation for item in violations),
+                    [item.violation for item in violations],
+                )
 
     def test_mry_fails_in_every_dependency_kind(self) -> None:
         for kind in (None, "dev", "build"):
@@ -1187,7 +1308,7 @@ class TestCargoDag(unittest.TestCase):
             [item.violation for item in violations],
         )
 
-    def test_extra_workspace_member_fails(self) -> None:
+    def test_a_member_missing_from_cargo_dag_fails(self) -> None:
         metadata = _shipping_metadata()
         metadata["packages"].append(_cargo_package("tlsr8266-extra", []))
         violations = check_layering.audit_cargo_dag(metadata)
@@ -1239,13 +1360,27 @@ class TestCargoDag(unittest.TestCase):
 
     def test_the_live_metadata_matches_the_table(self) -> None:
         # Integration with the real tool: the shipping workspace validates, and
-        # its members are exactly CARGO_DAG's keys.
+        # its members are exactly CARGO_DAG's keys.  The product set is derived
+        # from the real crate roots, and the two real products are leaves.
         metadata = check_layering.load_cargo_metadata(str(REPO_ROOT))
         self.assertEqual(
             {package["name"] for package in metadata["packages"]},
             set(check_layering.CARGO_DAG),
         )
-        self.assertEqual(check_layering.audit_cargo_dag(metadata), [])
+        product_crates = {
+            name
+            for name, src_dir in check_layering.workspace_crate_roots(metadata)
+            if check_layering.is_product_tree(
+                check_layering.rust_files(src_dir), src_dir
+            )
+        }
+        self.assertEqual(product_crates, {"tlsr8266_mesh", "fixture-product"})
+        self.assertEqual(
+            check_layering.audit_cargo_dag(
+                metadata, product_crates=product_crates
+            ),
+            [],
+        )
 
 
 class TestNonShippingFixture(unittest.TestCase):
@@ -1592,7 +1727,14 @@ class TestProductAuditSeparation(unittest.TestCase):
             root / "light" / "mod.rs",
             _lines("pub fn f() { let _ = crate::x::FixtureProduct; }"),
         )
-        _write(root / "lib.rs", _lines("pub mod app;", "pub mod light;"))
+        _write(
+            root / "lib.rs",
+            _lines(
+                "tlsr8266_platform::entry!(product = P, main = app::main);",
+                "pub mod app;",
+                "pub mod light;",
+            ),
+        )
         paths = check_layering.rust_files(str(root))
         violations, _ = check_layering.audit_universal(
             paths, str(root), enforce_budget=False
@@ -1612,7 +1754,14 @@ class TestProductAuditSeparation(unittest.TestCase):
             root / "ota" / "mod.rs",
             _lines("pub const NAME: &str = \"FixtureProduct\";"),
         )
-        _write(root / "lib.rs", _lines("pub mod app;", "pub mod ota;"))
+        _write(
+            root / "lib.rs",
+            _lines(
+                "tlsr8266_platform::entry!(product = P, main = app::main);",
+                "pub mod app;",
+                "pub mod ota;",
+            ),
+        )
         paths = check_layering.rust_files(str(root))
         violations, _ = check_layering.audit_universal(
             paths, str(root), enforce_budget=False
@@ -1850,6 +1999,95 @@ class TestRadioPurity(unittest.TestCase):
         self.assertEqual(violations, [])
 
 
+class TestProductTreeDetection(unittest.TestCase):
+    """A product is the crate that expands the platform's ABI entry macro."""
+
+    def _tree(self, *files: tuple[str, str]) -> tuple[Path, list[str]]:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "src"
+        for relative, content in files:
+            _write(root / relative, content)
+        return root, check_layering.rust_files(str(root))
+
+    def test_entry_invocation_in_the_crate_root_is_a_product_tree(self) -> None:
+        root, paths = self._tree(
+            ("lib.rs", _lines("tlsr8266_platform::entry!(main = app::main);")),
+            ("app.rs", _lines("pub fn main() {}")),
+        )
+        self.assertTrue(check_layering.is_product_tree(paths, str(root)))
+
+    def test_main_rs_is_the_fallback_crate_root(self) -> None:
+        root, paths = self._tree(
+            ("main.rs", _lines("tlsr8266_platform :: entry!(main = app::main);")),
+        )
+        self.assertTrue(check_layering.is_product_tree(paths, str(root)))
+
+    def test_a_doc_comment_mention_is_not_a_product_tree(self) -> None:
+        # `production_code()` masks comments, so prose about the macro cannot
+        # make a crate a product.
+        root, paths = self._tree(
+            (
+                "lib.rs",
+                _lines(
+                    "//! This crate is not a product: `tlsr8266_platform::entry!` ",
+                    "//! is expanded by the real products.",
+                    "pub fn f() {}",
+                ),
+            ),
+        )
+        self.assertFalse(check_layering.is_product_tree(paths, str(root)))
+
+    def test_a_crate_defining_entry_is_not_a_product_tree(self) -> None:
+        # The platform defines the macro in `entry.rs`, not `lib.rs`.  The crate
+        # root here *does* invoke it, so only the whole-file-set definition scan
+        # keeps the platform out of the product set: delete that loop and this
+        # assertion fails.
+        root, paths = self._tree(
+            (
+                "lib.rs",
+                _lines(
+                    "tlsr8266_platform::entry!(main = app::main);",
+                    "pub mod entry;",
+                ),
+            ),
+            (
+                "entry.rs",
+                _lines(
+                    "#[macro_export]",
+                    "macro_rules! entry {",
+                    "    (main = $main:path) => {};",
+                    "}",
+                ),
+            ),
+        )
+        self.assertFalse(check_layering.is_product_tree(paths, str(root)))
+
+    def test_entry_only_in_a_nested_module_is_not_detected(self) -> None:
+        # Known design limitation (#152): the marker is looked for only in the
+        # crate root (`lib.rs`, else `main.rs`).  A product that expands the
+        # macro from `boot.rs` is not classified, so its whole tree loses the
+        # product-tree rules.  This test pins the contract deliberately: widening
+        # the scan to every file is a design change, not an implementation fix.
+        root, paths = self._tree(
+            ("lib.rs", _lines("pub mod boot;")),
+            ("boot.rs", _lines("tlsr8266_platform::entry!(main = app::main);")),
+        )
+        self.assertFalse(check_layering.is_product_tree(paths, str(root)))
+
+    def test_the_real_trees_are_classified_correctly(self) -> None:
+        products = {
+            name
+            for name, src_dir in check_layering.workspace_crate_roots(
+                check_layering.load_cargo_metadata(str(REPO_ROOT))
+            )
+            if check_layering.is_product_tree(
+                check_layering.rust_files(src_dir), src_dir
+            )
+        }
+        self.assertEqual(products, {"tlsr8266_mesh", "fixture-product"})
+
+
 class TestHookFieldRule(unittest.TestCase):
     """R4: no project-owned `fn(...)` hook field in the gated roots."""
 
@@ -1924,7 +2162,7 @@ class TestHookFieldRule(unittest.TestCase):
         )
         self.assertEqual(self._audit(*text.splitlines()), [])
 
-    def test_the_scope_is_the_radio_the_platform_and_the_product_roots(self) -> None:
+    def test_the_scope_is_a_gated_crate_or_a_whole_product_tree(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         radio = Path(tmp.name) / "radio" / "src"
@@ -1934,40 +2172,90 @@ class TestHookFieldRule(unittest.TestCase):
         )
         self.assertEqual([item.rule for item in violations], ["hook-field"])
 
-        src = Path(tmp.name) / "src"
+        # A product tree is gated whole: a hook can be stored in any non-test
+        # module, not only in the composition root.
+        src = Path(tmp.name) / "product-tree" / "src"
+        _write(
+            src / "lib.rs",
+            _lines("tlsr8266_platform::entry!(product = P, main = app::main);"),
+        )
         _write(src / "app.rs", _lines("pub struct H { cb: fn(u8) }"))
-        _write(src / "lib.rs", _lines("pub mod app;", "pub mod ota;"))
         _write(src / "ota" / "mod.rs", _lines("pub struct H { cb: fn(u8) }"))
         violations, _ = check_layering.audit_universal(
             check_layering.rust_files(str(src)), str(src), enforce_budget=False
         )
-        # `app` is gated, `ota` is not: the rule is a root set, not a whole-tree
-        # ban, so the OTA module keeps the module it owns.
         self.assertEqual(
-            [(item.rule, os.path.basename(item.path)) for item in violations],
-            [("hook-field", "app.rs")],
+            sorted((item.rule, os.path.basename(item.path)) for item in violations),
+            [("hook-field", "app.rs"), ("hook-field", "mod.rs")],
         )
 
-    def test_the_shipped_gated_roots_carry_only_the_boot_parameter(self) -> None:
+        # Control: the same field in a tree that is not a product and not a
+        # hook-field-gated crate stays legal.
+        plain = Path(tmp.name) / "plain" / "src"
+        _write(plain / "lib.rs", _lines("pub fn f() {}"))
+        _write(plain / "app.rs", _lines("pub struct H { cb: fn(u8) }"))
+        violations, _ = check_layering.audit_universal(
+            check_layering.rust_files(str(plain)), str(plain), enforce_budget=False
+        )
+        self.assertEqual(violations, [])
+
+    def test_a_non_shipping_product_tree_is_hook_field_gated(self) -> None:
+        # `fixture-product` is a product tree too, so the gate covers every
+        # non-test module of it, not only the shipping lamp.  A stored `fn(...)`
+        # field in a module other than its own `product.rs` must be caught, and
+        # a resolved `#[cfg(test)] mod` body must stay exempt.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "fixture-product" / "src"
+        _write(
+            root / "lib.rs",
+            _lines("tlsr8266_platform::entry!(main = app::main);"),
+        )
+        _write(root / "app.rs", _lines("pub fn main() {}"))
+        _write(
+            root / "board.rs",
+            _lines(
+                "pub struct Hooks { pub cb: fn(u8) }",
+                "#[cfg(test)]",
+                "mod tests;",
+            ),
+        )
+        _write(
+            root / "board" / "tests.rs",
+            _lines("pub struct Hook { pub cb: fn(u8) }"),
+        )
+        violations, _ = check_layering.audit_universal(
+            check_layering.rust_files(str(root)),
+            str(root),
+            crate_name="fixture-product",
+            enforce_budget=False,
+        )
+        self.assertEqual(
+            [(item.rule, os.path.basename(item.path)) for item in violations],
+            [("hook-field", "board.rs")],
+            violations,
+        )
+
+    def test_the_shipped_gated_trees_carry_only_the_boot_parameter(self) -> None:
         # The tree-wide claim the PR makes: the only `fn(...)` type left is
         # `runtime::boot`'s parameter.  `test_real_trees_are_clean` proves the
         # gate agrees; this asserts the property per root so a regression names
         # the file.
-        for root, crate in (
-            (RADIO_ROOT, "tlsr8266-radio"),
-            (PLATFORM_ROOT, "tlsr8266-platform"),
-        ):
+        for root in (RADIO_ROOT, PLATFORM_ROOT):
             for path in check_layering.rust_files(str(root)):
                 text = Path(path).read_text(encoding="utf-8")
                 self.assertEqual(
                     check_layering.audit_hook_field_source(text, path), [], path
                 )
-        for module in check_layering.HOOK_FIELD_GATED_ROOTS:
-            root = SRC_ROOT / module
-            paths = (
-                [str(root)] if root.is_file() else check_layering.rust_files(str(root))
+        for root in (SRC_ROOT, FIXTURE_ROOT):
+            paths = check_layering.rust_files(str(root))
+            self.assertTrue(
+                check_layering.is_product_tree(paths, str(root)), root
             )
+            test_modules = check_layering.test_only_module_files(paths)
             for path in paths:
+                if os.path.normpath(path) in test_modules:
+                    continue
                 text = Path(path).read_text(encoding="utf-8")
                 self.assertEqual(
                     check_layering.audit_hook_field_source(text, path), [], path
@@ -2321,13 +2609,20 @@ class TestLightPurityRule(_TempSrcTree):
 
 
 class TestReservedPeripheralRule(_TempSrcTree):
-    """The product subsystems may not claim a reserved HAL peripheral."""
+    """Every non-test module of a product tree may not claim a reserved HAL unit."""
 
     def setUp(self) -> None:
         super().setUp()
-        # `app.rs` marks the audited tree as the product tree: the rule is scoped
-        # to the one root that holds the composition root.
+        # The crate root's `entry!` expansion is what marks this tree as a
+        # product; the rule then covers every non-test module, not a hand-listed
+        # set of subsystem names.
         self.write_src("app.rs", _lines("pub fn boot() {}"))
+        self.write_src(
+            "lib.rs",
+            _lines(
+                "tlsr8266_platform::entry!(product = P, main = app::boot);",
+            ),
+        )
 
     def test_flash_write_from_the_lamp_is_rejected(self) -> None:
         # The lamp used to name the flash driver directly. Flash SPI is
@@ -2421,19 +2716,47 @@ class TestReservedPeripheralRule(_TempSrcTree):
         )
         self.assert_clean()
 
-    def test_an_unrelated_module_is_not_scoped(self) -> None:
-        # `ota` is not a product subsystem: the platform's OTA code owns its own
-        # flash access, so the same call in another module is not a claim.
+    def test_a_resolved_test_module_body_is_exempt(self) -> None:
+        # The lamp's `rust/src/wire_contract_tests/` is an external
+        # `#[cfg(test)] mod` whose children are plain `mod name;` files beside
+        # `mod.rs`; the whole tree is test code, exactly like an inline module.
         self.write_src(
-            "ota/storage.rs",
-            _lines("use tlsr8266_hal::drivers::flash::flash_write_page;"),
+            "lib.rs",
+            _lines(
+                "tlsr8266_platform::entry!(product = P, main = app::boot);",
+                "",
+                "#[cfg(test)]",
+                "mod wire_contract_tests;",
+            ),
+        )
+        self.write_src(
+            "wire_contract_tests/mod.rs",
+            _lines("mod persistence;"),
+        )
+        self.write_src(
+            "wire_contract_tests/persistence.rs",
+            _lines(
+                "use tlsr8266_hal::drivers::flash::flash_write_page;",
+                "pub fn seed() { let _ = flash_write_page(0, 1, core::ptr::null()); }",
+            ),
         )
         self.assert_clean()
 
-    def test_a_tree_without_the_composition_root_is_not_scoped(self) -> None:
+    def test_any_non_test_module_of_the_product_tree_is_scoped(self) -> None:
+        # The rule follows the product boundary, not a module-name allowlist: a
+        # new `board.rs` cannot claim a reserved unit either.
+        path = self.write_src(
+            "board.rs",
+            _lines("use tlsr8266_hal::drivers::flash::flash_write_page;"),
+        )
+        out = self.assert_violations("1: reserved-peripheral: board may not name")
+        self.assertEqual(len(out.splitlines()), 1)
+        self.assertIn(f"{path}:1: reserved-peripheral", out)
+
+    def test_a_tree_without_entry_is_not_a_product_tree(self) -> None:
         # A workspace crate may have its own `config.rs` and legitimately name
-        # the flash driver; only the product tree is policed.
-        (self.src_root / "app.rs").unlink()
+        # the flash driver; only a product tree is policed.
+        (self.src_root / "lib.rs").unlink()
         self.write_src(
             "config/mod.rs",
             _lines("use tlsr8266_hal::drivers::flash::flash_erase_sector;"),
@@ -2476,28 +2799,29 @@ class TestReservedPeripheralTable(unittest.TestCase):
             )
         )
 
-    def test_the_product_owners_are_the_composition_layers(self) -> None:
-        self.assertEqual(
-            check_layering.RESERVED_HAL_OWNERS,
-            frozenset({"light", "product", "app", "irq", "config"}),
-        )
-
-    def test_the_shipping_product_tree_names_no_reserved_entry_point(self) -> None:
-        root = str(SRC_ROOT)
-        paths = check_layering.rust_files(root)
-        offenders = []
-        for path in paths:
-            owner = check_layering._product_owner(
-                check_layering._module_segments(path, root)
-            )
-            if owner is None:
-                continue
-            text = Path(path).read_text(encoding="utf-8")
-            for violation in check_layering.audit_reserved_peripheral_source(
-                text, path, owner
-            ):
-                offenders.append(violation.render())
-        self.assertEqual(offenders, [])
+    def test_the_product_trees_name_no_reserved_entry_point(self) -> None:
+        for root in (SRC_ROOT, FIXTURE_ROOT):
+            paths = check_layering.rust_files(str(root))
+            self.assertTrue(check_layering.is_product_tree(paths, str(root)), root)
+            test_modules = check_layering.test_only_module_files(paths)
+            offenders = []
+            for path in paths:
+                if os.path.normpath(path) in test_modules:
+                    continue
+                module = check_layering._module_segments(path, str(root))
+                owner = (
+                    module[0]
+                    if module
+                    else check_layering._crate_name(str(root))
+                )
+                text = Path(path).read_text(encoding="utf-8")
+                offenders.extend(
+                    violation.render()
+                    for violation in check_layering.audit_reserved_peripheral_source(
+                        text, path, owner
+                    )
+                )
+            self.assertEqual(offenders, [], root)
 
 
 class TestUartPurityRule(_TempSrcTree):
@@ -3460,7 +3784,7 @@ class TestRepeatableCrateRoot(_TempSrcTree):
         self.assertIn("second-crate audit FAILED: 1 violation(s)", err.getvalue())
 
     def test_crate_root_alone_audits_only_that_crate(self) -> None:
-        # The repeatable flag replaces the default list: no implicit firmware
+        # The repeatable flag replaces the derived list: no implicit firmware
         # pass and no implicit workspace crate is read along with it.  The
         # banner names that third skipped pass too, so a copy-pasted invocation
         # cannot look green with the purity rows unexecuted.

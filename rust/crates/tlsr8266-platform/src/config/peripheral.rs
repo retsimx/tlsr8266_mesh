@@ -77,10 +77,10 @@ pub const fn gpio_pin(port: u8, pin: u8) -> u8 {
     (port - b'A') * 8 + pin
 }
 
-/// The pins the radio or the platform drives: PA0 (SWire), PA7 (SWM), PA2 and
-/// PA3 (MSPI data and clock), PB2 and PB3 (MSPI data and chip select), PB5 and
-/// PB6 (USB).
-const RESERVED_GPIO: [u8; 8] = [
+/// The pins the radio, the platform or the platform's UART drives: PA0 (SWire),
+/// PA7 (SWM), PA2 and PA3 (MSPI data and clock), PB2 and PB3 (MSPI data and chip
+/// select), PB5 and PB6 (USB), and PC6 and PC7 (the platform UART's TX and RX).
+const RESERVED_GPIO: [u8; 10] = [
     gpio_pin(b'A', 0),
     gpio_pin(b'A', 7),
     gpio_pin(b'A', 2),
@@ -89,6 +89,8 @@ const RESERVED_GPIO: [u8; 8] = [
     gpio_pin(b'B', 3),
     gpio_pin(b'B', 5),
     gpio_pin(b'B', 6),
+    gpio_pin(b'C', 6),
+    gpio_pin(b'C', 7),
 ];
 
 /// Which side owns `id`.
@@ -173,9 +175,13 @@ const fn id_key(id: PeripheralId) -> u16 {
 /// Whether every claim is [`PeripheralClass::ProductAvailable`] and no unit is
 /// claimed twice.
 ///
-/// This is the whole compile-time proof a product needs: the claim table is
-/// ordinary const data and one `const _: () = assert!(claims_are_valid(..))` in
-/// the product rejects a reserved or duplicated claim at build time.
+/// This is a declaration plus a compile-time collision check, not enforcement of
+/// HAL use: the claim table is ordinary const data and one
+/// `const _: () = assert!(claims_are_valid(..))` in the product rejects a
+/// reserved or duplicated claim at build time. It does not prove the product
+/// actually drives the unit it claims — the layering gate's
+/// `reserved-peripheral` rule keeps product code from naming a reserved
+/// driver, and that is the only check on use.
 pub const fn claims_are_valid(claims: &[PeripheralClaim]) -> bool {
     let mut i = 0;
     while i < claims.len() {
@@ -232,7 +238,8 @@ mod tests {
         }
     }
 
-    /// Only the radio-critical pins are reserved; every other pin is claimable.
+    /// Only the radio-critical and platform UART pins are reserved; every other
+    /// pin is claimable.
     #[test]
     fn class_of_reserves_only_the_radio_critical_gpio_pins() {
         for pin in [
@@ -244,6 +251,8 @@ mod tests {
             gpio_pin(b'B', 3),
             gpio_pin(b'B', 5),
             gpio_pin(b'B', 6),
+            gpio_pin(b'C', 6),
+            gpio_pin(b'C', 7),
         ] {
             assert_eq!(
                 class_of(PeripheralId::Gpio(pin)),
@@ -320,6 +329,22 @@ mod tests {
             PeripheralClass::RadioReserved,
             "a radio-critical pin cannot be a product interrupt source"
         );
+    }
+
+    /// A claim on the platform UART's pins is rejected: PC6 and PC7 are the
+    /// platform's, not the product's, so a product must not drive them.
+    #[test]
+    fn uart_pins_are_reserved() {
+        const PC6: &[PeripheralClaim] = &[PeripheralClaim {
+            id: PeripheralId::Gpio(gpio_pin(b'C', 6)),
+            note: "the platform UART's TX pin",
+        }];
+        const PC7: &[PeripheralClaim] = &[PeripheralClaim {
+            id: PeripheralId::Gpio(gpio_pin(b'C', 7)),
+            note: "the platform UART's RX pin",
+        }];
+        assert!(!claims_are_valid(PC6), "PC6 is the platform UART's TX pin");
+        assert!(!claims_are_valid(PC7), "PC7 is the platform UART's RX pin");
     }
 
     /// A table of available, distinct units is valid.

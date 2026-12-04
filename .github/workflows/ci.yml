@@ -64,6 +64,9 @@ jobs:
           cargo test -p tlsr8266-pac   --target i686-unknown-linux-gnu -- --test-threads=1
           cargo test -p tlsr8266-hal   --target i686-unknown-linux-gnu -- --test-threads=1
           cargo test -p tlsr8266-radio --target i686-unknown-linux-gnu -- --test-threads=1
+          # The platform's doctests carry the compile_fail gates (e.g. the GATT
+          # E0080 check), so they run on the same 32-bit host as the unit suites.
+          cargo test -p tlsr8266-platform --doc --target i686-unknown-linux-gnu -- --test-threads=1
           cargo test -p fixture-product --target i686-unknown-linux-gnu -- --test-threads=1
 
       - name: Check per-crate no_std builds (thumbv6m)
@@ -78,9 +81,16 @@ jobs:
           cargo check -p tlsr8266-hal   --target thumbv6m-none-eabi
           cargo check -p tlsr8266_mesh  --target thumbv6m-none-eabi
           cargo check -p tlsr8266-radio --target thumbv6m-none-eabi
+          # The platform must check standalone: its `portable-atomic` and
+          # `static_cell` wiring must not rely on feature unification from the
+          # root package.
+          cargo check -p tlsr8266-platform --target thumbv6m-none-eabi
           # The fixture product is its own package; it must keep building for
           # thumbv6m even though only `make fixture` links it with TC32.
           cargo check -p fixture-product --target thumbv6m-none-eabi
+          # Its `rtt` feature is the platform RTT transport, so check that
+          # selection too.
+          cargo check -p fixture-product --target thumbv6m-none-eabi --features rtt
 
       - name: Run tests with coverage
         id: coverage

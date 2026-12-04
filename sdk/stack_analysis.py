@@ -681,7 +681,7 @@ def apply_indirect_edges(
 def apply_strict_indirect_edges(
     funcs: dict[str, Func],
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    """Resolve and append the 4 stable legacy indirect mappings.
+    """Resolve and append the 3 stable legacy indirect mappings.
 
     Project GATT callbacks are intentionally absent: monomorphized ATT dispatch
     must contain no GATT indirect branches, and strict classification fails

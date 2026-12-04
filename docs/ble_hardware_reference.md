@@ -2157,7 +2157,7 @@ The IV is constructed from fields within the packet header. The 4-byte MIC is ap
 | `0x40000` | 128 KB | `RegionKind::OtaStaging` | OTA staging area for new firmware |
 | `0x76000` | 4 KB | `RegionKind::Mac` | Device BLE MAC address |
 | `0x77000` | 4 KB | `RegionKind::Pairing` | Mesh credentials (wear-leveled, 64-byte slots) |
-| `0x78000` | 4 KB | `RegionKind::Luminance` | Luminosity / brightness state |
+| `0x78000` | 4 KB | `RegionKind::Product` | Luminosity / brightness state |
 | `0x79000` | 4 KB | `RegionKind::DeviceGroup` | Mesh group address list (max 0x1000 B / 2048 entries) |
 | `0x7A000` | 4 KB | `RegionKind::ResetCount` | Reset counter (used for factory reset detection) |
 | `0x7B000` | 4 KB | `RegionKind::Panic` | Panic / crash information |

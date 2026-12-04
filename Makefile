@@ -54,7 +54,7 @@ $(BUILD_DIR)/$(TARGET):
 $(BUILD_DIR)/$(TARGET).bin: $(BUILD_DIR)/$(TARGET)
 	@:
 bump-version:
-	bash sdk/increment_version.sh
+	bash sdk/increment_version.sh "$(VERSION_FILE)"
 
 STACK_BASELINE = $(BUILD_DIR)/stack-baseline-$(FEATURE_PROFILE).json
 

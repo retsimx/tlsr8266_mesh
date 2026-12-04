@@ -1,22 +1,19 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::mcu::analog::{analog_read, analog_write};
-use crate::mcu::clock::sleep_us;
 use crate::mcu::cmd_table::{load_tbl_cmd_set, TBLCMDSET};
-use crate::mcu::gpio::{gpio_set_func, gpio_set_output_en, gpio_write, AS_GPIO};
 use crate::mcu::irq_i::irq_disable;
-use crate::mcu::watchdog::wd_clear;
 use crate::BIT;
 use tlsr8266_pac::{
     write_reg_clk_en1, write_reg_pwdn_ctrl, write_reg_rst1, write_reg_system_tick_ctrl, FldPwdnCtrl,
 };
 
-// Analog-retention register addresses and their sentinel values. These live in the
-// SDK because `light_sw_reboot` owns the retention writes; `common` and
-// `diagnostics` re-export them for application callers.
+// Analog-retention register addresses and their sentinel values. The reboot
+// path owns the retention writes; no other module re-exports them.
 
-/// Analog register holding the light on/off state seen across a software reboot.
-pub const REGA_LIGHT_OFF: u8 = 0x3a;
+/// Analog register holding the product's retained on/off state seen across a
+/// software reboot.
+pub const REGA_PRODUCT_RETAINED: u8 = 0x3a;
 /// Analog register holding why the previous boot ended.
 pub const REGA_RESET_SENTINEL: u8 = 0x3b;
 /// Analog register holding the last breadcrumb written before the reset.
@@ -29,29 +26,32 @@ pub const SENTINEL_RUNNING: u8 = 0xA5;
 /// The firmware panicked; `FLASH_ADR_PANIC_INFO` holds the message.
 pub const SENTINEL_PANIC: u8 = 0xE1;
 
-/// Bit flags written to [`REGA_LIGHT_OFF`] so the next boot can recover the
-/// state the previous one was in.
+/// Bit flags written to [`REGA_PRODUCT_RETAINED`] so the next boot can recover
+/// the state the previous one was in.
 pub enum RecoverStatus {
-    LightOff = BIT!(0),
+    ProductFlag = BIT!(0),
     MeshOtaMaster100 = BIT!(1),
 }
 
-/// Last published light on/off state, so the reboot path can record whether the
-/// lamp was off without reaching into `LightManager`.
-static REBOOT_LIGHT_OFF: AtomicBool = AtomicBool::new(true);
+/// Last published product retained-flag state, so the reboot path can record it
+/// without reaching into the product's state owner.
+static REBOOT_PRODUCT_FLAG: AtomicBool = AtomicBool::new(true);
 
 /// Set once an OTA update is under way, so the reboot path can tell it must
 /// leave the recovery payload behind instead of reading `ota`'s staging state.
 static REBOOT_OTA_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Publishes that an OTA update is in progress for `light_sw_reboot_callback`.
+/// Publishes that an OTA update is in progress for `retained_flag_reboot_callback`.
 pub fn set_reboot_ota_active(active: bool) {
     REBOOT_OTA_ACTIVE.store(active, Ordering::Relaxed);
 }
 
-/// Publishes the current on/off state for `light_sw_reboot_callback`.
-pub fn set_reboot_light_off_state(is_off: bool) {
-    REBOOT_LIGHT_OFF.store(is_off, Ordering::Relaxed);
+/// Publishes the product's retained flag for `retained_flag_reboot_callback`.
+///
+/// `true` records [`RecoverStatus::ProductFlag`] in the retention payload on
+/// the next OTA reboot; the product decides what that bit means.
+pub fn set_reboot_product_flag(is_set: bool) {
+    REBOOT_PRODUCT_FLAG.store(is_set, Ordering::Relaxed);
 }
 
 pub fn usb_dp_pullup_en(en: bool) {
@@ -354,13 +354,13 @@ pub fn cpu_wakeup_init() {
 }
 
 // recover status before software reboot
-fn light_sw_reboot_callback() {
+fn retained_flag_reboot_callback() {
     if REBOOT_OTA_ACTIVE.load(Ordering::Relaxed) {
         // rf_slave_ota_busy means mesh ota master busy also.
         analog_write(
-            REGA_LIGHT_OFF,
-            if REBOOT_LIGHT_OFF.load(Ordering::Relaxed) {
-                RecoverStatus::LightOff as u8
+            REGA_PRODUCT_RETAINED,
+            if REBOOT_PRODUCT_FLAG.load(Ordering::Relaxed) {
+                RecoverStatus::ProductFlag as u8
             } else {
                 0
             },
@@ -383,7 +383,7 @@ pub fn mcu_trigger_reboot() {
 }
 
 #[link_section = ".ram_code"]
-fn light_sw_reboot_ll() {
+fn retained_flag_reboot_ll() {
     // In the original code it calls this to reset, but I can't get this function working.
     // unsafe { cpu_sleep_wakeup(1, 0x40, ((CLOCK_SYS_CLOCK_1US) * 10000) + read_reg_system_tick()); }
 
@@ -400,17 +400,11 @@ fn light_sw_reboot_ll() {
     }
 }
 
-pub fn light_sw_reboot() {
-    mcu_sw_reboot();
-}
-
 /// Product-neutral software reboot, without the retained-state wrapper.
 ///
-/// This is the body [`light_sw_reboot`] used to carry inline: mask interrupts,
-/// keep a pending panic sentinel, publish the retained light/OTA state, then
-/// fire the hardware reset. It exists so `tlsr8266-platform` can reboot at the
-/// end of an OTA without naming a `light*` identifier (banned there by
-/// `sdk/check_layering.py`).
+/// This masks interrupts, keeps a pending panic sentinel, publishes the
+/// product's retained state, then fires the hardware reset. It is the neutral
+/// entry point `tlsr8266-platform` calls at the end of an OTA.
 pub fn mcu_sw_reboot() {
     irq_disable();
 
@@ -419,8 +413,8 @@ pub fn mcu_sw_reboot() {
         analog_write(REGA_RESET_SENTINEL, SENTINEL_CLEAN_REBOOT);
     }
 
-    light_sw_reboot_callback();
-    light_sw_reboot_ll();
+    retained_flag_reboot_callback();
+    retained_flag_reboot_ll();
 }
 
 /// RAM-resident, product-neutral reboot for code that can no longer reach
@@ -428,10 +422,10 @@ pub fn mcu_sw_reboot() {
 ///
 /// The boot-time OTA copier erases the sectors holding the running `.text` and
 /// `.rodata`, so after the first erase every callee it reaches must be
-/// `.ram_code` or be inlined into it. [`light_sw_reboot`] / [`mcu_sw_reboot`]
-/// are `.text` wrappers (they read the analog sentinel and run the
-/// retained-state callback) and must not be on that path; this primitive does
-/// nothing but mask interrupts and write the reset latch.
+/// `.ram_code` or be inlined into it. [`mcu_sw_reboot`] is a `.text` wrapper
+/// (it reads the analog sentinel and runs the retained-state callback) and must
+/// not be on that path; this primitive does nothing but mask interrupts and
+/// write the reset latch.
 ///
 /// Off target there is no reset to wait for, so the host build stops with an
 /// explicit diagnostic instead of hanging the test binary.
@@ -453,20 +447,6 @@ pub fn ram_sw_reboot() -> ! {
     }
 }
 
-/// Blinks the OTA LED six times at 1 Hz to signal success. `pin` is passed by
-/// the caller so this module needs no `crate::config` dependency.
-pub fn blink_ota_led_ok(pin: u32) {
-    gpio_set_func(pin, AS_GPIO);
-    gpio_set_output_en(pin, 1);
-    let mut led_on = true;
-    for _ in 0..6 {
-        gpio_write(pin, u32::from(led_on));
-        led_on = !led_on;
-        wd_clear();
-        sleep_us(1000 * 1000);
-    }
-}
-
 #[cfg(test)]
 #[coverage(off)]
 mod tests {
@@ -480,9 +460,6 @@ mod tests {
     const IRQ_EN: u32 = 0x643;
     const PWDN_CTRL: u32 = 0x6f;
     const TMR_CTRL: u32 = 0x620;
-    const GPIO_GPIO_FUNC: u32 = 0x586;
-    const GPIO_OEN: u32 = 0x582;
-    const GPIO_OUT: u32 = 0x583;
 
     /// `FakeMmio`, `FakeAnalog` and `fake_clock` are process-wide singletons and
     /// the suite runs with `--test-threads=1`, so every test starts from zero.
@@ -492,7 +469,7 @@ mod tests {
         FakeAnalog::reset();
         fake_clock::reset();
         set_reboot_ota_active(false);
-        set_reboot_light_off_state(false);
+        set_reboot_product_flag(false);
     }
 
     /// Tests usb_dp_pullup_en function with enable=true
@@ -626,100 +603,101 @@ mod tests {
         assert!(fake_clock::sleeps().is_empty());
     }
 
-    /// Tests light_sw_reboot_callback when no OTA update is active
+    /// Tests retained_flag_reboot_callback when no OTA update is active
     ///
     /// Verifies that when the OTA mirror is clear, no analog_write occurs.
     #[test]
-    fn test_light_sw_reboot_callback_no_ota() {
+    fn test_retained_flag_reboot_callback_no_ota() {
         reset_fakes();
         // Setup: OTA mirror clear
         set_reboot_ota_active(false);
-        set_reboot_light_off_state(false);
+        set_reboot_product_flag(false);
         // A value no callback path writes, so a stray write is visible
-        FakeAnalog::set(REGA_LIGHT_OFF, 0x77);
+        FakeAnalog::set(REGA_PRODUCT_RETAINED, 0x77);
 
         // Execute
-        light_sw_reboot_callback();
+        retained_flag_reboot_callback();
 
         // Verify: the callback writes nothing when no OTA is in progress
         assert_eq!(
-            FakeAnalog::get(REGA_LIGHT_OFF),
+            FakeAnalog::get(REGA_PRODUCT_RETAINED),
             0x77,
             "no OTA in progress must leave the recovery payload alone"
         );
     }
 
-    /// Tests light_sw_reboot_callback when OTA is active and light is off
+    /// Tests retained_flag_reboot_callback when OTA is active and the flag is set
     ///
     /// Verifies that when the OTA mirror is set and the published state says the
-    /// light is off, analog_write is called with RecoverStatus::LightOff.
+    /// product flag is set, analog_write is called with
+    /// RecoverStatus::ProductFlag.
     #[test]
-    fn test_light_sw_reboot_callback_ota_light_off() {
+    fn test_retained_flag_reboot_callback_ota_flag_set() {
         reset_fakes();
-        // Setup: OTA mirror set, light is off
+        // Setup: OTA mirror set, product flag set
         set_reboot_ota_active(true);
-        set_reboot_light_off_state(true);
+        set_reboot_product_flag(true);
 
         // Execute
-        light_sw_reboot_callback();
+        retained_flag_reboot_callback();
 
-        // Verify: the recovery payload records "light off"
+        // Verify: the recovery payload records the product flag
         assert_eq!(
-            FakeAnalog::get(REGA_LIGHT_OFF),
-            RecoverStatus::LightOff as u8
+            FakeAnalog::get(REGA_PRODUCT_RETAINED),
+            RecoverStatus::ProductFlag as u8
         );
     }
 
-    /// Tests light_sw_reboot_callback when OTA is active and light is on
+    /// Tests retained_flag_reboot_callback when OTA is active and the flag is clear
     ///
     /// Verifies that when the OTA mirror is set and the published state says the
-    /// light is on, analog_write is called with 0.
+    /// product flag is clear, analog_write is called with 0.
     #[test]
-    fn test_light_sw_reboot_callback_ota_light_on() {
+    fn test_retained_flag_reboot_callback_ota_flag_clear() {
         reset_fakes();
-        // Setup: OTA mirror set, light is on
+        // Setup: OTA mirror set, product flag clear
         set_reboot_ota_active(true);
-        set_reboot_light_off_state(false);
-        FakeAnalog::set(REGA_LIGHT_OFF, 0x77);
+        set_reboot_product_flag(false);
+        FakeAnalog::set(REGA_PRODUCT_RETAINED, 0x77);
 
         // Execute
-        light_sw_reboot_callback();
+        retained_flag_reboot_callback();
 
-        // Verify: the recovery payload records "light on" (zero)
-        assert_eq!(FakeAnalog::get(REGA_LIGHT_OFF), 0);
+        // Verify: the recovery payload records a clear flag (zero)
+        assert_eq!(FakeAnalog::get(REGA_PRODUCT_RETAINED), 0);
     }
 
     /// The mirror is the callback's only input: clearing it after a call stops
     /// the next one from writing, so the decision is made per call and not
     /// latched by an earlier OTA update.
     #[test]
-    fn test_light_sw_reboot_callback_follows_mirror() {
+    fn test_retained_flag_reboot_callback_follows_mirror() {
         reset_fakes();
-        set_reboot_light_off_state(true);
+        set_reboot_product_flag(true);
 
         set_reboot_ota_active(true);
-        light_sw_reboot_callback();
+        retained_flag_reboot_callback();
         assert_eq!(
-            FakeAnalog::get(REGA_LIGHT_OFF),
-            RecoverStatus::LightOff as u8
+            FakeAnalog::get(REGA_PRODUCT_RETAINED),
+            RecoverStatus::ProductFlag as u8
         );
 
         set_reboot_ota_active(false);
         // Overwrite the payload so a second write would be visible
-        FakeAnalog::set(REGA_LIGHT_OFF, 0x77);
-        light_sw_reboot_callback();
+        FakeAnalog::set(REGA_PRODUCT_RETAINED, 0x77);
+        retained_flag_reboot_callback();
         assert_eq!(
-            FakeAnalog::get(REGA_LIGHT_OFF),
+            FakeAnalog::get(REGA_PRODUCT_RETAINED),
             0x77,
             "clearing the mirror must stop the next callback from writing"
         );
     }
 
-    /// The recovery payload written to `REGA_LIGHT_OFF` is a wire contract
+    /// The recovery payload written to `REGA_PRODUCT_RETAINED` is a wire contract
     /// shared with the next boot and the host tools.
     #[test]
     fn test_recover_status_bit_values() {
-        assert_eq!(RecoverStatus::LightOff as u8, 1);
+        assert_eq!(RecoverStatus::ProductFlag as u8, 1);
         assert_eq!(RecoverStatus::MeshOtaMaster100 as u8, 2);
     }
 
@@ -773,13 +751,13 @@ mod tests {
         assert_eq!(FldPwdnCtrl::Reboot.bits(), 0x20);
     }
 
-    /// `light_sw_reboot_ll` reboots through the shared helper, so the register
-    /// effect is the same one `mcu_trigger_reboot` produces.
+    /// `retained_flag_reboot_ll` reboots through the shared helper, so the
+    /// register effect is the same one `mcu_trigger_reboot` produces.
     #[test]
-    fn test_light_sw_reboot_ll_triggers_reboot() {
+    fn test_retained_flag_reboot_ll_triggers_reboot() {
         reset_fakes();
 
-        light_sw_reboot_ll();
+        retained_flag_reboot_ll();
 
         assert_eq!(
             FakeMmio::writes(),
@@ -791,65 +769,19 @@ mod tests {
         );
     }
 
-    /// `blink_ota_led_ok` configures the pin as an output and genuinely
-    /// alternates it high/low over six cycles, 1 s apart, with the watchdog
-    /// cleared between writes.
+    /// Tests mcu_sw_reboot function
     ///
-    /// The assertion is made on the real GPIO/clock leaves: the OUT register
-    /// write log is the level sequence shifted into the pin's bit
-    /// (`[0x02, 0x00, 0x02, 0x00, 0x02, 0x00]`), the watchdog control register
-    /// is written once per cycle, and `fake_clock` records six 1 s sleeps.
-    ///
-    /// The old `led_onoff: u32` toggle produced `1, 0xFFFF_FFFE, 1, ...`, all of
-    /// which `gpio_write` treats as "high", so the old sequence was six set
-    /// writes and the LED never blinked.
+    /// Verifies that mcu_sw_reboot masks interrupts, records a clean reboot,
+    /// publishes the retained flag and then fires the hardware reboot bit.
     #[test]
-    fn test_blink_ota_led_ok_alternates_pin_six_times() {
+    fn test_mcu_sw_reboot_masks_interrupts_and_latches_reboot() {
         reset_fakes();
-
-        const PIN: u32 = 0x02; // port A, pin id low byte is the bit mask itself
-        const PIN_MASK: u8 = 0x02;
-
-        blink_ota_led_ok(PIN);
-
-        // The pin was switched to GPIO function and enabled as an output.
-        assert_eq!(FakeMmio::reg8(GPIO_GPIO_FUNC), PIN_MASK);
-        assert_eq!(FakeMmio::reg8(GPIO_OEN), 0x00);
-
-        // Six OUT-register writes that alternate high, low, high, low, high, low.
-        let out_writes: Vec<u32> = FakeMmio::writes()
-            .into_iter()
-            .filter(|w| w.addr == GPIO_OUT | REG_BASE_ADDR)
-            .map(|w| w.value)
-            .collect();
-        assert_eq!(
-            out_writes,
-            vec![PIN_MASK as u32, 0, PIN_MASK as u32, 0, PIN_MASK as u32, 0],
-            "the OTA LED must be driven high and low alternately, six times"
-        );
-
-        // The watchdog was cleared once per cycle.
-        let wd_writes = FakeMmio::writes()
-            .into_iter()
-            .filter(|w| w.addr == TMR_CTRL | REG_BASE_ADDR)
-            .count();
-        assert_eq!(wd_writes, 6, "the watchdog must be cleared once per cycle");
-
-        // Six one-second waits were requested.
-        assert_eq!(fake_clock::sleeps(), vec![1000 * 1000; 6]);
-    }
-
-    /// Tests light_sw_reboot function
-    ///
-    /// Verifies that light_sw_reboot masks interrupts, records a clean reboot
-    /// and then fires the hardware reboot bit.
-    #[test]
-    fn test_light_sw_reboot() {
-        reset_fakes();
+        set_reboot_ota_active(true);
+        set_reboot_product_flag(true);
         FakeAnalog::set(REGA_RESET_SENTINEL, SENTINEL_RUNNING);
 
         // Execute
-        light_sw_reboot();
+        mcu_sw_reboot();
 
         // Verify: interrupts were masked
         assert_eq!(FakeMmio::reg8(IRQ_EN), 0);
@@ -857,33 +789,54 @@ mod tests {
         // Verify: the running sentinel was replaced by the clean-reboot one
         assert_eq!(FakeAnalog::get(REGA_RESET_SENTINEL), SENTINEL_CLEAN_REBOOT);
 
-        // Verify: the reboot bit was fired
+        // Verify: the retained flag was published
+        assert_eq!(
+            FakeAnalog::get(REGA_PRODUCT_RETAINED),
+            RecoverStatus::ProductFlag as u8
+        );
+
+        // Verify: the reboot bit was fired after masking interrupts
+        assert_eq!(
+            FakeMmio::writes(),
+            vec![
+                RegWrite {
+                    addr: IRQ_EN | REG_BASE_ADDR,
+                    width: 1,
+                    value: 0,
+                },
+                RegWrite {
+                    addr: PWDN_CTRL | REG_BASE_ADDR,
+                    width: 1,
+                    value: 0x20,
+                },
+            ]
+        );
         assert_eq!(FakeMmio::reg8(PWDN_CTRL), FldPwdnCtrl::Reboot.bits());
     }
 
     /// A watchdog or user reboot overwrites the running sentinel with "clean",
     /// so the next boot does not report a phantom watchdog reset.
     #[test]
-    fn test_light_sw_reboot_sets_clean_sentinel() {
+    fn test_mcu_sw_reboot_sets_clean_sentinel() {
         reset_fakes();
         FakeAnalog::set(REGA_RESET_SENTINEL, SENTINEL_RUNNING);
 
         // Execute
-        light_sw_reboot();
+        mcu_sw_reboot();
 
-        // Verify: the running sentinel was cleared exactly once
+        // Verify: the running sentinel was cleared
         assert_eq!(FakeAnalog::get(REGA_RESET_SENTINEL), SENTINEL_CLEAN_REBOOT);
     }
 
     /// A panic reboot keeps the panic sentinel intact so the next boot can
     /// stream the panic message left in flash.
     #[test]
-    fn test_light_sw_reboot_preserves_panic_sentinel() {
+    fn test_mcu_sw_reboot_preserves_panic_sentinel() {
         reset_fakes();
         FakeAnalog::set(REGA_RESET_SENTINEL, SENTINEL_PANIC);
 
         // Execute
-        light_sw_reboot();
+        mcu_sw_reboot();
 
         // Verify: no clean-reboot write, which would hide the panic
         assert_eq!(
@@ -899,10 +852,10 @@ mod tests {
     #[test]
     fn test_ram_sw_reboot_masks_interrupts_and_latches_reboot() {
         reset_fakes();
-        // The retained-state callback would write REGA_LIGHT_OFF if it ran.
+        // The retained-state callback would write REGA_PRODUCT_RETAINED if it ran.
         set_reboot_ota_active(true);
-        set_reboot_light_off_state(true);
-        FakeAnalog::set(REGA_LIGHT_OFF, 0x77);
+        set_reboot_product_flag(true);
+        FakeAnalog::set(REGA_PRODUCT_RETAINED, 0x77);
         FakeAnalog::set(REGA_RESET_SENTINEL, SENTINEL_RUNNING);
 
         // The host build panics instead of parking, so catch that explicitly.
@@ -945,68 +898,10 @@ mod tests {
             "the RAM path must not publish the analog reboot sentinel"
         );
         assert_eq!(
-            FakeAnalog::get(REGA_LIGHT_OFF),
+            FakeAnalog::get(REGA_PRODUCT_RETAINED),
             0x77,
             "the RAM path must not run the retained-state callback"
         );
-    }
-
-    /// `mcu_sw_reboot` is the product-neutral body `light_sw_reboot` delegates
-    /// to, so both must produce the identical register and analog sequence.
-    #[test]
-    fn test_mcu_sw_reboot_matches_light_sw_reboot() {
-        reset_fakes();
-        set_reboot_ota_active(true);
-        set_reboot_light_off_state(true);
-        FakeAnalog::set(REGA_RESET_SENTINEL, SENTINEL_RUNNING);
-
-        mcu_sw_reboot();
-
-        let mcu_writes = FakeMmio::writes();
-        let mcu_sentinel = FakeAnalog::get(REGA_RESET_SENTINEL);
-        let mcu_light_off = FakeAnalog::get(REGA_LIGHT_OFF);
-
-        reset_fakes();
-        set_reboot_ota_active(true);
-        set_reboot_light_off_state(true);
-        FakeAnalog::set(REGA_RESET_SENTINEL, SENTINEL_RUNNING);
-
-        light_sw_reboot();
-
-        assert_eq!(
-            mcu_writes,
-            FakeMmio::writes(),
-            "both entry points must produce the same register sequence"
-        );
-        assert_eq!(
-            mcu_sentinel,
-            FakeAnalog::get(REGA_RESET_SENTINEL),
-            "both entry points must publish the same reset sentinel"
-        );
-        assert_eq!(
-            mcu_light_off,
-            FakeAnalog::get(REGA_LIGHT_OFF),
-            "both entry points must publish the same retained state"
-        );
-
-        // Pin the shared sequence: mask interrupts, then latch the reboot bit.
-        assert_eq!(
-            mcu_writes,
-            vec![
-                RegWrite {
-                    addr: IRQ_EN | REG_BASE_ADDR,
-                    width: 1,
-                    value: 0,
-                },
-                RegWrite {
-                    addr: PWDN_CTRL | REG_BASE_ADDR,
-                    width: 1,
-                    value: 0x20,
-                },
-            ]
-        );
-        assert_eq!(mcu_sentinel, SENTINEL_CLEAN_REBOOT);
-        assert_eq!(mcu_light_off, RecoverStatus::LightOff as u8);
     }
 
     /// Tests PM_WAKEUP enum values

@@ -12,7 +12,6 @@ use tlsr8266_platform::api::{
 };
 
 use crate::light::effects::{config_led_event, LED_EVENT_FLASH_1HZ_4S, LED_EVENT_FLASH_2HZ_2S};
-use tlsr8266_hal::pm::blink_ota_led_ok;
 
 /// React to one platform event.
 ///
@@ -74,6 +73,26 @@ pub(super) fn on_pre_reboot(indication: RebootIndication) {
     }
 }
 
+/// Signals a successful transfer: 6 toggles of 1 s on `pin`.
+///
+/// This is the product's short indication, next to its long failure sibling;
+/// the HAL does not know which pin a product uses, so the helper lives here.
+fn blink_ota_led_ok(pin: u32) {
+    use tlsr8266_hal::mcu::clock::sleep_us;
+    use tlsr8266_hal::mcu::gpio::{gpio_set_func, gpio_set_output_en, gpio_write, AS_GPIO};
+    use tlsr8266_hal::mcu::watchdog::wd_clear;
+
+    gpio_set_func(pin, AS_GPIO);
+    gpio_set_output_en(pin, 1);
+    let mut led_on = true;
+    for _ in 0..6 {
+        gpio_write(pin, u32::from(led_on));
+        led_on = !led_on;
+        wd_clear();
+        sleep_us(1000 * 1000);
+    }
+}
+
 /// Signals a failed transfer: 60 toggles of 100 ms on `pin`.
 ///
 /// Runs with no lock held (there is nothing to lock) and feeds the watchdog
@@ -102,11 +121,16 @@ mod tests {
     use tlsr8266_hal::mcu::clock::fake_clock;
     use tlsr8266_pac::fake_mmio::FakeMmio;
     use tlsr8266_platform::api::Product;
+    use tlsr8266_platform::mesh::node::{local_par_for_test, set_local_par_for_test};
 
     /// `reg_gpio_gpio_func`: GPIO-function select register base.
     const REG_GPIO_GPIO_FUNC: u32 = 0x586;
+    /// `reg_gpio_oen`: output-enable register base (active low).
+    const REG_GPIO_OEN: u32 = 0x582;
     /// `reg_gpio_out`: output-data register base.
     const REG_GPIO_OUT: u32 = 0x583;
+    /// `reg_tmr_ctrl8`: the register `wd_clear` writes.
+    const REG_TMR_CTRL8: u32 = 0x620;
 
     /// The indicator pin, and its per-port register offset.
     fn led_pin() -> (u32, u32) {
@@ -191,11 +215,8 @@ mod tests {
         // Resets the node table and the publisher's call counter together.
         crate::light::status_probe::reset();
         crate::light::transitions::light_onoff_hw(true);
-        {
-            // The state the platform's rebuild preserves.
-            let mut table = tlsr8266_platform::mesh::node::MESH_NODE_ST.lock();
-            table[0].val.par = [1, 0xff];
-        }
+        // The state the platform's rebuild preserves.
+        set_local_par_for_test([1, 0xff]);
 
         LightProduct::on_event(PlatformEvent::AddressAssigned { addr: 0x1234 });
 
@@ -209,14 +230,11 @@ mod tests {
             0,
             "the product no longer republishes; the platform does"
         );
-        {
-            let table = tlsr8266_platform::mesh::node::MESH_NODE_ST.lock();
-            assert_eq!(
-                table[0].val.par,
-                [1, 0xff],
-                "the product must not touch the published table"
-            );
-        }
+        assert_eq!(
+            local_par_for_test(),
+            [1, 0xff],
+            "the product must not touch the published table"
+        );
     }
 
     /// The payload is dispatched verbatim: a non-zero `addr` and a non-default
@@ -285,9 +303,57 @@ mod tests {
         );
     }
 
-    /// The success indication is the HAL's blink helper, not the error loop.
+    /// `blink_ota_led_ok` configures the pin as an output and genuinely
+    /// alternates it high/low over six cycles, 1 s apart, with the watchdog
+    /// cleared between writes.
+    ///
+    /// The assertion is made on the real GPIO/clock leaves: the OUT register
+    /// write log is the level sequence shifted into the pin's bit
+    /// (`[0x02, 0x00, 0x02, 0x00, 0x02, 0x00]`), the watchdog control register
+    /// is written once per cycle, and `fake_clock` records six 1 s sleeps.
+    ///
+    /// The old `led_onoff: u32` toggle produced `1, 0xFFFF_FFFE, 1, ...`, all of
+    /// which `gpio_write` treats as "high", so the old sequence was six set
+    /// writes and the LED never blinked.
     #[test]
-    fn ota_success_indication_uses_the_hal_blink() {
+    fn blink_ota_led_ok_alternates_pin_six_times() {
+        reset_fakes();
+
+        const PIN: u32 = 0x02; // port A, pin id low byte is the bit mask itself
+        const PIN_MASK: u8 = 0x02;
+
+        blink_ota_led_ok(PIN);
+
+        // The pin was switched to GPIO function and enabled as an output.
+        assert_eq!(FakeMmio::reg8(REG_GPIO_GPIO_FUNC), PIN_MASK);
+        assert_eq!(FakeMmio::reg8(REG_GPIO_OEN), 0x00);
+
+        // Six OUT-register writes that alternate high, low, high, low, high, low.
+        let out_writes: Vec<u32> = FakeMmio::writes()
+            .into_iter()
+            .filter(|w| w.addr == REG_GPIO_OUT | tlsr8266_pac::REG_BASE_ADDR)
+            .map(|w| w.value)
+            .collect();
+        assert_eq!(
+            out_writes,
+            vec![PIN_MASK as u32, 0, PIN_MASK as u32, 0, PIN_MASK as u32, 0],
+            "the indicator must be driven high and low alternately, six times"
+        );
+
+        // The watchdog was cleared once per cycle.
+        let wd_writes = FakeMmio::writes()
+            .into_iter()
+            .filter(|w| w.addr == REG_TMR_CTRL8 | tlsr8266_pac::REG_BASE_ADDR)
+            .count();
+        assert_eq!(wd_writes, 6, "the watchdog must be cleared once per cycle");
+
+        // Six one-second waits were requested.
+        assert_eq!(fake_clock::sleeps(), vec![1000 * 1000; 6]);
+    }
+
+    /// The success indication is the six-toggle short blink, not the error loop.
+    #[test]
+    fn ota_success_indication_runs_the_short_blink() {
         reset_fakes();
 
         LightProduct::on_pre_reboot(RebootIndication::OtaSuccess);

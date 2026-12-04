@@ -2,7 +2,7 @@
 //!
 //! The wire protocol predates the platform split: administration commands and
 //! the OTA handshake arrive in the same command frame as a product opcode. The
-//! codec in [`crate::mesh::legacy`] decodes the commands; this module owns what
+//! codec in `crate::mesh::legacy` decodes the commands; this module owns what
 //! they *do*.
 //!
 //! # Effects
@@ -18,8 +18,8 @@
 //! # Responses
 //!
 //! [`respond_to_request`] answers the five administration queries through
-//! [`crate::mesh::legacy::build_admin_response`] and the three mesh OTA opcodes
-//! through [`crate::ota::mesh`]. Both paths reproduce the deployed prologue
+//! `crate::mesh::legacy::build_admin_response` and the three mesh OTA opcodes
+//! through `crate::ota::mesh`. Both paths reproduce the deployed prologue
 //! byte for byte: destination is the requester, source is this node
 //! little-endian, the vendor id sits at `val[1..3]` and `val[3..13]` starts
 //! zeroed. Anything else is refused before the response is touched.

@@ -1,7 +1,7 @@
 //! # Packet Reception and Processing Module
 //!
 //! This module handles RF packet reception, validation, processing, and buffer management
-//! for the TLSR8266-based mesh lighting system.
+//! for the TLSR8266 BLE mesh radio.
 //!
 //! ## Key Responsibilities:
 //! - RF packet reception interrupt handling
@@ -244,7 +244,8 @@ fn process_received_packet_slow_path<C: RadioCoexistence>(
 /// appropriate scan response packets containing device information.
 fn handle_scan_request<C: RadioCoexistence>(entry: &LightRxBuff, rx_time: u32) {
     // Verify the scan request is addressed to this device by checking MAC address
-    if entry.mac == C::link_identity().mac[0..4] {
+    let mac = C::link_mac();
+    if entry.mac == mac[0..4] {
         // Stop current radio operations to prepare for response transmission
         rf_stop_trx();
 
@@ -257,19 +258,9 @@ fn handle_scan_request<C: RadioCoexistence>(entry: &LightRxBuff, rx_time: u32) {
         // Configure RF for single transmission mode (0x85)
         write_reg_rf_mode_control(0x85);
 
-        // Snapshot the platform identity before taking the static owner lock.
-        // This keeps construction lock-free of nested mutex acquisitions.
-        let identity = C::link_identity();
-        let mac = identity.mac;
-        let mut adv_data = AdvRspPrivate::default();
-        let b = &identity.scan_rsp_payload;
-        adv_data.manufacture_id = u16::from_le_bytes([b[0], b[1]]);
-        adv_data.mesh_product_uuid = u16::from_le_bytes([b[2], b[3]]);
-        adv_data.mac_address = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-        adv_data.product_uuid = u16::from_le_bytes([b[8], b[9]]);
-        adv_data.status = b[10];
-        adv_data.device_address = u16::from_le_bytes([b[11], b[12]]);
-        adv_data.rsv.copy_from_slice(&b[13..29]);
+        // The platform owns the payload: it hands the wire struct over directly,
+        // so the RF IRQ never parses a serialised buffer.
+        let adv_data = C::scan_response();
 
         // Update the one radio-owned scan-response packet while interrupts are
         // masked for construction only. No DMA or scheduled-TX register access
@@ -304,7 +295,7 @@ fn handle_connection_request<C: RadioCoexistence>(
     rx_time: u32,
 ) {
     // Verify the connection request is addressed to this device
-    if entry.mac == C::link_identity().mac[0..4] {
+    if entry.mac == C::link_mac()[0..4] {
         // Process the connection request and establish BLE connection
         // This handles connection parameter negotiation and state setup
         rf_link_slave_connect::<C>(packet, rx_time);
@@ -350,9 +341,8 @@ fn handle_mesh_packet<C: RadioCoexistence>(packet: &Packet, _rx_time: u32) {
 
     // If packet validation passes, hand it to the platform's single mesh ingress.
     if pkt_valid() {
-        let _ = C::submit_aux_frame(RadioFrame {
+        C::submit_aux_frame(RadioFrame {
             tag: FrameIngressTag::RfValidatedAux,
-            rf_validated: true,
             packet,
         });
     }

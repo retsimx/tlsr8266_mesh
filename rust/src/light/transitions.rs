@@ -21,7 +21,7 @@ use tlsr8266_hal::drivers::pwm::pwm_set_cmp;
 use tlsr8266_hal::mcu::analog::{analog_read, analog_write};
 use tlsr8266_hal::mcu::clock::{clock_time, clock_time_exceed};
 use tlsr8266_hal::mcu::timer::{tmr1_start, tmr1_stop};
-use tlsr8266_hal::pm::{RecoverStatus, REGA_LIGHT_OFF};
+use tlsr8266_hal::pm::{set_reboot_product_flag, RecoverStatus, REGA_PRODUCT_RETAINED};
 use tlsr8266_platform::config::SECTOR_SIZE;
 use tlsr8266_platform::flash::luminance::{self, LUMINANCE_SECTOR};
 
@@ -267,7 +267,7 @@ impl LightTransitionCore {
 
         // `begin_at` above made `brightness` the transition target, so the
         // on/off state is exactly `brightness == 0`.
-        tlsr8266_hal::pm::set_reboot_light_off_state(brightness == 0);
+        set_reboot_product_flag(brightness == 0);
     }
 
     fn transition_step_inner(&mut self) {
@@ -295,7 +295,7 @@ impl LightTransitionCore {
         self.transition_step_inner();
         // `begin_at` above made `target` the transition target, so the
         // on/off state is exactly `target == 0`.
-        tlsr8266_hal::pm::set_reboot_light_off_state(target == 0);
+        set_reboot_product_flag(target == 0);
     }
 
     fn is_light_off(&self) -> bool {
@@ -514,9 +514,12 @@ impl LightFlashStore {
 
     /// Restore the lamp on/off state recorded in analog memory.
     fn restore_onoff_state() {
-        let val = analog_read(REGA_LIGHT_OFF);
-        if val & RecoverStatus::LightOff as u8 != 0 {
-            analog_write(REGA_LIGHT_OFF, val & !(RecoverStatus::LightOff as u8));
+        let val = analog_read(REGA_PRODUCT_RETAINED);
+        if val & RecoverStatus::ProductFlag as u8 != 0 {
+            analog_write(
+                REGA_PRODUCT_RETAINED,
+                val & !(RecoverStatus::ProductFlag as u8),
+            );
             light_onoff(false);
         } else {
             light_onoff(true);
@@ -1393,7 +1396,7 @@ mod tests {
         seed_lum_entry(LUMINANCE_SECTOR, saved_brightness, saved_cw, saved_ww);
 
         // Analog memory indicates light was NOT off
-        FakeAnalog::set(REGA_LIGHT_OFF, 0x00);
+        FakeAnalog::set(REGA_PRODUCT_RETAINED, 0x00);
         status_probe::reset();
         // Initial transition_step at brightness=0 (before restore)
         fake_clock::set_ticks(1000);
@@ -1862,7 +1865,7 @@ mod tests {
     #[test]
     fn test_light_lum_retrieve_light_was_off_turns_light_off() {
         reset_fakes();
-        // When the LightOff bit is set in analog memory, light_onoff(false) is called.
+        // When the ProductFlag bit is set in analog memory, light_onoff(false) is called.
         reset_for_test();
         FakeMmio::reset();
         FakeMmio::set_reg8(0x620, TMR1_EN | 0x10); // TMR1 running, unrelated bit set
@@ -1873,8 +1876,8 @@ mod tests {
         seed_lum_entry(LUMINANCE_SECTOR, saved_brightness, saved_cw, saved_ww);
 
         // Light WAS off at prior shutdown
-        let light_off_bit = RecoverStatus::LightOff as u8;
-        FakeAnalog::set(REGA_LIGHT_OFF, light_off_bit);
+        let retained_flag_bit = RecoverStatus::ProductFlag as u8;
+        FakeAnalog::set(REGA_PRODUCT_RETAINED, retained_flag_bit);
 
         // light_onoff(false) → light_onoff_hw(false) → timer + pwm + status
         // Note: same-target guard fires (brightness_tr starts at 0, target is 0),
@@ -1892,9 +1895,9 @@ mod tests {
             LUMINANCE_SECTOR + size_of::<LuminanceRecord>() as u32
         );
         assert_eq!(
-            FakeAnalog::get(REGA_LIGHT_OFF),
+            FakeAnalog::get(REGA_PRODUCT_RETAINED),
             0x00,
-            "the light-off bit must be cleared in analog memory"
+            "the retained product flag must be cleared in analog memory"
         );
         assert_eq!(status_probe::calls(), 1, "restoring on/off reports once");
         assert_eq!(status_probe::last(), Some([0, 0xff]), "light off status");
@@ -1935,7 +1938,7 @@ mod tests {
             saved_ww,
         );
 
-        FakeAnalog::set(REGA_LIGHT_OFF, 0x00);
+        FakeAnalog::set(REGA_PRODUCT_RETAINED, 0x00);
         status_probe::reset();
         fake_clock::set_ticks(1000);
 
@@ -1974,7 +1977,7 @@ mod tests {
         seed_full_lum_sector(saved_brightness, saved_cw, saved_ww);
 
         // Light was on at prior shutdown
-        FakeAnalog::set(REGA_LIGHT_OFF, 0x00);
+        FakeAnalog::set(REGA_PRODUCT_RETAINED, 0x00);
         status_probe::reset();
         fake_clock::set_ticks(1000);
 
@@ -2000,7 +2003,7 @@ mod tests {
     fn test_light_lum_retrieve_full_sector_light_was_off() {
         reset_fakes();
         // Full sector, no 0xFF terminator, AND the light was off at prior shutdown.
-        // Exercises the post-loop RecoverStatus::LightOff == true branch.
+        // Exercises the post-loop RecoverStatus::ProductFlag == true branch.
         reset_for_test();
         FakeMmio::reset();
         FakeMmio::set_reg8(0x620, TMR1_EN | 0x10); // TMR1 running, unrelated bit set
@@ -2011,8 +2014,8 @@ mod tests {
         seed_full_lum_sector(saved_brightness, saved_cw, saved_ww);
 
         // Light WAS off at prior shutdown
-        let light_off_bit = RecoverStatus::LightOff as u8;
-        FakeAnalog::set(REGA_LIGHT_OFF, light_off_bit);
+        let retained_flag_bit = RecoverStatus::ProductFlag as u8;
+        FakeAnalog::set(REGA_PRODUCT_RETAINED, retained_flag_bit);
         status_probe::reset();
         fake_clock::set_ticks(1000);
 
@@ -2021,9 +2024,9 @@ mod tests {
         assert_eq!(with_core(|core| core.brightness), saved_brightness);
         assert_eq!(with_core(|core| core.brightness_tr.to.to_num::<u16>()), 0);
         assert_eq!(
-            FakeAnalog::get(REGA_LIGHT_OFF),
+            FakeAnalog::get(REGA_PRODUCT_RETAINED),
             0x00,
-            "the light-off bit must be cleared in analog memory"
+            "the retained product flag must be cleared in analog memory"
         );
         assert_eq!(status_probe::calls(), 1, "restoring on/off reports once");
         assert_eq!(status_probe::last(), Some([0, 0xff]), "light off status");

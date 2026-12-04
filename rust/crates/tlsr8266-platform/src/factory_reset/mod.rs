@@ -417,6 +417,7 @@ pub fn check_timing_step() {
 /// path another test exercised. Host-only: the firmware always starts from
 /// [`FactoryResetState::new`].
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn reset_for_test() {
     FACTORY_RESET_STATE.flash_address_index.set(0);
     FACTORY_RESET_STATE.consecutive_reset_count.set(0);

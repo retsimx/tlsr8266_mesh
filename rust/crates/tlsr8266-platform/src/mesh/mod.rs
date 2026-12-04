@@ -10,17 +10,18 @@ use crate::api::PlatformError;
 
 pub mod addressing;
 pub mod admin;
-pub mod codec;
+pub(crate) mod codec;
 pub(crate) mod events;
-pub mod legacy;
+pub(crate) mod legacy;
 pub mod node;
-pub mod observations;
+pub(crate) mod observations;
 pub mod pairing;
 pub mod persistence;
-pub mod queues;
+pub(crate) mod queues;
 pub mod repair;
-pub mod response;
-pub mod router;
+pub(crate) mod response;
+pub(crate) mod router;
+#[doc(hidden)]
 pub mod runtime;
 pub mod security;
 pub mod tx;

@@ -49,7 +49,6 @@ fn test_packet(dst: u16, sno: u8) -> mesh_protocol::packet_types::Packet {
 fn test_frame(dst: u16, sno: u8) -> tlsr8266_radio::RadioFrame {
     tlsr8266_radio::RadioFrame {
         tag: tlsr8266_radio::FrameIngressTag::RfValidatedAux,
-        rf_validated: true,
         packet: test_packet(dst, sno),
     }
 }

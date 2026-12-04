@@ -72,6 +72,7 @@ pub static MESH_PAIR: CriticalSectionMutex<MeshPairFsm> =
 
 /// Restore the machine to its power-on state (host tests).
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn reset_repair_state_for_test() {
     *MESH_PAIR.lock() = MeshPairFsm::new();
 }
@@ -105,6 +106,7 @@ pub fn pair_fsm_view() -> PairFsmView {
 /// Open a pairing window that expired long before any tick the host clock
 /// reaches, so the next `mesh_pair_proc` takes the timeout path (host tests).
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn expire_pairing_window_for_test() {
     let mut pair = MESH_PAIR.lock();
     pair.mesh_pair_start_time = 1;

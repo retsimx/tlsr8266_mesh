@@ -15,8 +15,8 @@ use heapless::Deque;
 use mesh_protocol::packet_types::{
     MeshPkt, Packet, PacketAttCmd, PacketAttValue, PacketL2capHead, PktBuf,
 };
+use mesh_protocol::platform::{INTERNAL_PAR_RETRANSMIT_COUNT, INTERNAL_PAR_SEND_ACK};
 use tlsr8266_hal::common::sync::CriticalSectionMutex;
-use tlsr8266_radio::types::{INTERNAL_PAR_RETRANSMIT_COUNT, INTERNAL_PAR_SEND_ACK};
 
 /// The legacy wire opcodes this module names, as raw numeric values.
 ///
@@ -176,7 +176,7 @@ fn parse_frame_with_header_len(pkt: &Packet, header_len: u16) -> Option<ParsedFr
 pub const RC_PKT_BUF_CAPACITY: usize = 20;
 
 /// Recently seen `(op, sno)` pairs, newest at the front.
-pub static RC_PKT_BUF: CriticalSectionMutex<Deque<PktBuf, RC_PKT_BUF_CAPACITY>> =
+pub(crate) static RC_PKT_BUF: CriticalSectionMutex<Deque<PktBuf, RC_PKT_BUF_CAPACITY>> =
     CriticalSectionMutex::new(Deque::new());
 
 /// Whether `(op, pkt.sno)` has already been seen.
@@ -301,7 +301,7 @@ pub fn response_indicator(op: u8, params: &[u8]) -> u8 {
 
 /// Command frame template: `dma_len` and the L2CAP length are rewritten by the
 /// sender, the rest is the historical prologue.
-pub static PKT_COMMAND: CriticalSectionMutex<Packet> = CriticalSectionMutex::new(Packet {
+pub(crate) static PKT_COMMAND: CriticalSectionMutex<Packet> = CriticalSectionMutex::new(Packet {
     att_cmd: PacketAttCmd {
         head: PacketL2capHead {
             dma_len: 0x27,
@@ -323,7 +323,7 @@ pub static PKT_COMMAND: CriticalSectionMutex<Packet> = CriticalSectionMutex::new
 });
 
 /// Response frame template; the response builder fills the addresses and bytes.
-pub static PKT_RESPONSE: CriticalSectionMutex<Packet> = CriticalSectionMutex::new(Packet {
+pub(crate) static PKT_RESPONSE: CriticalSectionMutex<Packet> = CriticalSectionMutex::new(Packet {
     att_cmd: PacketAttCmd {
         head: PacketL2capHead {
             dma_len: 0x27,
@@ -404,6 +404,8 @@ pub fn construct_packet(
 
 /// Clear the duplicate-detection FIFO.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn reset_for_test() {
     RC_PKT_BUF.lock().clear();
 }

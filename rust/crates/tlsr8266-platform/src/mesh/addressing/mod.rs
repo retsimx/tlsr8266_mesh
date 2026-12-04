@@ -33,7 +33,8 @@
 //!
 //! The tables live here as the platform's own statics; `tlsr8266-radio` keeps no
 //! copy. Its advertisement and pairing paths read the identity through the
-//! `RadioCoexistence::link_identity()` snapshot. The "device address awaits MAC
+//! `RadioCoexistence::link_mac()` and `RadioCoexistence::scan_response()` hooks.
+//! The "device address awaits MAC
 //! validation" flag also lives here: [`validation_pending`] and
 //! [`set_validation_pending`] are the one copy, which the platform's pairing
 //! persistence and repair code write.
@@ -592,6 +593,7 @@ fn is_group_address(address: u16) -> bool {
 /// Process-wide state, so host tests need `--test-threads=1` like the rest of
 /// the suite.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn reset_for_test() {
     set_device_address(0);
     set_group_addresses([0; MAX_GROUP_COUNT as usize]);

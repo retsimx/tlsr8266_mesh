@@ -93,7 +93,6 @@ fn spp_write_command_reaches_the_typed_mesh_rx_queue() {
         queued_frame.tag,
         tlsr8266_radio::FrameIngressTag::GattBridge
     ));
-    assert!(!queued_frame.rf_validated);
     let queued = queued_frame.packet;
     let head = queued.head();
     let l2cap_len = head.l2cap_len;

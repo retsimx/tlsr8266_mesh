@@ -85,6 +85,39 @@ pub const PAIR_OP_RESET_MESH: u8 = 0x0A; // Reset mesh configuration
 pub const PAIR_OP_VERIFY_CREDENTIALS: u8 = 0x0C; // Verify credentials
 pub const PAIR_OP_DELETE_PAIRING: u8 = 0x0E; // Delete pairing information
 
+//------------------------------------------------------------------------------
+// Mesh packet geometry shared by the platform policy modules
+//------------------------------------------------------------------------------
+
+/// Longest bridge delay, in connection slots.
+pub const BRIDGE_MAX_CNT: u32 = 8;
+
+// Internal parameter array indices for mesh packet processing.
+pub const INTERNAL_PAR_STATUS_DATA: usize = 0;
+pub const INTERNAL_PAR_PACKET_FORMAT_MODE: usize = 1;
+pub const INTERNAL_PAR_RETRANSMIT_COUNT: usize = 2;
+pub const INTERNAL_PAR_SEND_ACK: usize = 3;
+
+/// Packet formatting modes for `internal_par1[INTERNAL_PAR_PACKET_FORMAT_MODE]`.
+///
+/// Only format mode 0 is used; every packet initialises with `internal_par1: [0; 5]`.
+pub const PACKET_FORMAT_STANDARD_PARAMS: u8 = 0;
+
+// MAC-app field offsets inside the ATT value array, which starts at index 13.
+// The five-byte field is [ttc, hop_count, response_type, link_interval, relay_timing].
+pub const PKT_VAL_MAC_APP_TTC: usize = 13; // Time-to-complete / status field
+pub const PKT_VAL_MAC_APP_HOP_COUNT: usize = 14; // Mesh hop counter
+pub const PKT_VAL_MAC_APP_RESPONSE_TYPE: usize = 15; // Response type indicator
+pub const PKT_VAL_MAC_APP_LINK_INTERVAL: usize = 16; // BLE connection link interval
+pub const PKT_VAL_MAC_APP_RELAY_TIMING: usize = 17; // Relay timing for congestion control
+
+/// Mesh packet `par[]` array index carrying the status-request tick.
+pub const MESH_PAR_STATUS_TICK: usize = 9;
+
+/// `PacketAttData` `dat[]` array indices used by status responses.
+pub const PKT_ATT_DATA_STATUS_PARAM: usize = 0x12; // Status parameter field
+pub const PKT_ATT_DATA_STATUS_DATA: usize = 0x13; // Status data field
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +130,27 @@ mod tests {
         assert_eq!(SEND_MESH_STATUS_INTERVAL_MS, 200);
         assert_eq!(ONLINE_STATUS_COMP, 3);
         assert_eq!(SLAVE_READ_STATUS_BUSY_TIMEOUT, 25000);
+    }
+
+    /// The packet-geometry facts F-23 (#151) moved out of
+    /// `tlsr8266-radio::types` keep the exact values the deployed wire layout
+    /// used: array indices into `internal_par1`, `par` and `dat`, plus the
+    /// MAC-app field offsets inside the ATT value array.
+    #[test]
+    fn test_moved_packet_geometry_keeps_its_values() {
+        assert_eq!(BRIDGE_MAX_CNT, 8);
+        assert_eq!(INTERNAL_PAR_STATUS_DATA, 0);
+        assert_eq!(INTERNAL_PAR_PACKET_FORMAT_MODE, 1);
+        assert_eq!(INTERNAL_PAR_RETRANSMIT_COUNT, 2);
+        assert_eq!(INTERNAL_PAR_SEND_ACK, 3);
+        assert_eq!(PACKET_FORMAT_STANDARD_PARAMS, 0);
+        assert_eq!(PKT_VAL_MAC_APP_TTC, 13);
+        assert_eq!(PKT_VAL_MAC_APP_HOP_COUNT, 14);
+        assert_eq!(PKT_VAL_MAC_APP_RESPONSE_TYPE, 15);
+        assert_eq!(PKT_VAL_MAC_APP_LINK_INTERVAL, 16);
+        assert_eq!(PKT_VAL_MAC_APP_RELAY_TIMING, 17);
+        assert_eq!(MESH_PAR_STATUS_TICK, 9);
+        assert_eq!(PKT_ATT_DATA_STATUS_PARAM, 0x12);
+        assert_eq!(PKT_ATT_DATA_STATUS_DATA, 0x13);
     }
 }

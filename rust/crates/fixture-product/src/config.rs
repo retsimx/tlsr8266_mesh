@@ -66,10 +66,11 @@ pub const LOOP_INTERVAL_US: u64 = 10_000;
 /// The hardware this product drives, proved at compile time.
 ///
 /// TMR1 is the one peripheral the platform leaves to a product (TMR0 is the
-/// platform time base, the UART and flash SPI are platform-reserved). The
-/// switch owns the timer but programs no transition tick: a two-command switch
-/// has nothing to step at 120 Hz, so the claim documents the reservation
-/// without an interrupt source.
+/// platform time base, the UART and flash SPI are platform-reserved), and the
+/// platform's boot IRQ mask enables only the RF real-time source, so TMR1 stays
+/// masked until a product unmasks it. The switch claims the timer but enables no
+/// interrupt and programs no transition tick: a two-command switch has nothing
+/// to step at 120 Hz, so the claim documents the reservation only.
 pub const PERIPHERAL_CLAIMS: &[PeripheralClaim] = &[PeripheralClaim {
     id: PeripheralId::Tmr1,
     note: "product-owned timer; the switch programs no transition tick",

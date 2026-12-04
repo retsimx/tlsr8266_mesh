@@ -1,7 +1,7 @@
 //! The host bridge's bounded UART transmit channel.
 //!
 //! The queue is transport, not mesh policy: it now lives next to the task that
-//! drains it. The mesh ingress and transmit queues live in [`crate::mesh::queues`],
+//! drains it. The mesh ingress and transmit queues live in `crate::mesh::queues`,
 //! next to the policy that drains them, and the radio no longer owns a queue it
 //! never reads.
 //!
@@ -29,7 +29,7 @@ type CsRawMutex = CriticalSectionRawMutex;
 pub const TX_CAPACITY: usize = 12;
 
 /// UART frames waiting for the UART sender task.
-pub static TX_CHANNEL: Channel<CsRawMutex, UartData, TX_CAPACITY> = Channel::new();
+pub(crate) static TX_CHANNEL: Channel<CsRawMutex, UartData, TX_CAPACITY> = Channel::new();
 
 /// UART frames dropped because [`TX_CHANNEL`] was full.
 static DROPPED_TX: AtomicU32 = AtomicU32::new(0);
@@ -62,9 +62,24 @@ pub fn dropped_tx() -> u32 {
 /// crate compiles this crate as a dependency and its fixture needs the same
 /// reset.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn reset_for_test() {
     while TX_CHANNEL.try_receive().is_ok() {}
     DROPPED_TX.store(0, Ordering::Relaxed);
+}
+
+/// Pop the next queued UART frame, if any.
+#[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+pub fn try_receive_for_test() -> Option<UartData> {
+    TX_CHANNEL.try_receive().ok()
+}
+
+/// Number of UART frames currently waiting in the transmit channel.
+#[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+pub fn tx_len_for_test() -> usize {
+    TX_CHANNEL.len()
 }
 
 #[cfg(test)]

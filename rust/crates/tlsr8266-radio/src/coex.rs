@@ -8,19 +8,7 @@
 //! `mesh::pairing` modules directly, so the radio carries no forwarding copies
 //! of them.
 
-use mesh_protocol::packet_types::Packet;
-
-/// BLE link identity and advertisement payloads used by coexistence implementations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LinkIdentity {
-    pub mac: [u8; 6],
-    pub device_address: u16,
-    pub vendor_id: u16,
-    pub adv_payload: [u8; 31],
-    pub adv_len: u8,
-    pub scan_rsp_payload: [u8; 31],
-    pub scan_rsp_len: u8,
-}
+use mesh_protocol::packet_types::{AdvRspPrivate, Packet};
 
 /// Source or ingress route for an auxiliary RF frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,78 +21,19 @@ pub enum FrameIngressTag {
 #[derive(Clone, Copy)]
 pub struct RadioFrame {
     pub tag: FrameIngressTag,
-    pub rf_validated: bool,
     pub packet: Packet,
-}
-
-/// Counts frames dropped after an auxiliary submission queue was full.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QueueFull {
-    pub dropped_total: u32,
-}
-
-/// Action to take after an advertisement event.
-#[derive(Clone, Copy)]
-pub enum RadioAction {
-    Ignore,
-    Continue,
-    Transmit(Packet),
-    ScheduleListen { delay_us: u32 },
-}
-
-/// Link-layer lifecycle event.
-///
-/// Only a lost link is ever reported; the radio emits it once per supervision
-/// timeout, and the platform decides whether that fails an OTA transfer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LinkEvent {
-    Disconnected,
-}
-
-/// Action to take after a link-layer lifecycle event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LinkAction {
-    None,
-    ResumeAdvertising,
-    Disconnect,
-}
-
-/// Timing context for one connection slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConnectionSlot {
-    pub connected_tick: u32,
-    pub next_connect_tick: u32,
-    pub interval_ticks: u32,
-    pub tx_ready: bool,
-    /// The current system tick, sampled once by the radio.
-    ///
-    /// The coexistence implementation needs an elapsed-time reference for its
-    /// own supervision countdown, so the radio hands the tick over instead of
-    /// letting the implementation read a register.
-    pub current_tick: u32,
 }
 
 /// Action to take for a connection slot.
 #[derive(Clone, Copy)]
 pub enum ConnectionPlan {
     Continue,
-    Transmit(Packet),
     Disconnect,
-    Reschedule {
-        delay_us: u32,
-    },
     /// The implementation serviced this slot itself.
     ///
     /// The radio must reschedule the next connection event and return without
     /// running bridge or mesh work for this slot.
     SkipToNextEvent,
-}
-
-/// Timing context for one advertisement slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AdvertisementSlot {
-    pub tick: u32,
-    pub cycle: u32,
 }
 
 /// One deferred ATT packet selected for transmission.
@@ -131,15 +60,34 @@ pub enum FrameAuth {
 
 /// Static radio coexistence contract implemented by ZST radio adapters.
 pub trait RadioCoexistence: 'static {
-    fn link_identity() -> LinkIdentity;
+    /// The low six MAC bytes the link-layer filters on.
+    fn link_mac() -> [u8; 6];
 
-    fn submit_aux_frame(frame: RadioFrame) -> Result<(), QueueFull>;
+    /// The private scan-response payload the peer sees.
+    fn scan_response() -> AdvRspPrivate;
 
-    fn on_link_event(event: LinkEvent) -> LinkAction;
+    /// Hand one auxiliary RF frame to the platform's single mesh ingress.
+    ///
+    /// The platform owns the queue and counts a full-queue drop itself, so the
+    /// radio has nothing to report back.
+    fn submit_aux_frame(frame: RadioFrame);
 
-    fn on_connection_slot(slot: ConnectionSlot) -> ConnectionPlan;
+    /// The BLE link was lost (the supervision timeout expired).
+    ///
+    /// The platform decides whether that fails an in-flight OTA transfer.
+    fn on_link_lost();
 
-    fn on_post_advertisement(slot: AdvertisementSlot) -> RadioAction;
+    /// The radio reached a connection slot. The current system tick is sampled
+    /// once by the radio; the platform owns the elapsed-time decision.
+    fn on_connection_slot(current_tick: u32) -> ConnectionPlan;
+
+    /// An advertisement sequence completed.
+    fn on_post_advertisement();
+
+    /// The radio established a BLE connection with `interval_units` (1.25 ms
+    /// units). The platform updates its reporting cadence, resets the
+    /// per-connection pairing state and re-seeds the session IVs.
+    fn on_connection_init(interval_units: u16);
 
     /// The next ATT packet the platform owes the peer, if any (the deferred
     /// reply to a pair read). The radio queues it for transmission as is.
@@ -149,17 +97,13 @@ pub trait RadioCoexistence: 'static {
     ///
     /// The platform owns the status window and the BLE node-status report; it
     /// implements this hook and the radio only transports the returned packet.
-    /// The default body keeps every test double unchanged.
-    fn poll_status_notification() -> Option<AttTxPacket> {
-        None
-    }
+    fn poll_status_notification() -> Option<AttTxPacket>;
 
     /// The radio reached a bridge-command slot.
     ///
     /// The platform owns the bridge countdown; the radio only supplies the tick
-    /// at which the bridged command arrived. The default body keeps every test
-    /// double unchanged.
-    fn on_bridge_slot(_tick: u32) {}
+    /// at which the bridged command arrived.
+    fn on_bridge_slot(tick: u32);
 
     /// Whether auxiliary RF reception may run right now.
     ///
@@ -182,22 +126,17 @@ pub trait RadioCoexistence: 'static {
     /// the non-ATT RF branch.
     fn handle_att(packet: &Packet) -> Option<Packet>;
 
-    /// The radio established a BLE connection with `interval_units` (1.25 ms
-    /// units). The platform updates its reporting cadence and clears its node
-    /// report mask. The default body keeps every test double unchanged.
-    fn on_connection_established(_interval_units: u16) {}
-
     /// The radio reached a connected bridge transmit slot.
     ///
     /// The platform owns the online-status cadence and the bridge command
     /// countdown; the radio only supplies the command timestamp it stored.
-    fn on_bridge_tx(_tick: u32) {}
+    fn on_bridge_tx(tick: u32);
 
     /// Periodic status-read supervision.
     ///
     /// The platform owns the busy timestamp, so the radio hands it the current
-    /// tick and never reads platform state. The default body is a no-op.
-    fn service_status_timeout(_tick: u32) {}
+    /// tick and never reads platform state.
+    fn service_status_timeout(tick: u32);
 
     /// Authenticate (and decrypt in place) a mesh frame received on the
     /// auxiliary RF path.
@@ -208,10 +147,6 @@ pub trait RadioCoexistence: 'static {
     /// Packets that are not session-encrypted ATT notifications, and every
     /// packet while security is disabled, are left untouched.
     fn encrypt_tx_packet(packet: &mut Packet);
-
-    /// A new BLE connection was established: reset the per-connection pairing
-    /// state and re-seed the session IVs.
-    fn on_connection_init();
 
     /// The BLE connection ended: clear the login state and, when a pairing
     /// attempt was left half-done, restore the stored credentials.
@@ -242,22 +177,17 @@ mod test_window {
     use tlsr8266_hal::common::sync::CriticalSectionMutex;
 
     /// The plan `on_connection_slot` reports, encoded as 0 = Continue,
-    /// 1 = `SkipToNextEvent`, 2 = `Disconnect`, 3 = `Reschedule`.
+    /// 1 = `SkipToNextEvent`, 2 = `Disconnect`.
     static TEST_CONNECTION_PLAN: AtomicU8 = AtomicU8::new(0);
-    /// Number of `LinkEvent::Disconnected` notifications the radio delivered.
+    /// Number of `on_link_lost` notifications the radio delivered.
     static TEST_LINK_DISCONNECTS: AtomicUsize = AtomicUsize::new(0);
     /// What `allow_aux_rx` reports; defaults to "allowed".
     static TEST_ALLOW_AUX_RX: AtomicBool = AtomicBool::new(true);
-    /// Whether `submit_aux_frame` reports a full ingress queue.
-    static TEST_SUBMIT_FULL: AtomicBool = AtomicBool::new(false);
     /// Number of frames accepted by `submit_aux_frame`.
     static TEST_SUBMITTED: AtomicUsize = AtomicUsize::new(0);
-    /// The last frame `submit_aux_frame` accepted.
-    static TEST_LAST_SUBMIT: CriticalSectionMutex<Option<RadioFrame>> =
-        CriticalSectionMutex::new(None);
     /// Number of connected bridge slots handed to this stub.
     static TEST_BRIDGE_SLOTS: AtomicUsize = AtomicUsize::new(0);
-    /// Connection interval units reported by `on_connection_established`.
+    /// Connection interval units reported by `on_connection_init`.
     static TEST_CONNECTION_INTERVAL: AtomicUsize = AtomicUsize::new(0);
     /// Number of periodic status-read supervision calls.
     static TEST_STATUS_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
@@ -338,9 +268,7 @@ mod test_window {
             TEST_CONNECTION_PLAN.store(0, core::sync::atomic::Ordering::Relaxed);
             TEST_LINK_DISCONNECTS.store(0, core::sync::atomic::Ordering::Relaxed);
             TEST_ALLOW_AUX_RX.store(true, core::sync::atomic::Ordering::Relaxed);
-            TEST_SUBMIT_FULL.store(false, core::sync::atomic::Ordering::Relaxed);
             TEST_SUBMITTED.store(0, core::sync::atomic::Ordering::Relaxed);
-            *TEST_LAST_SUBMIT.lock() = None;
             TEST_BRIDGE_SLOTS.store(0, core::sync::atomic::Ordering::Relaxed);
             TEST_CONNECTION_INTERVAL.store(0, core::sync::atomic::Ordering::Relaxed);
             TEST_STATUS_TIMEOUTS.store(0, core::sync::atomic::Ordering::Relaxed);
@@ -392,24 +320,18 @@ mod test_window {
                 ConnectionPlan::Continue => 0,
                 ConnectionPlan::SkipToNextEvent => 1,
                 ConnectionPlan::Disconnect => 2,
-                ConnectionPlan::Transmit(_) | ConnectionPlan::Reschedule { .. } => 3,
             };
             TEST_CONNECTION_PLAN.store(encoded, core::sync::atomic::Ordering::Relaxed);
         }
 
-        /// Report a full ingress queue from the next `submit_aux_frame` call.
-        pub(crate) fn set_submit_full_for_test(full: bool) {
-            TEST_SUBMIT_FULL.store(full, core::sync::atomic::Ordering::Relaxed);
+        /// The connection interval units the last `on_connection_init` carried.
+        pub(crate) fn connection_interval() -> usize {
+            TEST_CONNECTION_INTERVAL.load(core::sync::atomic::Ordering::Relaxed)
         }
 
         /// How many frames `submit_aux_frame` accepted.
         pub(crate) fn submitted_count() -> usize {
             TEST_SUBMITTED.load(core::sync::atomic::Ordering::Relaxed)
-        }
-
-        /// The last frame `submit_aux_frame` accepted.
-        pub(crate) fn last_submitted() -> Option<RadioFrame> {
-            *TEST_LAST_SUBMIT.lock()
         }
 
         /// How many connected bridge slots the radio handed over.
@@ -419,44 +341,31 @@ mod test_window {
     }
 
     impl RadioCoexistence for TestRadioCoexistence {
-        fn link_identity() -> LinkIdentity {
-            LinkIdentity {
-                mac: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+        fn link_mac() -> [u8; 6] {
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+        }
+
+        fn scan_response() -> AdvRspPrivate {
+            AdvRspPrivate {
+                manufacture_id: 0x0211,
+                mesh_product_uuid: 0x0211,
+                mac_address: 0x44332211,
+                product_uuid: 0x1234,
+                status: 0x01,
                 device_address: 0x2211,
-                vendor_id: 0x0211,
-                adv_payload: [0; 31],
-                adv_len: 0,
-                scan_rsp_payload: {
-                    let mut payload = [0u8; 31];
-                    payload[0..2].copy_from_slice(&0x0211u16.to_le_bytes());
-                    payload[2..4].copy_from_slice(&0x0211u16.to_le_bytes());
-                    payload[4..8].copy_from_slice(&0x44332211u32.to_le_bytes());
-                    payload[8..10].copy_from_slice(&0x1234u16.to_le_bytes());
-                    payload[10] = 0x01;
-                    payload[11..13].copy_from_slice(&0x2211u16.to_le_bytes());
-                    payload
-                },
-                scan_rsp_len: 31,
+                rsv: [0; 16],
             }
         }
 
-        fn submit_aux_frame(frame: RadioFrame) -> Result<(), QueueFull> {
-            if TEST_SUBMIT_FULL.load(core::sync::atomic::Ordering::Relaxed) {
-                return Err(QueueFull { dropped_total: 1 });
-            }
-            *TEST_LAST_SUBMIT.lock() = Some(frame);
+        fn submit_aux_frame(_frame: RadioFrame) {
             TEST_SUBMITTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            Ok(())
         }
 
-        fn on_link_event(event: LinkEvent) -> LinkAction {
-            if event == LinkEvent::Disconnected {
-                TEST_LINK_DISCONNECTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            }
-            LinkAction::None
+        fn on_link_lost() {
+            TEST_LINK_DISCONNECTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
 
-        fn on_connection_slot(_slot: ConnectionSlot) -> ConnectionPlan {
+        fn on_connection_slot(_current_tick: u32) -> ConnectionPlan {
             match TEST_CONNECTION_PLAN.load(core::sync::atomic::Ordering::Relaxed) {
                 1 => ConnectionPlan::SkipToNextEvent,
                 2 => ConnectionPlan::Disconnect,
@@ -464,11 +373,10 @@ mod test_window {
             }
         }
 
-        fn on_post_advertisement(_slot: AdvertisementSlot) -> RadioAction {
-            RadioAction::Continue
-        }
+        fn on_post_advertisement() {}
 
-        fn on_connection_established(interval_units: u16) {
+        fn on_connection_init(interval_units: u16) {
+            record_test_security_call(TestSecurityCall::ConnectionInit);
             TEST_CONNECTION_INTERVAL.store(
                 interval_units as usize,
                 core::sync::atomic::Ordering::Relaxed,
@@ -492,6 +400,11 @@ mod test_window {
                 .lock()
                 .take()
                 .map(|packet| AttTxPacket { packet })
+        }
+
+        fn poll_status_notification() -> Option<AttTxPacket> {
+            // The radio unit tests own no status window or product notification.
+            None
         }
 
         fn allow_aux_rx() -> bool {
@@ -518,10 +431,6 @@ mod test_window {
 
         fn encrypt_tx_packet(_packet: &mut Packet) {
             record_test_security_call(TestSecurityCall::Encrypt);
-        }
-
-        fn on_connection_init() {
-            record_test_security_call(TestSecurityCall::ConnectionInit);
         }
 
         fn on_connection_reset() {
@@ -577,81 +486,29 @@ mod tests {
 
     #[test]
     fn types_construct_and_remain_copy() {
-        let identity = LinkIdentity {
-            mac: [1, 2, 3, 4, 5, 6],
-            device_address: 0x1234,
-            vendor_id: 0x5678,
-            adv_payload: [7; 31],
-            adv_len: 31,
-            scan_rsp_payload: [8; 31],
-            scan_rsp_len: 31,
-        };
-        let identity_copy = identity;
-        assert_eq!(identity_copy.mac, identity.mac);
-
         let frame = RadioFrame {
             tag: FrameIngressTag::RfValidatedAux,
-            rf_validated: true,
             packet: packet(),
         };
         let frame_copy = frame;
         assert!(matches!(frame_copy.tag, FrameIngressTag::RfValidatedAux));
-        assert!(frame_copy.rf_validated);
 
-        assert_copy::<LinkIdentity>();
         assert_copy::<FrameIngressTag>();
         assert_copy::<RadioFrame>();
     }
 
     #[test]
-    fn bounded_context_types_construct_and_remain_copy() {
-        let queue_full = QueueFull { dropped_total: 3 };
-        let connection_slot = ConnectionSlot {
-            connected_tick: 100,
-            next_connect_tick: 148,
-            interval_ticks: 48,
-            tx_ready: true,
-            current_tick: 120,
-        };
-        let advertisement_slot = AdvertisementSlot {
-            tick: 300,
-            cycle: 3,
-        };
-
-        assert_copy::<QueueFull>();
-        assert_copy::<ConnectionSlot>();
-        assert_copy::<AdvertisementSlot>();
-        assert_eq!(queue_full.dropped_total, 3);
-        assert!(connection_slot.tx_ready);
-        assert_eq!(connection_slot.current_tick, 120);
-        assert_eq!(advertisement_slot.cycle, 3);
-    }
-
-    #[test]
-    fn actions_plans_and_att_remain_copy() {
-        assert_copy::<RadioAction>();
-        assert_copy::<LinkEvent>();
-        assert_copy::<LinkAction>();
+    fn plans_and_att_remain_copy() {
         assert_copy::<ConnectionPlan>();
         assert_copy::<AttTxPacket>();
 
-        let actions = [
-            RadioAction::Ignore,
-            RadioAction::Continue,
-            RadioAction::Transmit(packet()),
-            RadioAction::ScheduleListen { delay_us: 250 },
-        ];
-        assert!(matches!(actions[2], RadioAction::Transmit(_)));
-
         let plans = [
             ConnectionPlan::Continue,
-            ConnectionPlan::Transmit(packet()),
             ConnectionPlan::Disconnect,
-            ConnectionPlan::Reschedule { delay_us: 500 },
             ConnectionPlan::SkipToNextEvent,
         ];
-        assert!(matches!(plans[2], ConnectionPlan::Disconnect));
-        assert!(matches!(plans[4], ConnectionPlan::SkipToNextEvent));
+        assert!(matches!(plans[1], ConnectionPlan::Disconnect));
+        assert!(matches!(plans[2], ConnectionPlan::SkipToNextEvent));
 
         let att = AttTxPacket { packet: packet() };
         let att_copy = att;
@@ -661,39 +518,37 @@ mod tests {
     struct CompatRadio;
 
     impl RadioCoexistence for CompatRadio {
-        fn link_identity() -> LinkIdentity {
-            LinkIdentity {
-                mac: [0; 6],
-                device_address: 0,
-                vendor_id: 0,
-                adv_payload: [0; 31],
-                adv_len: 0,
-                scan_rsp_payload: [0; 31],
-                scan_rsp_len: 0,
-            }
+        fn link_mac() -> [u8; 6] {
+            [0; 6]
         }
 
-        fn submit_aux_frame(_frame: RadioFrame) -> Result<(), QueueFull> {
-            Ok(())
+        fn scan_response() -> AdvRspPrivate {
+            AdvRspPrivate::default()
         }
 
-        fn on_link_event(event: LinkEvent) -> LinkAction {
-            match event {
-                LinkEvent::Disconnected => LinkAction::ResumeAdvertising,
-            }
-        }
+        fn submit_aux_frame(_frame: RadioFrame) {}
 
-        fn on_connection_slot(_slot: ConnectionSlot) -> ConnectionPlan {
+        fn on_link_lost() {}
+
+        fn on_connection_slot(_current_tick: u32) -> ConnectionPlan {
             ConnectionPlan::Continue
         }
 
-        fn on_post_advertisement(_slot: AdvertisementSlot) -> RadioAction {
-            RadioAction::Continue
-        }
+        fn on_post_advertisement() {}
 
         fn poll_deferred_att() -> Option<AttTxPacket> {
             None
         }
+
+        fn poll_status_notification() -> Option<AttTxPacket> {
+            None
+        }
+
+        fn on_bridge_slot(_tick: u32) {}
+
+        fn on_bridge_tx(_tick: u32) {}
+
+        fn service_status_timeout(_tick: u32) {}
 
         fn allow_aux_rx() -> bool {
             true
@@ -713,7 +568,7 @@ mod tests {
 
         fn encrypt_tx_packet(_packet: &mut Packet) {}
 
-        fn on_connection_init() {}
+        fn on_connection_init(_interval_units: u16) {}
 
         fn on_connection_reset() {}
 
@@ -743,33 +598,23 @@ mod tests {
 
     #[test]
     fn zst_trait_implementation_is_compatible() {
-        let identity = CompatRadio::link_identity();
-        assert_eq!(identity.device_address, 0);
+        let mac = CompatRadio::link_mac();
+        assert_eq!(mac, [0; 6]);
+        let scan = CompatRadio::scan_response();
+        let scan_device_address = scan.device_address;
+        assert_eq!(scan_device_address, 0);
 
         let frame = RadioFrame {
             tag: FrameIngressTag::GattBridge,
-            rf_validated: false,
             packet: packet(),
         };
-        assert!(CompatRadio::submit_aux_frame(frame).is_ok());
-        assert_eq!(
-            CompatRadio::on_link_event(LinkEvent::Disconnected),
-            LinkAction::ResumeAdvertising
-        );
+        CompatRadio::submit_aux_frame(frame);
+        CompatRadio::on_link_lost();
         assert!(matches!(
-            CompatRadio::on_connection_slot(ConnectionSlot {
-                connected_tick: 1,
-                next_connect_tick: 2,
-                interval_ticks: 1,
-                tx_ready: false,
-                current_tick: 2,
-            }),
+            CompatRadio::on_connection_slot(2),
             ConnectionPlan::Continue
         ));
-        assert!(matches!(
-            CompatRadio::on_post_advertisement(AdvertisementSlot { tick: 1, cycle: 1 }),
-            RadioAction::Continue
-        ));
+        CompatRadio::on_post_advertisement();
         assert!(CompatRadio::poll_deferred_att().is_none());
         assert!(
             CompatRadio::allow_aux_rx(),
@@ -787,7 +632,7 @@ mod tests {
             FrameAuth::Accepted
         );
         CompatRadio::encrypt_tx_packet(&mut frame_packet);
-        CompatRadio::on_connection_init();
+        CompatRadio::on_connection_init(6);
         CompatRadio::on_connection_reset();
         CompatRadio::reload_security();
         assert_eq!(CompatRadio::access_code(), 0);

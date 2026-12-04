@@ -17,8 +17,11 @@ pub mod ota;
 pub mod panic;
 pub mod runtime;
 pub mod tasks;
+#[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+pub mod test_support;
 pub mod uart;
-pub mod window;
+pub(crate) mod window;
 
 /// The flat re-export surface [`crate::entry!`] expands through.
 #[doc(hidden)]
@@ -37,14 +40,26 @@ pub use mesh::pairing::{
     set_mesh_pair_enabled, PairStateData,
 };
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub use mesh::pairing::{reset_pairing_state_for_test, set_pair_credentials};
 pub use mesh::security::{
     current_access_code, is_paired_login, is_security_enabled, pair_setting_flag,
-    set_pair_setting_flag, set_paired_login, set_security_enabled,
-    switch_to_default_mesh_credentials, PairAuthState,
+    set_pair_setting_flag, set_security_enabled, switch_to_default_mesh_credentials, PairAuthState,
 };
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub use mesh::security::{reset_security_state_for_test, set_pair_config_mesh_credentials};
+
+/// Set or clear the pairing login from a host test.
+///
+/// The production setter is crate-private: no product drives the login state
+/// directly, the pairing FSM does. Host tests that need an authenticated
+/// session reach it through this seam.
+#[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+pub fn set_paired_login_for_test(value: bool) {
+    crate::mesh::security::set_paired_login(value);
+}
 
 /// Install the firmware identity and the default mesh credentials, then seed
 /// every platform-owned buffer from them.
@@ -90,6 +105,7 @@ pub fn publish_device_ident() {
 /// power-on value, and re-seed the GATT identity and the default credentials
 /// from the installed identity and the host-test mesh fixture.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn reset_radio_state_for_test() {
     tlsr8266_radio::reset_radio_state_for_test();
     mesh::pairing::reset_pairing_state_for_test();

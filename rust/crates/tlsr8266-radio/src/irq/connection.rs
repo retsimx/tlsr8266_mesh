@@ -1,7 +1,7 @@
 //! # BLE Connection Management Module
 //!
 //! This module handles BLE connection parameter updates, connection state management,
-//! and timing synchronization for the TLSR8266-based mesh lighting system.
+//! and timing synchronization for the TLSR8266 BLE mesh radio.
 //!
 //! ## Key Responsibilities:
 //! - BLE connection parameter and timing updates
@@ -21,7 +21,7 @@ use crate::ble::connection::{
     NEED_UPDATE_CONNECT_PARA, SLAVE_CONNECTED_TICK, SLAVE_LINK_INTERVAL, SLAVE_NEXT_CONNECT_TICK,
     SLAVE_WINDOW_SIZE, SLAVE_WINDOW_SIZE_UPDATE,
 };
-use crate::coex::{ConnectionPlan, ConnectionSlot, LinkEvent, RadioCoexistence};
+use crate::coex::{ConnectionPlan, RadioCoexistence};
 use crate::mesh_ll::packet_processing::{is_add_packet_buf_ready, rf_link_add_tx_packet};
 use crate::rf::drv_8266::*;
 use crate::rf::drv_8266::{CURRENT_RF_STATE, PKT_INIT};
@@ -217,7 +217,7 @@ fn check_connection_supervision_timeout<C: RadioCoexistence>() -> bool {
         cleanup_ble_disconnection::<C>();
 
         // The platform decides whether a lost link during a transfer fails it.
-        C::on_link_event(LinkEvent::Disconnected);
+        C::on_link_lost();
 
         return true;
     }
@@ -390,20 +390,14 @@ pub fn handle_ble_connected_state<C: RadioCoexistence>() {
     // 4. Hand the slot to the coexistence implementation. It may have serviced
     // the whole event itself (`SkipToNextEvent`), or latched a reboot
     // (`Disconnect`); only `Continue` falls through to the bridge/mesh work.
-    let plan = C::on_connection_slot(ConnectionSlot {
-        connected_tick: SLAVE_CONNECTED_TICK.get(),
-        next_connect_tick: SLAVE_NEXT_CONNECT_TICK.get(),
-        interval_ticks: SLAVE_LINK_INTERVAL.get(),
-        tx_ready: is_add_packet_buf_ready(),
-        current_tick: read_reg_system_tick(),
-    });
+    let plan = C::on_connection_slot(read_reg_system_tick());
     match plan {
         ConnectionPlan::SkipToNextEvent => {
             schedule_next_connection_event();
             return;
         }
         ConnectionPlan::Disconnect => return,
-        _ => {}
+        ConnectionPlan::Continue => {}
     }
 
     // 5. Process bridge packet transmission

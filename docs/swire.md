@@ -207,15 +207,15 @@ high = top - min(dirty) if dirty else 0
 print(f"IRQ high-water {high} B  headroom {top - base - high} B")' "$IRQ_ADDR" "$IRQ_SIZE"
 ```
 
-`irq_stk` is in `.bss`, so the span stays inside the SWire window. A pushed zero word at the bottom can read low by its run of zeros, so the result is an observation, not a bound. The static IRQ bound is **1564 B** (RTT, the worst of the default, RTT and fixture images) against `IRQ_STK_SIZE` **1792 B**.
+`irq_stk` is in `.bss`, so the span stays inside the SWire window. A pushed zero word at the bottom can read low by its run of zeros, so the result is an observation, not a bound. The static IRQ bound is **1516 B** (RTT, the worst of the default, RTT and fixture images) against `IRQ_STK_SIZE` **1536 B** (`0x600`; #151 lowered it from `0x700`).
 
 **Read after an IRQ-heavy phase, with no reset since.** Both marks record the deepest use since the last reset, so a read taken after the HIL suite sees only idle advertising. Run the IRQ-heavy phase first (for example the provisioning and lamp commands in the issue verification), then read both stacks with no reset in between. Any SWire reset, `--reset` flag, reflash, OTA, factory reset, watchdog or panic reboot, or power cycle invalidates the read and it must be rerun from the boot. "Since boot" means since the last reset.
 
-**Measured on the 16 MHz board** (`flashhostpi4b`, default `base` image, version 3543; boot banner `Booting FW version 3543, xtal: 16MHz`), after the provisioning and bridged lamp phase, with no reset, reflash, OTA, watchdog/panic reboot or power cycle between the `base` flash and the reads:
+**Measured on the 16 MHz board** (`flashhostpi4b`, default `base` image, version 3543; boot banner `Booting FW version 3543, xtal: 16MHz`), after the provisioning and bridged lamp phase, with no reset, reflash, OTA, watchdog/panic reboot or power cycle between the `base` flash and the reads. This table records the pre-#151 image; #151 lowered `IRQ_STK_SIZE` from `0x700` to `0x600`, so the current stack top is 256 B lower, but the high-water observation itself is unchanged:
 
 | Mark | Observed | Static bound (default image) |
 |---|---|---|
-| IRQ high-water | **848 B** — top `irq_stk + 0x700 = 0x80995c`, lowest non-zero word `0x80960c` | 1556 B in the 1792 B `irq_stk` |
+| IRQ high-water | **848 B** — top `irq_stk + 0x700 = 0x80995c`, lowest non-zero word `0x80960c` (pre-#151 image) | 1556 B in the pre-#151 1792 B `irq_stk` |
 | Main watermark | **984 B** — `0x80c000 - 0x80bc28` | 1920 B of 2492 B free main SRAM |
 
 Both are observations of one boot's phase, not guarantees. This table records the 16 MHz board; the same phase and read has not been repeated on a 12 MHz part.

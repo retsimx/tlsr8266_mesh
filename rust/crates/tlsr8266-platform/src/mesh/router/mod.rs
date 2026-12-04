@@ -1,8 +1,8 @@
 //! The platform mesh router: validate, dedup, observe, respond, deliver, relay.
 //!
 //! [`route`] is the single decision point every validated mesh frame passes
-//! through. It replaces the radio's `rf_link_rc_data` (auxiliary RF path) and
-//! `rf_link_slave_data_write_no_dec` (GATT SPP bridge path) branch for branch:
+//! through. It replaces the radio's former auxiliary-RF and GATT SPP bridge
+//! decision trees branch for branch:
 //!
 //! 1. a node-status advertisement updates the node table and stops;
 //! 2. everything else is parsed, vendor-checked and deduplicated;
@@ -30,19 +30,19 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use mesh_protocol::legacy::platform::is_reserved_mesh_op;
 use mesh_protocol::mesh_types::MeshNodeStValT;
 use mesh_protocol::packet_types::{Packet, PacketAttValue};
-use mesh_protocol::platform::{MESH_NODE_ST_PAR_LEN, MESH_NODE_ST_VAL_LEN, MESH_STATUS_VALUE_LEN};
-use tlsr8266_hal::common::sync::CriticalSectionMutex;
-use tlsr8266_hal::mcu::clock::{clock_time, clock_time64, CLOCK_SYS_CLOCK_1US};
-use tlsr8266_hal::mcu::random::rand;
-use tlsr8266_radio::types::{
+use mesh_protocol::platform::{
+    BRIDGE_MAX_CNT, MESH_NODE_ST_PAR_LEN, MESH_NODE_ST_VAL_LEN, MESH_STATUS_VALUE_LEN,
     PKT_VAL_MAC_APP_HOP_COUNT, PKT_VAL_MAC_APP_LINK_INTERVAL, PKT_VAL_MAC_APP_RESPONSE_TYPE,
     PKT_VAL_MAC_APP_TTC,
 };
+use tlsr8266_hal::common::sync::CriticalSectionMutex;
+use tlsr8266_hal::mcu::clock::{clock_time, clock_time64, CLOCK_SYS_CLOCK_1US};
+use tlsr8266_hal::mcu::random::rand;
 use tlsr8266_radio::{radio_config, FrameAuth, FrameIngressTag, RadioFrame};
 
 use crate::api::{MeshRequest, MeshResponse, Product};
 use crate::mesh::codec::{self, ParsedFrame, PKT_COMMAND, PKT_RESPONSE};
-use crate::mesh::response::{self, BRIDGE_MAX_CNT};
+use crate::mesh::response;
 use crate::mesh::{addressing, admin, legacy, node, observations, queues, security};
 
 // Numeric legacy wire values. The mesh protocol's constants are not named in
@@ -94,11 +94,11 @@ const RELAY_JITTER_STEP_US: u32 = 500;
 /// the opcode of the last accepted link command (the historical
 /// `BLE_PERIPHERAL_LINK_COMMAND`, which suppresses a second answer to the same
 /// command within one sequence).
-pub static GENERAL_MESSAGE_SEQUENCE_NUMBER: CriticalSectionMutex<[u8; 3]> =
+pub(crate) static GENERAL_MESSAGE_SEQUENCE_NUMBER: CriticalSectionMutex<[u8; 3]> =
     CriticalSectionMutex::new([0; 3]);
 
 /// Opcode of the last accepted link command; `0` is the power-on value.
-pub static LAST_LINK_COMMAND: AtomicU8 = AtomicU8::new(0);
+pub(crate) static LAST_LINK_COMMAND: AtomicU8 = AtomicU8::new(0);
 
 /// Everything the router needs to know about the frame it is routing.
 ///
@@ -292,14 +292,12 @@ fn route_aux<P: Product>(mut packet: Packet, context: RouteContext) {
     }
 }
 
-/// The GATT SPP bridge decision tree, from `rf_link_slave_data_write_no_dec`.
+/// The GATT SPP bridge decision tree, from the radio's former bridge path.
 #[inline(never)]
 fn route_bridge<P: Product>(frame: RadioFrame, context: RouteContext) {
     let mut packet = frame.packet;
 
-    if !frame.rf_validated
-        && security::security_enabled()
-        && security::auth_gatt_frame(&mut packet) != FrameAuth::Accepted
+    if security::security_enabled() && security::auth_gatt_frame(&mut packet) != FrameAuth::Accepted
     {
         return;
     }
@@ -605,6 +603,8 @@ fn vendor_id_of(parsed: &ParsedFrame) -> u16 {
 
 /// Restore the router's own statics to their power-on values.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn reset_for_test() {
     GENERAL_MESSAGE_SEQUENCE_NUMBER.lock().fill(0);
     LAST_LINK_COMMAND.store(0, Ordering::Relaxed);

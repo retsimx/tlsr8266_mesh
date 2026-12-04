@@ -36,8 +36,6 @@ pub enum OtaTransport {
     Gatt,
     /// Mesh command: 8-byte payload, no per-chunk CRC on the wire.
     Mesh,
-    /// UART frame: 8-byte payload, no per-chunk CRC on the wire.
-    Uart,
 }
 
 impl OtaTransport {
@@ -45,7 +43,7 @@ impl OtaTransport {
     pub const fn packet_len(self) -> u32 {
         match self {
             OtaTransport::Gatt => 16,
-            OtaTransport::Mesh | OtaTransport::Uart => 8,
+            OtaTransport::Mesh => 8,
         }
     }
 }
@@ -281,6 +279,7 @@ fn finish_session(state: OtaState) {
 /// Host tests run in one process, so the globals would otherwise leak state from
 /// one test into the next. There is no production cost.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn reset_for_test() {
     window::end_ota();
     *OTA_STATE.lock() = OtaRuntimeState::new();
@@ -340,6 +339,7 @@ fn write_chunk_with_retry(payload: &[u8], cur_idx: u16) -> OtaState {
 /// The supervision timeout is refreshed exactly once, at the top of this call.
 /// The write retries run inside that one call and are bounded, so they cannot
 /// extend the 30 s window.
+#[allow(clippy::extra_unused_type_parameters)] // product seam; callers stay generic
 pub fn process_chunk<P: Product>(transport: OtaTransport, chunk: OtaChunk<'_>) -> ChunkOutcome {
     let packet_len = transport.packet_len();
     let n_data_len = if chunk.final_chunk {
@@ -426,6 +426,7 @@ pub fn process_chunk<P: Product>(transport: OtaTransport, chunk: OtaChunk<'_>) -
 /// index to zero, transfer finished as an error. The type parameter keeps the
 /// adapter call sites uniform even though the abort itself needs no product
 /// hook.
+#[allow(clippy::extra_unused_type_parameters)] // product seam; callers stay generic
 pub fn on_frame_error<P: Product>() {
     set_current_flash_address(0);
     set_accepted_index(0);
@@ -590,6 +591,7 @@ pub fn poll_connection_slot<P: Product>(current_tick: u32) -> ConnectionPlan {
 /// is running keeps the first interrupt after a session starts from decrementing
 /// immediately. Returns the finish state exactly once, when the counter reaches
 /// zero during a transfer.
+#[allow(clippy::extra_unused_type_parameters)] // product seam; callers stay generic
 pub fn on_1s_tick<P: Product>() -> Option<OtaState> {
     let now = clock_time64();
     if !is_mesh_ota_blocked() {
@@ -630,84 +632,111 @@ pub fn on_1s_tick<P: Product>() -> Option<OtaState> {
 
 /// Overwrites the transfer-completion flag.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn set_finished_flag_for_test(state: OtaState) {
     *FINISHED.lock() = state;
 }
 
 /// Overwrites the supervision timeout, in seconds.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn set_timeout_for_test(seconds: u16) {
     TIMEOUT_SECONDS.set(seconds);
 }
 
 /// Reads the supervision timeout back, in seconds.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn timeout_seconds_for_test() -> u16 {
     TIMEOUT_SECONDS.get()
 }
 
 /// Overwrites the GATT-OTA in-progress flag.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn set_in_progress_for_test(in_progress: bool) {
     IN_PROGRESS.set(in_progress);
 }
 
 /// Overwrites the mesh-OTA blocked flag.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn set_mesh_ota_blocked_for_test(blocked: bool) {
     MESH_BLOCKED.set(blocked);
 }
 
 /// Did the finish path get asked for `PKT_TERMINATE` notifications?
 #[cfg(not(target_os = "none"))]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn is_termination_requested() -> bool {
     TERMINATION_REQUESTED.get()
 }
 
 /// Overwrites the terminate-request flag.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn set_termination_requested_for_test(requested: bool) {
     TERMINATION_REQUESTED.set(requested);
 }
 
 /// Overwrites the staging write cursor.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn set_current_flash_address_for_test(addr: u32) {
     CURRENT_FLASH_ADDRESS.set(addr);
 }
 
 /// Reads the staging write cursor back.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn current_flash_address_for_test() -> u32 {
     CURRENT_FLASH_ADDRESS.get()
 }
 
 /// Overwrites the `TMR0` tick stamp that gates the countdown.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn set_last_ota_timeout_tick_for_test(tick: u64) {
     *LAST_OTA_TIMEOUT_TICK.lock() = tick;
 }
 
 /// Reads the `TMR0` tick stamp back.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn last_ota_timeout_tick_for_test() -> u64 {
     *LAST_OTA_TIMEOUT_TICK.lock()
 }
 
 /// Reads the mesh monotonicity cursor.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn last_index_for_test() -> u16 {
     LAST_INDEX.load(Ordering::Relaxed)
 }
 
 /// Overwrites the mesh monotonicity cursor.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn set_last_index_for_test(index: u16) {
     LAST_INDEX.store(index, Ordering::Relaxed);
 }
 
 /// Reads the engine accepted index (`ota_rcv_last_idx`) back.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn accepted_index_for_test() -> u16 {
     accepted_index()
 }

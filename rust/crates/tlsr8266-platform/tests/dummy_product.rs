@@ -7,6 +7,7 @@ use tlsr8266_platform::api::{
 use tlsr8266_platform::coex::PlatformRadio;
 use tlsr8266_platform::gatt::{Access, AttrBinding, PlatformGatt, PRODUCT_FIRST_HANDLE};
 use tlsr8266_platform::runtime::PlatformTaskSet;
+use tlsr8266_platform::test_support;
 use tlsr8266_radio::{AttrPermissions, AttrRole, AttrUuid, CompiledAttr, FrameIngressTag};
 use tlsr8266_radio::{
     GattBackend, GattReadKind, GattReadOutcome, GattReadRequest, GattServer, GattWriteKind,
@@ -338,7 +339,7 @@ use mesh_protocol::legacy::light::{
     LGT_CMD_LIGHT_ONOFF, LGT_CMD_SET_LIGHT, LIGHT_ADD_GRP_PARAM, LIGHT_DEL_GRP_PARAM,
 };
 use mesh_protocol::legacy::platform::{LGT_CMD_CONFIG_DEV_ADDR, LGT_CMD_LIGHT_CONFIG_GRP};
-use tlsr8266_platform::mesh::legacy::{decode_admin, AdminCommand};
+use tlsr8266_platform::test_support::{decode_admin, AdminCommand};
 
 /// The platform codec owns the legacy administration set, with no product in
 /// the picture: a group-config frame and a device-address frame decode to their
@@ -667,14 +668,25 @@ fn cccd_in_a_platform_slice_is_still_legal() {
 
 #[test]
 fn auxiliary_placeholder_has_no_shadow_queue() {
+    // Two different products route through the one coexistence adapter: both
+    // frames must land in the platform's single ingress queue, proving the
+    // adapter owns no shadow queue.
+    test_support::reset_mesh_queues_for_test();
+
     let frame = RadioFrame {
         tag: FrameIngressTag::GattBridge,
-        rf_validated: false,
         packet: packet(),
     };
 
-    assert!(PlatformRadio::<DummySwitch>::submit_aux_frame(frame).is_ok());
-    assert!(PlatformRadio::<DummySensor>::submit_aux_frame(frame).is_ok());
+    PlatformRadio::<DummySwitch>::submit_aux_frame(frame);
+    PlatformRadio::<DummySensor>::submit_aux_frame(frame);
+
+    assert!(test_support::try_receive_mesh_frame_for_test().is_some());
+    assert!(test_support::try_receive_mesh_frame_for_test().is_some());
+    assert!(
+        test_support::try_receive_mesh_frame_for_test().is_none(),
+        "exactly the two submitted frames are queued"
+    );
 }
 
 #[test]
@@ -752,7 +764,10 @@ use mesh_protocol::crc::crc16;
 use mesh_protocol::platform::START_UP_FLAG;
 use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
 use tlsr8266_hal::mcu::clock::fake_clock;
-use tlsr8266_platform::ota;
+use tlsr8266_platform::test_support::{
+    ota_engine_reset_for_test, ota_gatt_on_read_for_test, ota_gatt_on_write_for_test,
+    ota_poll_connection_slot_for_test,
+};
 
 /// One GATT OTA frame: index, 16 payload bytes and the trailing CRC-16.
 const GATT_FRAME_LEN: usize = 20;
@@ -773,8 +788,8 @@ static OTA_SERIAL: Mutex<()> = Mutex::new(());
 fn ota_reset() {
     FakeFlash::reset();
     fake_clock::reset();
-    ota::engine::reset_for_test();
-    tlsr8266_platform::set_paired_login(true);
+    ota_engine_reset_for_test();
+    tlsr8266_platform::set_paired_login_for_test(true);
     SWITCH_OTA_STARTED.store(0, Ordering::Relaxed);
     SWITCH_PRE_REBOOT_SUCCESS.store(0, Ordering::Relaxed);
     SENSOR_OTA_STARTED.store(0, Ordering::Relaxed);
@@ -807,7 +822,7 @@ fn ready_flag() -> u8 {
 /// Drive the connection slot until the terminate countdown reboots.
 fn poll_until_disconnect<P: Product>() {
     for slot in 0..6 {
-        let plan = ota::poll_connection_slot::<P>(0);
+        let plan = ota_poll_connection_slot_for_test::<P>(0);
         let disconnected = matches!(plan, tlsr8266_radio::ConnectionPlan::Disconnect);
         assert_eq!(
             disconnected,
@@ -835,12 +850,12 @@ fn gatt_ota_success_lifecycle_reaches_the_product() {
         if index == 1 {
             payload[8..12].copy_from_slice(&48u32.to_le_bytes());
         }
-        ota::gatt::on_write::<DummySwitch>(GATT_L2CAP_LEN, &gatt_frame(index, &payload));
+        ota_gatt_on_write_for_test::<DummySwitch>(GATT_L2CAP_LEN, &gatt_frame(index, &payload));
     }
-    ota::gatt::on_write::<DummySwitch>(7, &final_frame(3));
+    ota_gatt_on_write_for_test::<DummySwitch>(7, &final_frame(3));
 
     assert!(matches!(
-        ota::poll_connection_slot::<DummySwitch>(0),
+        ota_poll_connection_slot_for_test::<DummySwitch>(0),
         tlsr8266_radio::ConnectionPlan::SkipToNextEvent
     ));
     assert_eq!(
@@ -850,7 +865,7 @@ fn gatt_ota_success_lifecycle_reaches_the_product() {
     );
 
     // The initiator reads the result, then the terminate handshake runs.
-    ota::gatt::on_read();
+    ota_gatt_on_read_for_test();
     poll_until_disconnect::<DummySwitch>();
 
     assert_eq!(SWITCH_PRE_REBOOT_SUCCESS.load(Ordering::Relaxed), 1);
@@ -861,7 +876,7 @@ fn gatt_ota_success_lifecycle_reaches_the_product() {
     );
 
     ota_reset();
-    tlsr8266_platform::set_paired_login(false);
+    tlsr8266_platform::set_paired_login_for_test(false);
 }
 
 /// A corrupt GATT frame reaches the product as `OtaStarted` and `OtaFailure`,
@@ -873,15 +888,15 @@ fn gatt_ota_failure_lifecycle_reaches_the_product() {
 
     let mut frame = gatt_frame(0, &[0x5a; 16]);
     frame[18] ^= 0xff;
-    ota::gatt::on_write::<DummySensor>(GATT_L2CAP_LEN, &frame);
+    ota_gatt_on_write_for_test::<DummySensor>(GATT_L2CAP_LEN, &frame);
 
     assert!(matches!(
-        ota::poll_connection_slot::<DummySensor>(0),
+        ota_poll_connection_slot_for_test::<DummySensor>(0),
         tlsr8266_radio::ConnectionPlan::SkipToNextEvent
     ));
     assert_eq!(SENSOR_OTA_STARTED.load(Ordering::Relaxed), 1);
 
-    ota::gatt::on_read();
+    ota_gatt_on_read_for_test();
     poll_until_disconnect::<DummySensor>();
 
     assert_eq!(SENSOR_PRE_REBOOT_FAILURE.load(Ordering::Relaxed), 1);
@@ -893,5 +908,5 @@ fn gatt_ota_failure_lifecycle_reaches_the_product() {
     );
 
     ota_reset();
-    tlsr8266_platform::set_paired_login(false);
+    tlsr8266_platform::set_paired_login_for_test(false);
 }

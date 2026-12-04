@@ -66,14 +66,14 @@ use mesh_protocol::legacy::platform::is_reserved_mesh_op;
 use mesh_protocol::packet_types::{
     Packet, PacketAttCmd, PacketAttData, PacketAttValue, PacketL2capHead,
 };
-use mesh_protocol::platform::{MESH_NODE_ST_VAL_LEN, SLAVE_READ_STATUS_BUSY_TIMEOUT};
+use mesh_protocol::platform::{
+    INTERNAL_PAR_PACKET_FORMAT_MODE, INTERNAL_PAR_STATUS_DATA, MESH_NODE_ST_VAL_LEN,
+    MESH_PAR_STATUS_TICK, PACKET_FORMAT_STANDARD_PARAMS, PKT_ATT_DATA_STATUS_DATA,
+    PKT_ATT_DATA_STATUS_PARAM, PKT_VAL_MAC_APP_RELAY_TIMING, PKT_VAL_MAC_APP_RESPONSE_TYPE,
+    SLAVE_READ_STATUS_BUSY_TIMEOUT,
+};
 use tlsr8266_hal::common::sync::{CriticalSectionMutex, SimplifyLS};
 use tlsr8266_hal::mcu::clock::{clock_time, CLOCK_SYS_CLOCK_1US};
-use tlsr8266_radio::types::{
-    INTERNAL_PAR_PACKET_FORMAT_MODE, INTERNAL_PAR_STATUS_DATA, MESH_PAR_STATUS_TICK,
-    PKT_ATT_DATA_STATUS_DATA, PKT_ATT_DATA_STATUS_PARAM, PKT_VAL_MAC_APP_RELAY_TIMING,
-    PKT_VAL_MAC_APP_RESPONSE_TYPE,
-};
 use tlsr8266_radio::{radio_config, AttTxPacket};
 
 use crate::api::{MeshResponse, Product};
@@ -97,43 +97,37 @@ const RESPONSE_MARKER: u8 = 0xc0;
 /// Mesh transmit flag the sender sets so a packet leaves the RF FIFO.
 const MESH_TX_FLAG: u8 = 0x80;
 
-/// Legacy `BRIDGE_MAX_CNT`: the longest bridge delay, in connection slots.
-///
-/// A bridge command is held for `count * 2 + 1` slots; this is the ceiling for a
-/// command with no per-request slot assignment.
-pub const BRIDGE_MAX_CNT: u32 = 8;
-
 /// Status indicating the slave is busy reading mesh node state.
 ///
 /// Holds the response opcode being waited for (`0` = idle), so an arriving
-/// response can be matched against it. Visibility is `pub` because the router
-/// reads it to decide whether a frame belongs to the status window.
-pub static SLAVE_READ_STATUS_BUSY: AtomicU8 = AtomicU8::new(0);
+/// response can be matched against it. Crate-private: the router, in this same
+/// crate, reads it to decide whether a frame belongs to the status window.
+pub(crate) static SLAVE_READ_STATUS_BUSY: AtomicU8 = AtomicU8::new(0);
 
 /// Whether the pending status read was addressed to this device alone.
-pub static DEVICE_STATUS_READ_UNICAST_MODE: AtomicBool = AtomicBool::new(false);
+pub(crate) static DEVICE_STATUS_READ_UNICAST_MODE: AtomicBool = AtomicBool::new(false);
 
 /// Status tick counter written into a status request's `val[3]` (`0`..`255`).
-pub static DEVICE_STATUS_TICK_COUNTER: AtomicU8 = AtomicU8::new(0);
+pub(crate) static DEVICE_STATUS_TICK_COUNTER: AtomicU8 = AtomicU8::new(0);
 
 /// Round-robin cursor into the five-slot notification mask.
-pub static NOTIFICATION_REQUEST_MASK_INDEX: AtomicU8 = AtomicU8::new(0);
+pub(crate) static NOTIFICATION_REQUEST_MASK_INDEX: AtomicU8 = AtomicU8::new(0);
 
 /// Tick at which the current status read started, for timeout supervision.
-pub static DEVICE_STATUS_READ_BUSY_TIMESTAMP: AtomicU32 = AtomicU32::new(0);
+pub(crate) static DEVICE_STATUS_READ_BUSY_TIMESTAMP: AtomicU32 = AtomicU32::new(0);
 
 /// Bridge-command countdown, mirroring the radio's `SLAVE_DATA_VALID`.
 ///
 /// `0` means no command is pending. A non-zero value is decremented once per
 /// bridge slot; while the countdown is above `1` and no status read is in
 /// progress the pending command is queued on the mesh transmit queue.
-pub static BRIDGE_DATA_VALID: AtomicU32 = AtomicU32::new(0);
+pub(crate) static BRIDGE_DATA_VALID: AtomicU32 = AtomicU32::new(0);
 
 /// Sequence number of the status request this node is answering.
 ///
 /// The status window compares an arriving response against it, exactly like the
 /// radio's `STATUS_MESSAGE_SEQUENCE_NUMBER`.
-pub static STATUS_MESSAGE_SEQUENCE_NUMBER: CriticalSectionMutex<[u8; 3]> =
+pub(crate) static STATUS_MESSAGE_SEQUENCE_NUMBER: CriticalSectionMutex<[u8; 3]> =
     CriticalSectionMutex::new([0; 3]);
 
 /// Sequence number and receipt tick of the bridged product request whose reply
@@ -352,7 +346,7 @@ pub fn add_status(packet: &Packet) {
     formatted.att_data_mut().dat[10..20].copy_from_slice(&val[3..13]);
 
     let format_mode = packet.mesh().internal_par1[INTERNAL_PAR_PACKET_FORMAT_MODE];
-    if format_mode == tlsr8266_radio::types::PACKET_FORMAT_STANDARD_PARAMS {
+    if format_mode == PACKET_FORMAT_STANDARD_PARAMS {
         formatted.att_data_mut().dat[PKT_ATT_DATA_STATUS_PARAM] =
             packet.mesh().par[MESH_PAR_STATUS_TICK];
         formatted.att_data_mut().dat[PKT_ATT_DATA_STATUS_DATA] =
@@ -418,6 +412,7 @@ pub fn app_bridge_cmd_handle(bridge_cmd_time: u32) {
 /// status cadence; it hands the stored bridge-command timestamp here, and this
 /// only advances the platform countdown. `P` keeps the hook uniformly
 /// monomorphized with the coexistence adapter; no product code runs.
+#[allow(clippy::extra_unused_type_parameters)] // product seam; callers stay generic
 pub fn service_bridge<P: Product>(tick: u32) {
     app_bridge_cmd_handle(tick);
 }
@@ -434,6 +429,7 @@ pub fn service_bridge<P: Product>(tick: u32) {
 ///
 /// A product notification therefore waits behind pending query replies and
 /// cannot be starved by continuous node reports.
+#[allow(clippy::extra_unused_type_parameters)] // product seam; callers stay generic
 pub fn poll_status_notification<P: Product>() -> Option<AttTxPacket> {
     if let Some(packet) = window::peek_status_response() {
         window::advance_status_response();
@@ -555,6 +551,8 @@ pub fn on_status_timeout(now_tick: u32) {
 /// sequence tracking would otherwise leak between tests. Gated on `target_os`,
 /// not `test`, because the firmware crate compiles this crate as a dependency.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn reset_for_test() {
     SLAVE_READ_STATUS_BUSY.set(0);
     DEVICE_STATUS_READ_UNICAST_MODE.set(false);

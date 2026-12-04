@@ -76,6 +76,7 @@ pub static HEARTBEAT: AtomicU32 = AtomicU32::new(0);
 /// start from a known value or it inherits the previous test's delta and logs a
 /// line it did not create. Host-only: the firmware never resets them.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn reset_drop_deltas_for_test() {
     drops::reset_for_test();
 }
@@ -436,7 +437,7 @@ pub fn main_loop_iteration<P: Product>() {
 ///
 /// `TMR0` fires whenever the earliest embassy deadline or the one-second
 /// clock-overflow cap is reached, so the OTA countdown is gated on elapsed time
-/// inside [`crate::ota::on_1s_tick`] instead of on the interrupt rate.
+/// inside `crate::ota::on_1s_tick` instead of on the interrupt rate.
 ///
 /// `#[inline(always)]` because it is a grouping of calls, not a frame: the
 /// interrupt fan-out that calls it already carries the one shared ISR frame and

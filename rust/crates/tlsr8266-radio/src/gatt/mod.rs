@@ -10,10 +10,9 @@ mod codec;
 mod model;
 mod server;
 
-pub use codec::{AttRequest, AttResponse, GattOp};
 pub use model::{
     AttError, AttrPermissions, AttrRole, AttrUuid, CompiledAttr, GattBackend, GattReadKind,
     GattReadOutcome, GattReadRequest, GattWriteKind, GattWriteOutcome, GattWriteRequest,
-    ProfileView, ValueLength,
+    ProfileView,
 };
 pub use server::GattServer;

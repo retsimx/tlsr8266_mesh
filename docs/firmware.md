@@ -26,7 +26,7 @@ The firmware builds entirely with LLVM: a forked ARM backend lowers whole-progra
 
 4. **Link and convert**: `ld.lld --tc32 --gc-sections -T <linker-script> --defsym=BUILD_VERSION=<n>` links `merged.o` into `_build/<image>` (`<linker-script>` is `--linker-script`, default `sdk/boot.link`; `<image>` is `--image-name`, default `lightblemesh`), and `llvm-objcopy -O binary` produces `_build/<image>.bin`. The `--tc32` flag teaches the linker to encode `bl` relocations in TC32 form; `--defsym=BUILD_VERSION` injects the single-sourced version word (`--version-file`, default `rust/src/version.rs`) into the vector table at link time. The same resolved linker-script path is the `-T` argument and the manifest's cache input, so a cache hit cannot claim a script the link did not use. No C runtime archive is linked; Rust's `compiler_builtins` supplies the helpers emitted by the backend.
 
-5. **Flash the firmware**: The binary is flashed to the MCU via SWire (`probe-tlsr`) or BLE/UART OTA.
+5. **Flash the firmware**: The binary is flashed to the MCU via SWire (`probe-tlsr`), or over the air by direct BLE OTA, or by over-mesh OTA driven from the host's UART `0x02` bridge.
 
 ### What the LLVM fork provides
 
@@ -227,9 +227,16 @@ their own implementation of the same trait.
 
 | Seam | Path | Purpose |
 |---|---|---|
-| `RadioCoexistence` hooks | `tlsr8266_platform::coex::PlatformRadio<P>` | The radio's only route to application behaviour: status notification polling, the bridge slot, pairing service, auth and identity hooks. The platform implements the trait; the old `BleAppHooks`/`OtaHooks` registry is gone. |
+| `RadioCoexistence` hooks | `tlsr8266_platform::coex::PlatformRadio<P>` | The radio's only route to application behaviour: `on_post_advertisement` and `on_connection_init(interval_units)` at the advertising/connection boundary, `on_connection_slot(current_tick)` for the connection event, `on_link_lost`/`on_connection_reset` for teardown, `link_mac`/`scan_response` for identity, `submit_aux_frame` for the mesh ingress, plus the bridge slots, status-notification polling, pairing service, auth and encryption. The platform implements the trait; the old `BleAppHooks`/`OtaHooks` registry is gone. |
+| `test_support` | `tlsr8266_platform::test_support` | Host-only wrappers over state the narrowing hid: `reset_mesh_queues_for_test`, `mesh_tx_len_for_test`, `try_receive_mesh_tx_for_test`, `poll_status_notification_for_test`, `reset_observations_for_test`/`set_observations_enabled_for_test`, `set_connected_for_test` and the OTA seams. |
 | `reset_for_test` | `tlsr8266_platform::uart` | Clear the platform UART transport: TX/RX queue contents, latches, flags and drop counters. |
-| `queues::reset_for_test` | `tlsr8266_platform::mesh::queues` | Clear the mesh RX/TX queues and their drop counters. |
+
+The `*_for_test` accessors and the `test_support` module are host test seams, not
+documented API: each one is `#[doc(hidden)]` and exists only off-target
+(`cfg(not(target_os = "none"))`), so `cargo doc -p tlsr8266-platform` lists none
+of them. The accessors that stay on the public `mesh::node` and `uart::queues`
+modules (`local_par_for_test`, `try_receive_for_test`, `tx_len_for_test`, …) and
+the crate-root `set_paired_login_for_test` make the same promise.
 
 These are typed trait implementations, not registries. F-14 (#125) deleted the
 last project-owned function-pointer hook (`light::set_status_update_hook` and its
@@ -256,7 +263,8 @@ All of these fakes are process-global singletons (one array or map per test
 binary), which is why the suite runs with `--test-threads=1`: each test resets
 the fakes it owns in its fixture (`FakeMmio::reset()`, `FakeFlash::reset()`,
 `fake_clock::reset()`, `fake_crypto::reset()`,
-`queues::reset_for_test()`) instead of paying to rebuild the world per test.
+`test_support::reset_mesh_queues_for_test()`) instead of paying to rebuild the
+world per test.
 
 > **Coverage tool version:** `nightly-2026-11-20` (Cargo 1.100+ target layout) requires `cargo-llvm-cov >= 0.8.6`. If an older version is already installed locally, upgrade it with `cargo install cargo-llvm-cov --force`.
 

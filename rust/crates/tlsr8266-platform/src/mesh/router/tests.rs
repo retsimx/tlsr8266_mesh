@@ -6,13 +6,13 @@ use core::sync::atomic::{AtomicBool, AtomicU32};
 use mesh_protocol::legacy::light as wire_light;
 use mesh_protocol::legacy::platform as wire;
 use mesh_protocol::packet_types::{MeshPkt, PacketAttWrite, PacketL2capHead};
-use tlsr8266_hal::common::sync::SimplifyLS;
-use tlsr8266_hal::mcu::clock::fake_clock;
-use tlsr8266_radio::host_mmio::FakeMmio;
-use tlsr8266_radio::types::{
+use mesh_protocol::platform::{
     INTERNAL_PAR_PACKET_FORMAT_MODE, INTERNAL_PAR_RETRANSMIT_COUNT, INTERNAL_PAR_SEND_ACK,
     INTERNAL_PAR_STATUS_DATA, MESH_PAR_STATUS_TICK, PACKET_FORMAT_STANDARD_PARAMS,
 };
+use tlsr8266_hal::common::sync::SimplifyLS;
+use tlsr8266_hal::mcu::clock::fake_clock;
+use tlsr8266_radio::host_mmio::FakeMmio;
 
 use crate::api::{MeshRequest, MeshResponse, Product, ProductAttribute};
 use crate::mesh::codec::RC_PKT_BUF;
@@ -82,7 +82,6 @@ fn context(connected: bool) -> RouteContext {
 fn aux_frame(packet: Packet) -> RadioFrame {
     RadioFrame {
         tag: FrameIngressTag::RfValidatedAux,
-        rf_validated: true,
         packet,
     }
 }
@@ -90,7 +89,6 @@ fn aux_frame(packet: Packet) -> RadioFrame {
 fn bridge_frame(packet: Packet) -> RadioFrame {
     RadioFrame {
         tag: FrameIngressTag::GattBridge,
-        rf_validated: true,
         packet,
     }
 }

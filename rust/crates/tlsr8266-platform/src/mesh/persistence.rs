@@ -414,7 +414,7 @@ mod tests {
     use tlsr8266_hal::mcu::clock::fake_clock;
     use tlsr8266_hal::mcu::crypto::aes_att_encryption;
     use tlsr8266_hal::mcu::crypto::fake_crypto;
-    use tlsr8266_radio::rf::drv_8266::PKT_ADV;
+    use tlsr8266_radio::pkt_adv_for_test;
 
     /// Reset every process-wide host fake and the radio state so a test never
     /// inherits another test's register bank, analog bank, clock, AES transport,
@@ -428,7 +428,7 @@ mod tests {
         reset_radio_state_for_test();
         // The advertisement packet is process-wide too: blank its AD payload.
         critical_section::with(|_| {
-            let mut pkt = PKT_ADV.lock();
+            let mut pkt = pkt_adv_for_test().lock();
             pkt.head_mut().dma_len = 0;
             pkt.head_mut().rf_len = 0;
             pkt.adv_ind_module_mut()
@@ -548,7 +548,7 @@ mod tests {
 
     /// Payload of the first advertisement AD structure of type `adv_type`.
     fn adv_payload(adv_type: u8) -> Option<Vec<u8>> {
-        let pkt = PKT_ADV.lock();
+        let pkt = pkt_adv_for_test().lock();
         let data = &pkt.adv_ind_module().data;
         let mut index = 0usize;
         while index + 1 < data.len() {

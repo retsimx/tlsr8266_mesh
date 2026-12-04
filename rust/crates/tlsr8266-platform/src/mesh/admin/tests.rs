@@ -444,7 +444,7 @@ fn respond_starts_a_mesh_ota_and_reports_the_identity() {
     assert_eq!(rsp.val[1..3], radio_config().vendor_id.to_le_bytes());
     assert_eq!(&rsp.val[3..7], &version.to_le_bytes());
     assert!(
-        crate::ota::is_mesh_ota_blocked(),
+        crate::ota::engine::is_mesh_ota_blocked(),
         "the platform claims the mesh OTA session"
     );
 }
@@ -467,7 +467,7 @@ fn respond_carries_the_ota_data_index() {
     assert!(respond_to_request::<TestProduct>(&req, &mut rsp).is_ok());
     assert_eq!(rsp.val[0], LGT_CMD_OTA_DATA_RSP | RESPONSE_MARKER);
     assert_eq!(&rsp.val[1..3], &[0x34, 0x12]);
-    assert!(crate::ota::is_mesh_ota_blocked());
+    assert!(crate::ota::engine::is_mesh_ota_blocked());
 }
 
 #[test]
@@ -509,8 +509,8 @@ fn queued_packet() -> (u16, u8, u8, [u8; 23]) {
     let sent = &queue[0];
     let dst = sent.pkt.mesh().dst_adr;
     let retransmit =
-        sent.pkt.mesh().internal_par1[tlsr8266_radio::types::INTERNAL_PAR_RETRANSMIT_COUNT];
-    let ack = sent.pkt.mesh().internal_par1[tlsr8266_radio::types::INTERNAL_PAR_SEND_ACK];
+        sent.pkt.mesh().internal_par1[mesh_protocol::platform::INTERNAL_PAR_RETRANSMIT_COUNT];
+    let ack = sent.pkt.mesh().internal_par1[mesh_protocol::platform::INTERNAL_PAR_SEND_ACK];
     (dst, retransmit, ack, sent.pkt.att_cmd().value.val)
 }
 

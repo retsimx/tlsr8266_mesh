@@ -8,6 +8,10 @@ The UART updater implements a firmware update protocol over a serial connection.
 - Connected directly to your computer via UART
 - Connected indirectly through the mesh network via a UART-connected device
 
+The firmware has no UART OTA transport. The updater sends the over-mesh OTA
+commands through the UART `0x02` bridge, so every update — including one to the
+directly attached device — travels as a mesh OTA addressed to a node.
+
 The update process consists of the following phases:
 1. UART Communication Initialization
 2. Firmware Version Verification

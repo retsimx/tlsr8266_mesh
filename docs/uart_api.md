@@ -87,6 +87,11 @@ when that channel is full.
 
 OTA update commands are transported inside `LIGHT_CTRL` (`0x02`) packets. The sub-command code is embedded in the payload along with the target mesh node address.
 
+There is no UART OTA transport: these are the over-mesh OTA commands
+relayed through the platform's mesh-OTA adapter and the `0x02` bridge.
+`utilities/meshutils/flash_fw_uart.py` drives exactly this path, which is why a
+distant node is reachable over the mesh from a serial host.
+
 | Code | Name | Direction | Description |
 |------|------|-----------|-------------|
 | `0x24` | `OTA_START` | Host → Device | Initiates an OTA update on the target node |

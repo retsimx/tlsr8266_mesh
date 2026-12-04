@@ -178,6 +178,7 @@ pub(crate) fn reset_identity_for_test() {
 
 /// Seed the SPP command value so a host test can prove consume-on-read.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn set_spp_command_for_test(bytes: &[u8]) {
     let mut buf = SPP_COMMAND_BUF.lock();
     let len = bytes.len().min(buf.len());

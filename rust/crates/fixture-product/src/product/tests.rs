@@ -5,9 +5,7 @@ use super::*;
 use std::sync::Mutex;
 use tlsr8266_platform::gatt::{GattReadKind, GattWriteKind, PlatformGatt, PRODUCT_FIRST_HANDLE};
 use tlsr8266_platform::mesh::node;
-use tlsr8266_platform::mesh::observations;
-use tlsr8266_platform::mesh::response::poll_status_notification;
-use tlsr8266_radio::RadioCoexistence;
+use tlsr8266_platform::test_support;
 
 /// The switch state, the report latch and the CCCD are process-wide statics,
 /// so the tests that move them serialize on this lock instead of depending on
@@ -22,28 +20,28 @@ fn reset_for_test() {
     CCCD_LO.store(0, Ordering::Relaxed);
     CCCD_HI.store(0, Ordering::Relaxed);
     node::reset_for_test();
-    observations::reset_for_test();
+    test_support::reset_observations_for_test();
     tlsr8266_platform::uart::reset_for_test();
     // The outbound ports own process-wide state too: the mesh queues and their
     // drop counters, the radio and BLE link flags, and the GATT notification
     // mailbox. The platform exposes no separate mailbox reset; the link-reset
-    // hook is what drops a queued notification in production.
-    tlsr8266_platform::mesh::queues::reset_for_test();
+    // hook `set_connected_for_test` runs is what drops a queued notification in
+    // production.
+    test_support::reset_mesh_queues_for_test();
     tlsr8266_platform::reset_radio_state_for_test();
-    tlsr8266_radio::set_ble_connected(false);
-    tlsr8266_platform::coex::PlatformRadio::<FixtureProduct>::on_connection_reset();
+    test_support::set_connected_for_test::<FixtureProduct>(false);
 }
 
 /// The status pair the node table holds for this device (index 0): what the
 /// platform advertises, reports over BLE and forwards to the UART host.
 fn published_status() -> [u8; 2] {
-    node::MESH_NODE_ST.lock()[0].val.par
+    node::local_par_for_test()
 }
 
 /// Count the node-status frames the report path queued, draining the queue.
 fn node_status_frames() -> usize {
     let mut frames = 0;
-    while let Ok(frame) = tlsr8266_platform::uart::queues::TX_CHANNEL.try_receive() {
+    while let Some(frame) = tlsr8266_platform::uart::queues::try_receive_for_test() {
         if frame.data[2] == mesh_protocol::uart::UartMsg::NodeStatus as u8 {
             frames += 1;
         }
@@ -57,7 +55,7 @@ fn node_status_frames() -> usize {
 /// that needs them uses [`node_status_frames`] instead.
 fn uart_state_reports() -> Vec<u8> {
     let mut reports = Vec::new();
-    while let Ok(frame) = tlsr8266_platform::uart::queues::TX_CHANNEL.try_receive() {
+    while let Some(frame) = tlsr8266_platform::uart::queues::try_receive_for_test() {
         if frame.data[2] == OP_STATE_REPORT {
             reports.push(frame.data[3]);
         }
@@ -67,9 +65,14 @@ fn uart_state_reports() -> Vec<u8> {
 
 /// The one queued mesh state report: op without the `0xc0` marker, and dst.
 fn queued_mesh_report() -> (u8, u16) {
-    let queue = tlsr8266_platform::mesh::queues::MESH_TX_QUEUE.lock();
-    assert_eq!(queue.len(), 1, "exactly one mesh frame");
-    let packet = queue[0].pkt;
+    assert_eq!(
+        test_support::mesh_tx_len_for_test(),
+        1,
+        "exactly one mesh frame"
+    );
+    let packet = test_support::try_receive_mesh_tx_for_test()
+        .expect("the queued mesh frame")
+        .pkt;
     let value = packet.ll_app().value;
     let dst = value.dst;
     (value.op & 0x3f, dst)
@@ -81,7 +84,7 @@ fn queued_mesh_report() -> (u8, u16) {
 /// same drain may return are filtered out.
 fn state_notifications() -> Vec<u8> {
     let mut values = Vec::new();
-    while let Some(tx) = poll_status_notification::<FixtureProduct>() {
+    while let Some(tx) = test_support::poll_status_notification_for_test::<FixtureProduct>() {
         let packet = tx.packet;
         if packet.att_cmd().handle == 31 {
             values.push(packet.att_val().value[0]);
@@ -198,7 +201,7 @@ fn toggle_publishes_status_to_the_node_table() {
 fn two_toggles_before_one_report_coalesce_into_the_latest_state() {
     let _guard = TEST_LOCK.lock();
     reset_for_test();
-    observations::set_enabled(true);
+    test_support::set_observations_enabled_for_test(true);
     // Start on while the advertised record is still at its power-on value,
     // so "the latest state" differs from what is published.
     SWITCH_ON.store(true, Ordering::Relaxed);
@@ -221,7 +224,7 @@ fn announce_sends_the_outbound_frames_without_writing_the_node_record() {
     let _guard = TEST_LOCK.lock();
     reset_for_test();
     // Enabled so a stray node-record write would show up as a NodeStatus frame.
-    observations::set_enabled(true);
+    test_support::set_observations_enabled_for_test(true);
 
     announce(1);
 
@@ -232,7 +235,7 @@ fn announce_sends_the_outbound_frames_without_writing_the_node_record() {
     );
     let mut state_reports = Vec::new();
     let mut node_status_frames = 0;
-    while let Ok(frame) = tlsr8266_platform::uart::queues::TX_CHANNEL.try_receive() {
+    while let Some(frame) = tlsr8266_platform::uart::queues::try_receive_for_test() {
         if frame.data[2] == mesh_protocol::uart::UartMsg::NodeStatus as u8 {
             node_status_frames += 1;
         } else if frame.data[2] == OP_STATE_REPORT {
@@ -251,7 +254,7 @@ fn announce_sends_the_outbound_frames_without_writing_the_node_record() {
 fn report_if_due_publishes_nothing_when_nothing_latched() {
     let _guard = TEST_LOCK.lock();
     reset_for_test();
-    observations::set_enabled(true);
+    test_support::set_observations_enabled_for_test(true);
 
     report_if_due();
 
@@ -477,7 +480,7 @@ fn gatt_cccd_write_is_stored_and_read_back() {
 fn gatt_write_queues_nothing_until_the_report_runs() {
     let _guard = TEST_LOCK.lock();
     reset_for_test();
-    tlsr8266_radio::set_ble_connected(true);
+    test_support::set_connected_for_test::<FixtureProduct>(true);
     assert_eq!(
         gatt_write(FixtureAttr::StateCccd, 32, &[0x01, 0x00]),
         GattWriteOutcome::Accepted
@@ -494,17 +497,17 @@ fn gatt_write_queues_nothing_until_the_report_runs() {
         "the write latches the report"
     );
     assert_eq!(
-        tlsr8266_platform::uart::queues::TX_CHANNEL.len(),
+        tlsr8266_platform::uart::queues::tx_len_for_test(),
         0,
         "the write queues no UART frame"
     );
     assert_eq!(
-        tlsr8266_platform::mesh::queues::tx_len_for_test(),
+        test_support::mesh_tx_len_for_test(),
         0,
         "the write queues no mesh frame"
     );
     assert!(
-        poll_status_notification::<FixtureProduct>().is_none(),
+        test_support::poll_status_notification_for_test::<FixtureProduct>().is_none(),
         "the write queues no notification"
     );
 }
@@ -514,7 +517,7 @@ fn gatt_write_queues_nothing_until_the_report_runs() {
 fn report_queues_one_frame_per_port() {
     let _guard = TEST_LOCK.lock();
     reset_for_test();
-    tlsr8266_radio::set_ble_connected(true);
+    test_support::set_connected_for_test::<FixtureProduct>(true);
     assert_eq!(
         gatt_write(FixtureAttr::StateCccd, 32, &[0x01, 0x00]),
         GattWriteOutcome::Accepted
@@ -546,7 +549,7 @@ fn report_queues_one_frame_per_port() {
 fn report_skips_the_notification_when_the_cccd_is_disabled() {
     let _guard = TEST_LOCK.lock();
     reset_for_test();
-    tlsr8266_radio::set_ble_connected(true);
+    test_support::set_connected_for_test::<FixtureProduct>(true);
     assert_eq!(
         gatt_write(FixtureAttr::State, 31, &[1]),
         GattWriteOutcome::Accepted
@@ -577,7 +580,7 @@ fn report_skips_the_notification_when_the_cccd_is_disabled() {
 fn report_ignores_a_full_mailbox() {
     let _guard = TEST_LOCK.lock();
     reset_for_test();
-    tlsr8266_radio::set_ble_connected(true);
+    test_support::set_connected_for_test::<FixtureProduct>(true);
     assert_eq!(
         gatt_write(FixtureAttr::StateCccd, 32, &[0x01, 0x00]),
         GattWriteOutcome::Accepted

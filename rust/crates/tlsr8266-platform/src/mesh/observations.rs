@@ -160,6 +160,7 @@ pub fn observe_frame(pkt: &Packet) {
 
 /// Restore this module's statics to their power-on values.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn reset_for_test() {
     set_enabled(false);
     set_host_started(false);

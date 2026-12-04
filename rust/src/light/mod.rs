@@ -285,13 +285,14 @@ mod tests {
     use mesh_protocol::uart::UartMsg;
     use tlsr8266_hal::mcu::clock::fake_clock;
     use tlsr8266_pac::fake_mmio::FakeMmio;
-    use tlsr8266_platform::mesh::{node, observations};
-    use tlsr8266_platform::uart::queues::TX_CHANNEL;
+    use tlsr8266_platform::mesh::node;
+    use tlsr8266_platform::test_support::set_observations_enabled_for_test;
+    use tlsr8266_platform::uart::queues::{try_receive_for_test, tx_len_for_test};
     use transitions::light_onoff_hw;
 
     /// Drop every queued UART frame, so a later count starts from zero.
     fn drain_tx() {
-        while TX_CHANNEL.try_receive().is_ok() {}
+        while try_receive_for_test().is_some() {}
     }
 
     // --- device_status_update ---
@@ -339,10 +340,8 @@ mod tests {
 
         device_status_update();
 
-        let (par, miss) = {
-            let table = tlsr8266_platform::mesh::node::MESH_NODE_ST.lock();
-            (table[0].val.par, table[0].miss)
-        };
+        let par = node::local_par_for_test();
+        let miss = node::local_miss_for_test();
         assert_eq!(par, [1, 0xff], "the lit lamp publishes [on, 0xff]");
         assert_eq!(miss, 1, "the local node starts a fresh miss count");
         assert_eq!(
@@ -723,8 +722,8 @@ mod tests {
         // Start from a lit lamp; the reset below clears the recorder and table.
         light_onoff_hw(true);
         status_probe::reset();
-        observations::set_enabled(true);
-        node::MESH_NODE_ST.lock()[0].val.dev_adr = 0x21;
+        set_observations_enabled_for_test(true);
+        node::set_local_dev_adr_for_test(0x21);
         drain_tx();
 
         let params = [
@@ -740,14 +739,10 @@ mod tests {
         assert!(is_light_off(), "level 0 turns the lamp off");
         assert_eq!(status_probe::calls(), 1, "the off change is published once");
         assert_eq!(status_probe::last(), Some([0, 0xff]));
-        assert_eq!(
-            node::MESH_NODE_ST.lock()[0].val.par[0],
-            0,
-            "self advertises off"
-        );
+        assert_eq!(node::local_par_for_test()[0], 0, "self advertises off");
 
-        assert_eq!(TX_CHANNEL.len(), 1, "one self observation");
-        let msg = TX_CHANNEL.try_receive().expect("self observation");
+        assert_eq!(tx_len_for_test(), 1, "one self observation");
+        let msg = try_receive_for_test().expect("self observation");
         assert_eq!(msg.data[2], u8::from(UartMsg::NodeStatus));
         assert_eq!(&msg.data[3..6], &[0x21, 1, 0], "self is online and off");
         assert_eq!(msg.data[6], 0, "exactly one observation entry");
@@ -760,7 +755,7 @@ mod tests {
         reset_for_test();
         fake_clock::set_ticks(1000);
         status_probe::reset();
-        observations::set_enabled(true);
+        set_observations_enabled_for_test(true);
         assert!(is_light_off(), "the default core starts off");
         drain_tx();
 
@@ -776,7 +771,7 @@ mod tests {
 
         assert!(is_light_off(), "a dark lamp stays dark");
         assert_eq!(status_probe::calls(), 0, "no state change, no publish");
-        assert_eq!(TX_CHANNEL.len(), 0, "no UART observation");
+        assert_eq!(tx_len_for_test(), 0, "no UART observation");
     }
 
     #[test]

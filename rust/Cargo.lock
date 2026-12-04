@@ -284,7 +284,6 @@ dependencies = [
  "mesh-protocol",
  "tlsr8266-hal",
  "tlsr8266-platform",
- "tlsr8266-radio",
 ]
 
 [[package]]

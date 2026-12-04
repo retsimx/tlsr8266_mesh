@@ -4,8 +4,8 @@
 //! mesh from inside the platform, so the two helpers every sender shares live
 //! here: the frame builder stamps the vendor id the radio was configured with,
 //! and the queue step delegates to the platform queue's one delivery rule.
-//! Mesh routing, relay and status stay in [`crate::mesh::queues`] and
-//! [`crate::mesh::router`].
+//! Mesh routing, relay and status stay in `crate::mesh::queues` and
+//! `crate::mesh::router`.
 
 use mesh_protocol::packet_types::Packet;
 use tlsr8266_hal::mcu::clock::clock_time;

@@ -23,14 +23,14 @@ use embassy_time::{Duration, Timer};
 
 use crate::ble::connection::{BLE_PERIPHERAL_LINK_STATE, SLAVE_CONNECTED_TICK};
 use crate::ble::flash_config::SYS_CHN_LISTEN;
-use crate::coex::{FrameIngressTag, RadioCoexistence, RadioFrame};
+use crate::coex::RadioCoexistence;
 use crate::irq::mesh::MESH_LISTEN_INTERVAL_US;
 use crate::rf::tables::{TBL_AGC, TBL_RF_INI, TBL_RF_POWER};
 use crate::types::{LightRxBuff, RfOperationState, LIGHT_RX_BUFF_COUNT};
 use mesh_protocol::const_assert;
 use mesh_protocol::packet_types::{
-    AdvPrivate, Packet, PacketAttErrRsp, PacketAttRawValue, PacketCtrlUnknown, PacketL2capHead,
-    PacketLlInit, RfPacketAdvIndModuleT,
+    AdvPrivate, Packet, PacketAttErrRsp, PacketCtrlUnknown, PacketL2capHead, PacketLlInit,
+    RfPacketAdvIndModuleT,
 };
 use tlsr8266_hal::common::sync::{CriticalSectionMutex, SimplifyLS};
 use tlsr8266_hal::drivers::flash::flash_read_page;
@@ -57,7 +57,7 @@ const RF_TRX_OFF: u8 = 0x45;
 
 /// Current RF operation state indicating which mode is active.
 /// Tracks whether the device is in advertising, connected, receiving, mesh listening, or idle state.
-pub static CURRENT_RF_STATE: CriticalSectionMutex<RfOperationState> =
+pub(crate) static CURRENT_RF_STATE: CriticalSectionMutex<RfOperationState> =
     CriticalSectionMutex::new(RfOperationState::Idle);
 
 /// BLE advertising data payload.
@@ -68,7 +68,7 @@ pub(crate) static ADV_DATA: CriticalSectionMutex<[u8; ADV_DATA_INIT.len()]> =
 /// Advertising packet structure used for BLE advertisements.
 /// Pre-configured packet with advertising data, device address, and payload.
 /// Transmitted during advertising intervals to announce device presence.
-pub static PKT_ADV: CriticalSectionMutex<Packet> = CriticalSectionMutex::new(Packet {
+pub(crate) static PKT_ADV: CriticalSectionMutex<Packet> = CriticalSectionMutex::new(Packet {
     adv_ind_module: RfPacketAdvIndModuleT {
         dma_len: 0x27,
         _type: 0,
@@ -77,6 +77,17 @@ pub static PKT_ADV: CriticalSectionMutex<Packet> = CriticalSectionMutex::new(Pac
         data: [0; 31],
     },
 });
+
+/// Host-only access to the advertisement packet the radio transmits.
+///
+/// The static is `pub(crate)`: the radio builds and transmits it. This accessor
+/// exists only so the host tests of the crates above can assert the bytes built
+/// from the installed identity; the target image carries no such surface.
+#[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+pub fn pkt_adv_for_test() -> &'static CriticalSectionMutex<Packet> {
+    &PKT_ADV
+}
 
 /// BLE connection initialization packet template.
 /// Contains connection parameters, access address, channel map, and timing information.
@@ -170,7 +181,7 @@ pub(crate) static PKT_ERR_RSP: Packet = Packet {
 
 /// Write pointer for the light receive buffer circular queue.
 /// Points to the next available slot for storing incoming light control packets.
-pub static LIGHT_RX_BUFFER_WRITE_POINTER: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static LIGHT_RX_BUFFER_WRITE_POINTER: AtomicUsize = AtomicUsize::new(0);
 
 /// RF transmit power base setting controlling signal strength.
 /// Hardware register value determining the baseline transmission power level.
@@ -182,7 +193,7 @@ static RF_TP_GAIN: AtomicU32 = AtomicU32::new(0xC);
 
 /// BLE scan response interval timing control.
 /// Determines the delay between receiving scan requests and sending responses.
-pub static BLE_SCAN_RESPONSE_INTERVAL_US: AtomicU32 = AtomicU32::new(0x92);
+pub(crate) static BLE_SCAN_RESPONSE_INTERVAL_US: AtomicU32 = AtomicU32::new(0x92);
 
 /// Flag indicating UUID configuration has been set.
 /// Tracks whether device UUID has been properly configured.
@@ -209,7 +220,7 @@ pub(crate) static BLE_ADVERTISING_ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Flag enabling BLE peripheral advertising functionality.
 /// Controls whether the peripheral device can advertise for BLE connections.
-pub static BLE_PERIPHERAL_ADVERTISING_ENABLED: AtomicBool = AtomicBool::new(false);
+pub(crate) static BLE_PERIPHERAL_ADVERTISING_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /**
  * Select the RF initialization table for the crystal detected at boot
@@ -455,65 +466,6 @@ pub fn rf_clear_rx_irq() {
     write_reg_rf_irq_status(FLD_RF_IRQ_MASK::IRQ_RX.bits())
 }
 
-/// True only for a paired-link handle-21 ATT Write Request or Write Command.
-///
-/// This is deliberately a shallow shape check: the packet is not decrypted and
-/// no mesh, product, administration, status or flash work belongs here.
-#[inline]
-pub fn is_gatt_spp_write_packet(data: &Packet) -> bool {
-    if data.head().chan_id != 4 {
-        return false;
-    }
-
-    let write = data.att_write();
-    matches!(write.opcode, 0x12 | 0x52) && write.handle == 21 && write.handle1 == 0
-}
-
-/// GATT/IRQ callback seam for handle-21 SPP ingress.
-///
-/// The callback validates the paired link and the ATT write shape, then hands
-/// the frame to the platform's single mesh ingress. The platform owns
-/// decryption, dedup and routing and counts a full-queue drop itself, so a
-/// full queue is deliberately ignored here.
-pub fn rf_link_slave_data_write<C: RadioCoexistence>(data: &Packet) {
-    if !C::session_authenticated() || !is_gatt_spp_write_packet(data) {
-        return;
-    }
-
-    let _ = C::submit_aux_frame(RadioFrame {
-        tag: FrameIngressTag::GattBridge,
-        rf_validated: false,
-        packet: *data,
-    });
-}
-
-/// Direct slice adapter for handle-21 GATT writes.
-pub fn rf_link_slave_data_write_payload<C: RadioCoexistence>(
-    kind: u8,
-    l2cap_len: u16,
-    payload: &[u8],
-) {
-    let mut value = [0u8; 30];
-    let copy_len = payload.len().min(value.len());
-    value[..copy_len].copy_from_slice(&payload[..copy_len]);
-    let packet = Packet {
-        att_val: PacketAttRawValue {
-            head: PacketL2capHead {
-                dma_len: (l2cap_len as u32).saturating_add(6),
-                _type: 0,
-                rf_len: (l2cap_len as u8).saturating_add(4),
-                l2cap_len,
-                chan_id: 4,
-            },
-            opcode: kind,
-            handle: 21,
-            handle1: 0,
-            value,
-        },
-    };
-    rf_link_slave_data_write::<C>(&packet);
-}
-
 /**
  * Configure advertisement packet data for BLE slave device
  *
@@ -574,13 +526,13 @@ pub fn rf_link_slave_init<C: RadioCoexistence>(interval: u32) {
     // Set RF hardware configuration
     write_reg_rf_tx_wail_settle_time_lo(0x68);
 
-    // The platform owns identity: MAC, device address and advertisement
-    // payloads arrive as one snapshot. The radio never reads or writes the
+    // The platform owns identity: the MAC and the advertisement payloads are
+    // published through their own hooks. The radio never reads or writes the
     // address flash log.
-    let identity = C::link_identity();
+    let mac = C::link_mac();
 
     // Set the MAC address in the advertisement packet
-    PKT_ADV.lock().adv_ind_module_mut().adv_a = identity.mac;
+    PKT_ADV.lock().adv_ind_module_mut().adv_a = mac;
 
     // Configure the advertisement data
     rf_link_slave_set_adv(&ADV_DATA.lock().clone());
@@ -919,17 +871,14 @@ pub fn rf_set_ble_access_code_adv() {
 #[coverage(off)]
 mod tests {
     use super::*;
-    use crate::coex::{STUB_ACCESS_CODE, STUB_LOGGED_IN};
+    use crate::coex::STUB_ACCESS_CODE;
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../tests/fixtures/rust_parser.rs"
     ));
 
-    use crate::ble::connection::SLAVE_LINK_INTERVAL;
     use crate::rf::tables::{TBL_AGC, TBL_RF_INI};
-    use mesh_protocol::packet_types::{
-        AdvRspPrivate, PacketAttWrite, PacketL2capHead, RfPacketAdvIndModuleT,
-    };
+    use mesh_protocol::packet_types::{AdvRspPrivate, RfPacketAdvIndModuleT};
     use tlsr8266_hal::common::sync::SimplifyLS;
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
     use tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog;
@@ -955,41 +904,6 @@ mod tests {
     /// Deliberately not the shipped MAC sector: the radio must read whatever the
     /// caller supplies, never a baked-in address.
     const TEST_RF_CAL_SECTOR: u32 = 0x7C000;
-
-    /// Sequence number the packets under test carry, so they are not duplicates.
-    const NEW_SNO: [u8; 3] = [1, 2, 3];
-
-    /// Builds a handle-21 ATT-write frame for the SPP ingress shape check.
-    fn decoded_packet(opcode: u8, params: &[u8]) -> Packet {
-        let mut packet = Packet {
-            att_write: PacketAttWrite {
-                head: PacketL2capHead {
-                    rf_len: 0x11,
-                    l2cap_len: (10 + 3 + params.len()) as u16,
-                    chan_id: 4,
-                    ..Default::default()
-                },
-                opcode: 0x12,
-                handle: 21,
-                handle1: 0,
-                ..Default::default()
-            },
-        };
-        packet.att_write_mut().value.val[0] = 0x80 | 0x40 | (opcode & 0x3f);
-        packet.att_write_mut().value.val[1] = 0x02;
-        packet.att_write_mut().value.val[2] = 0x03;
-        packet.att_write_mut().value.val[3..3 + params.len()].copy_from_slice(params);
-        packet.att_write_mut().value.sno = NEW_SNO;
-        packet
-    }
-
-    /// Reset the ingress double and the radio globals the SPP path touches.
-    fn reset_packet_state() {
-        reset_host_fakes();
-        crate::facade::reset_radio_state_for_test();
-        SLAVE_LINK_INTERVAL.set(1000 * CLOCK_SYS_CLOCK_1US);
-        write_reg_system_tick(0xaabbccdd);
-    }
 
     /// A value the analog bank never legitimately holds in these tests, seeded
     /// before a write so the assertion proves the write happened.
@@ -1937,110 +1851,6 @@ mod tests {
                 "DMA2 must point at the selected RX buffer element"
             );
         });
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_pair_login_false() {
-        // Arrange: pairing is absent, so even a valid handle-21 frame stays inert.
-        reset_packet_state();
-        let packet = decoded_packet(0x01, &[0x10, 0x11, 0x12, 0x13]);
-
-        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_eq!(
-            crate::coex::TestRadioCoexistence::submitted_count(),
-            0,
-            "an unpaired link must not reach the platform ingress"
-        );
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_rejects_invalid_spp_shape() {
-        reset_packet_state();
-        STUB_LOGGED_IN.set(true);
-
-        let mut wrong_handle = decoded_packet(0x01, &[0x10, 0x11]);
-        wrong_handle.att_write_mut().handle = 22;
-        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&wrong_handle);
-
-        let mut wrong_opcode = decoded_packet(0x01, &[0x10, 0x11]);
-        wrong_opcode.att_write_mut().opcode = 0x10;
-        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&wrong_opcode);
-
-        let mut wrong_channel = decoded_packet(0x01, &[0x10, 0x11]);
-        wrong_channel.att_write_mut().head.chan_id = 0xff03;
-        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&wrong_channel);
-
-        assert_eq!(
-            crate::coex::TestRadioCoexistence::submitted_count(),
-            0,
-            "a malformed SPP write must not reach the platform ingress"
-        );
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_payload_builds_the_handle_21_frame() {
-        // The platform's SPP binding hands the ATT payload to this slice
-        // adapter, not to a pre-built `Packet`. The adapter must reconstruct the
-        // exact handle-21 frame and submit it as an unvalidated GATT bridge frame.
-        reset_packet_state();
-        STUB_LOGGED_IN.set(true);
-
-        let payload = [
-            0x01, 0x02, 0x03, // header id
-            0xaa, 0xbb, // MIC placeholder
-            0x00, 0x00, // direct-to-device destination
-            0xe0, // set mesh address command
-            0x11, 0x02, // Telink vendor ID
-            0x1f, 0x00, // requested mesh address 31
-            0, 0, 0, 0, 0, 0, 0, 0,
-        ];
-
-        rf_link_slave_data_write_payload::<crate::coex::TestRadioCoexistence>(0x52, 23, &payload);
-
-        let submitted = crate::coex::TestRadioCoexistence::last_submitted()
-            .expect("an authenticated handle-21 write must enter the platform ingress");
-        assert!(matches!(
-            submitted.tag,
-            crate::coex::FrameIngressTag::GattBridge
-        ));
-        assert!(
-            !submitted.rf_validated,
-            "a GATT bridge frame is not RF validated"
-        );
-
-        let queued = submitted.packet;
-        let rf_len = queued.head().rf_len;
-        let dma_len = queued.head().dma_len;
-        let l2cap_len = queued.head().l2cap_len;
-        let opcode = queued.att_write().opcode;
-        let handle = queued.att_write().handle;
-        let dst = queued.att_write().value.dst;
-        let val0 = queued.att_write().value.val[0];
-        let val3 = queued.att_write().value.val[3];
-        let val4 = queued.att_write().value.val[4];
-        assert_eq!(rf_len, 27, "adapter must provide RF packet length");
-        assert_eq!(dma_len, 29, "adapter must provide the DMA length");
-        assert_eq!(l2cap_len, 23, "adapter must preserve ATT L2CAP length");
-        assert_eq!(opcode, 0x52, "adapter must preserve the write opcode");
-        assert_eq!(handle, 21);
-        assert_eq!(dst, [0, 0]);
-        assert_eq!(val0 & 0x3f, 0x20);
-        assert_eq!(val3, 31);
-        assert_eq!(val4, 0);
-    }
-
-    #[test]
-    fn test_rf_link_slave_data_write_full_queue_drops_without_side_effects() {
-        reset_packet_state();
-        STUB_LOGGED_IN.set(true);
-        crate::coex::TestRadioCoexistence::set_submit_full_for_test(true);
-        let packet = decoded_packet(0x01, &[0x10, 0x11, 0x12, 0x13]);
-
-        // The platform counts the drop; the radio ignores QueueFull.
-        rf_link_slave_data_write::<crate::coex::TestRadioCoexistence>(&packet);
-
-        assert_eq!(crate::coex::TestRadioCoexistence::submitted_count(), 0);
     }
 
     #[test]

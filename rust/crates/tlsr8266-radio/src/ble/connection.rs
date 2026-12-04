@@ -1,7 +1,7 @@
 //! # BLE Connection Management
 //!
 //! This module handles the BLE peripheral connection lifecycle, timing synchronization,
-//! and adaptive parameter management for the TLSR8266 mesh lighting system.
+//! and adaptive parameter management for the TLSR8266 BLE mesh radio.
 //!
 //! ## Connection Management Architecture
 //!
@@ -70,7 +70,7 @@ pub(crate) static LIGHT_CONN_SN_MASTER: AtomicU16 = AtomicU16::new(0);
 
 /// Timestamp when the slave connection was established.
 /// Used for calculating connection duration and timeout detection.
-pub static SLAVE_CONNECTED_TICK: AtomicU32 = AtomicU32::new(0);
+pub(crate) static SLAVE_CONNECTED_TICK: AtomicU32 = AtomicU32::new(0);
 
 /// Flag indicating whether a BLE slave connection is currently active.
 /// Set to true when connected to a central device, false when disconnected.
@@ -90,7 +90,7 @@ pub(crate) static SLAVE_WINDOW_SIZE_UPDATE: AtomicU32 = AtomicU32::new(0);
 
 /// Scheduled timestamp for the next connection event.
 /// Used for precise timing of BLE connection intervals.
-pub static SLAVE_NEXT_CONNECT_TICK: AtomicU32 = AtomicU32::new(0);
+pub(crate) static SLAVE_NEXT_CONNECT_TICK: AtomicU32 = AtomicU32::new(0);
 
 /// Flag indicating successful completion of connection parameter update.
 /// Set when BLE connection parameters have been successfully negotiated.
@@ -106,7 +106,7 @@ pub(crate) static GATT_SERVICE_DISCOVERY_TIMEOUT_TIMESTAMP: AtomicU32 = AtomicU3
 
 /// BLE peripheral connection timeout value in microseconds.
 /// Maximum time to wait before considering the connection lost.
-pub static BLE_PERIPHERAL_CONNECTION_TIMEOUT_US: AtomicU32 = AtomicU32::new(0);
+pub(crate) static BLE_PERIPHERAL_CONNECTION_TIMEOUT_US: AtomicU32 = AtomicU32::new(0);
 
 /// Timestamp for BLE peripheral timing update procedures.
 /// Tracks when connection parameter updates were initiated.
@@ -330,7 +330,7 @@ pub fn rf_link_slave_connect<C: RadioCoexistence>(packet: &Packet, time: u32) {
     CONN_UPDATE_CNT.set(0);
 
     // Pre-connection validation: check if connections are enabled and advertiser address matches our device.
-    let our_mac = C::link_identity().mac;
+    let our_mac = C::link_mac();
     // Compare full 6-byte MAC address (adv_a is set to full MAC in advertisements)
     let adv_matches = packet.ll_init().adv_a == our_mac;
 
@@ -380,10 +380,10 @@ pub fn rf_link_slave_connect<C: RadioCoexistence>(packet: &Packet, time: u32) {
                 BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(SLAVE_CONNECTED_TICK.get());
             }
 
-            // Calculate device status reporting frequency based on connection interval
-            // Formula: (interval * 5) / 4 - provides adaptive reporting rate. The
-            // platform owns that counter, so hand it the interval units.
-            C::on_connection_established(packet.ll_init().interval);
+            // Calculate device status reporting frequency based on connection
+            // interval. The platform owns that counter, so hand it the interval
+            // units. Nothing between here and `on_connection_init` reads the
+            // platform state that hook writes.
 
             // Convert BLE connection interval to system clock units
             // BLE interval is in 1.25ms units, system clock is in microseconds
@@ -437,8 +437,9 @@ pub fn rf_link_slave_connect<C: RadioCoexistence>(packet: &Packet, time: u32) {
             SLAVE_WINDOW_SIZE_UPDATE.set(0); // Reset window size update
 
             // Initialize pairing and security subsystem for the new connection.
-            // The platform also disables node reporting and clears its mask here.
-            C::on_connection_init();
+            // The platform also updates its reporting cadence, disables node
+            // reporting and clears its mask here.
+            C::on_connection_init(packet.ll_init().interval);
 
             // Transition RF state machine to receiving mode for BLE operation
             *CURRENT_RF_STATE.lock() = RfOperationState::Receiving;
@@ -1102,13 +1103,20 @@ mod tests {
         );
 
         // The bring-up must ask the security owner to initialise the new
-        // connection exactly once; the IV seeding itself is tested with it.
+        // connection exactly once, and hand it the negotiated interval. The IV
+        // seeding itself is tested with it.
         assert_eq!(
             crate::coex::TestRadioCoexistence::security_calls(
                 crate::coex::TestSecurityCall::ConnectionInit
             ),
             1,
-            "connect must run the connection-init security hook"
+            "connect must run the connection-init security hook once"
+        );
+        let interval = packet.ll_init().interval;
+        assert_eq!(
+            crate::coex::TestRadioCoexistence::connection_interval(),
+            interval as usize,
+            "the hook carries the negotiated interval units"
         );
 
         // Verify connection state was initialized

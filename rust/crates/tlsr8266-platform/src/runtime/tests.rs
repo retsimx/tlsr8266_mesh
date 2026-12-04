@@ -436,7 +436,7 @@ fn reset_platform_fixture() {
     // that `set_advertisement_manufacturer_data` expects, or a packet left by
     // an earlier test makes `advertising::publish` walk a bogus field list.
     {
-        let mut pkt = tlsr8266_radio::rf::drv_8266::PKT_ADV.lock();
+        let mut pkt = tlsr8266_radio::pkt_adv_for_test().lock();
         pkt.head_mut().dma_len = 8;
         pkt.head_mut().rf_len = 6;
         pkt.adv_ind_module_mut().data.fill(0);
@@ -754,7 +754,7 @@ fn main_loop_commits_a_due_repair() {
     crate::mesh::addressing::set_validation_pending(false);
     crate::mesh::security::set_current_access_code(0xABCDEF12);
     crate::mesh::addressing::set_device_address(0x0001);
-    crate::set_paired_login(true);
+    crate::mesh::security::set_paired_login(true);
     tlsr8266_radio::set_ble_connected(true);
 
     // The machine's interval, then the delayed-effect command armed at tick

@@ -290,7 +290,7 @@ mod tests {
         // Blank the process-wide advertisement packet so the assertion sees only
         // what `publish` writes.
         {
-            let mut pkt = tlsr8266_radio::rf::drv_8266::PKT_ADV.lock();
+            let mut pkt = tlsr8266_radio::pkt_adv_for_test().lock();
             pkt.head_mut().dma_len = 0;
             pkt.head_mut().rf_len = 0;
             pkt.adv_ind_module_mut().data.fill(0);
@@ -299,7 +299,7 @@ mod tests {
         publish();
 
         {
-            let pkt = tlsr8266_radio::rf::drv_8266::PKT_ADV.lock();
+            let pkt = tlsr8266_radio::pkt_adv_for_test().lock();
             let data = &pkt.adv_ind_module().data;
             assert_eq!(data[0], 9, "AD length: type byte plus 8 data bytes");
             assert_eq!(data[1], 0xFF, "manufacturer-specific data type");
@@ -311,7 +311,7 @@ mod tests {
         }
 
         // Leave the process-wide packet blank for the next test.
-        let mut pkt = tlsr8266_radio::rf::drv_8266::PKT_ADV.lock();
+        let mut pkt = tlsr8266_radio::pkt_adv_for_test().lock();
         pkt.head_mut().dma_len = 0;
         pkt.head_mut().rf_len = 0;
         pkt.adv_ind_module_mut().data.fill(0);

@@ -1,6 +1,6 @@
 //! The mesh node table: liveness, status advertisement and node reports.
 //!
-//! Every node this device knows about lives in [`MESH_NODE_ST`] with index 0
+//! Every node this device knows about lives in `MESH_NODE_ST` with index 0
 //! reserved for this device. A remote is *online* while its sweep counter
 //! (`miss`) is non-zero: each accepted observation resets it to 1 and [`sweep`]
 //! ages it once per `MESH_STATUS_SWEEP_MS` until the derived deadline passes and
@@ -19,8 +19,7 @@
 //! * A BLE node report copies the same 4-byte record and forces `sn` to 0 for an
 //!   offline node.
 //! * UART node observations are built by
-//!   [`observations::send_node_changes`](super::observations::send_node_changes)
-//!   in 13-entry batches.
+//!   `observations::send_node_changes` in 13-entry batches.
 
 use core::cmp::min;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
@@ -54,7 +53,7 @@ const EMPTY_NODE: MeshNodeStT = MeshNodeStT {
 };
 
 /// Mesh node status table. Index 0 is this device; remotes occupy `1..MESH_NODE_MAX`.
-pub static MESH_NODE_ST: CriticalSectionMutex<[MeshNodeStT; MESH_NODE_MAX_NUM]> =
+pub(crate) static MESH_NODE_ST: CriticalSectionMutex<[MeshNodeStT; MESH_NODE_MAX_NUM]> =
     CriticalSectionMutex::new([EMPTY_NODE; MESH_NODE_MAX_NUM]);
 
 /// Bit per table index: set means "changed, report it on the next opportunity".
@@ -62,10 +61,10 @@ pub(crate) static MESH_NODE_MASK: CriticalSectionMutex<[u32; MESH_NODE_MASK_LEN]
     CriticalSectionMutex::new([0; MESH_NODE_MASK_LEN]);
 
 /// Current table length: 1 when only this device is known.
-pub static MESH_NODE_MAX: AtomicU8 = AtomicU8::new(0);
+pub(crate) static MESH_NODE_MAX: AtomicU8 = AtomicU8::new(0);
 
 /// Whether node status changes are reported at all.
-pub static MESH_NODE_REPORT_ENABLE: AtomicBool = AtomicBool::new(false);
+pub(crate) static MESH_NODE_REPORT_ENABLE: AtomicBool = AtomicBool::new(false);
 
 /// Monotonic sequence number of this device's own status record; 0 is reserved.
 static DEVICE_NODE_SN: AtomicU8 = AtomicU8::new(1);
@@ -638,6 +637,7 @@ pub fn update_local_status(par: [u8; MESH_NODE_ST_PAR_LEN]) {
 /// Host tests only: the process-wide table outlives every test, so a node left
 /// behind by an earlier test must be cleared first.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn reset_for_test() {
     MESH_NODE_ST.lock().fill(EMPTY_NODE);
     MESH_NODE_MASK.lock().fill(0);
@@ -653,8 +653,40 @@ pub fn reset_for_test() {
 
 /// Snapshot the selective-report bitmask.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn report_mask_for_test() -> [u32; MESH_NODE_MASK_LEN] {
     *MESH_NODE_MASK.lock()
+}
+
+/// This device's advertised status parameters (table index 0).
+#[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+pub fn local_par_for_test() -> [u8; MESH_NODE_ST_PAR_LEN] {
+    MESH_NODE_ST.lock()[0].val.par
+}
+
+/// Overwrite this device's advertised status parameters (table index 0).
+#[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+pub fn set_local_par_for_test(par: [u8; MESH_NODE_ST_PAR_LEN]) {
+    MESH_NODE_ST.lock()[0].val.par = par;
+}
+
+/// This device's liveness counter (table index 0).
+#[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+pub fn local_miss_for_test() -> u8 {
+    MESH_NODE_ST.lock()[0].miss
+}
+
+/// Overwrite this device's mesh address (table index 0).
+///
+/// The table stores the one-byte wire address, so the setter takes it directly
+/// rather than truncating a wider value.
+#[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+pub fn set_local_dev_adr_for_test(dev_adr: u8) {
+    MESH_NODE_ST.lock()[0].val.dev_adr = dev_adr;
 }
 
 #[cfg(test)]

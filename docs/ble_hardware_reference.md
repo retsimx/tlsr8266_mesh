@@ -168,7 +168,9 @@ All addresses are offsets from `REG_BASE_ADDR = 0x800000`.
 | 22 | `GPIO_RISC1_EN` | GPIO RISC1 |
 | 23 | `GPIO_RISC2_EN` | GPIO RISC2 |
 
-**Default IRQ mask after `irq_init()`:** `TMR1_EN | ZB_RT_EN` = bits 1 + 13 = `0x2002`
+**Default IRQ mask after `irq_init()`:** `ZB_RT_EN` = bit 13 = `0x2000`. TMR1
+belongs to the product: the platform's boot mask leaves it clear, and a product
+that claims the timer unmasks it in its own hardware init.
 
 **Owner and product availability.** `tlsr8266_hal::mcu::irq_i::PRODUCT_IRQ_SOURCES`
 is exactly `TMR1_EN | GPIO_EN` (bits 1 + 18 = `0x0004_0002`); every other source is
@@ -510,10 +512,10 @@ assembler bootstrap that branches to it lives in the HAL's `rt` module
 (`rust/crates/tlsr8266-hal/src/rt/mod.rs`).
 
 1. **OTA recovery** — `runtime::boot` calls
-   `tlsr8266_platform::ota::handle_ota_update(ota::BOOT_CONFIG)` (the platform
-   boot entry, `#[link_section = ".ram_code"]`). `BOOT_CONFIG` is a platform
-   `const`, not a product input. Runs first, before any clock, task or interrupt
-   exists. If the `OtaReady` region
+   the platform's boot-time OTA handler with `ota::BOOT_CONFIG` (the handler is
+   platform-internal and `#[link_section = ".ram_code"]`). `BOOT_CONFIG` is a
+   platform `const`, not a product input. Runs first, before any clock, task or
+   interrupt exists. If the `OtaReady` region
    (`FLASH_MAP.region(RegionKind::OtaReady).start`, 0x3F000) reads
    `FLASH_OTA_READY_FLAG` (0xA5), it enables the peripheral clocks and system
    tick for the copy (`ota_enable_clocks_for_copy()`: `reg_rst1` = 0,
@@ -562,7 +564,9 @@ init (the boot order is normative — design 018 §5):
       1. Write `setting1` register (input enable, output enable inverted, initial output).
       2. Write `setting2` register (drive strength, GPIO/peripheral function select).
       3. Write analog registers 0x0A–0x14 for pull-up/pull-down configuration (2 bits per pin via `analog_write()`).
-   4. **IRQ init** — `irq_init()`: write `0x2002` (`TMR1_EN | ZB_RT_EN`) to `reg_irq_mask` (0x640).
+   4. **IRQ init** — `irq_init()`: write `0x2000` (`ZB_RT_EN`) to `reg_irq_mask`
+      (0x640). TMR1 stays masked: it is the product's to unmask. TMR0 is unmasked
+      in the next step.
    5. **TMR0 and USB pull-up** — `usb_dp_pullup_en(true)`,
       `irq_enable_tmr0()` and `tmr0_configure_and_enable(CLOCK_SYS_CLOCK_1S)`.
       TMR0 is the platform's time base (the embassy deadlines, the 64-bit clock
@@ -629,11 +633,13 @@ init (the boot order is normative — design 018 §5):
       5. Schedule the first system tick IRQ at `now + 100 ms`
          (`SLAVE_CONNECTED_TICK`), then write `0x68` to
          `reg_rf_tx_wail_settle_time_lo` (0xF04).
-      6. Take the platform's link-identity snapshot
-         (`RadioCoexistence::link_identity()`): MAC into `PKT_ADV.adv_a`,
-         advertisement data via `rf_link_slave_set_adv()`, credentials via
-         `reload_security()`, mesh access code via `rf_set_ble_access_code()`.
-         The radio never reads or writes the address flash log.
+      6. Take the platform's link snapshot (`RadioCoexistence::link_mac()`):
+         MAC into `PKT_ADV.adv_a`, primary advertisement data via
+         `rf_link_slave_set_adv()`, credentials via `reload_security()`, mesh
+         access code via `rf_set_ble_access_code()`. The RF IRQ answers a scan
+         request by fetching the scan-response wire struct directly through
+         `RadioCoexistence::scan_response()`; no buffer is serialised and
+         re-parsed. The radio never reads or writes the address flash log.
       7. Enable advertising: `BLE_PERIPHERAL_ADVERTISING_ENABLED = true`.
    7. **Factory-reset boot sequence** — `factory_reset::handle_boot_sequence::<P>()`.
       A boot that completes a five-cycle factory reset reboots inside `start`.
@@ -953,12 +959,16 @@ On disconnect, `reg_dma_tx_rptr` is reset to `0x10` (and `reg_dma_tx_wptr` synch
 
 ### 6.1 Interrupt Sources
 
-The init mask enables only two sources:
+The init mask enables only the RF real-time source:
 
 | Source | Mask Bit | Purpose |
 |--------|----------|---------|
-| Timer 1 | `TMR1_EN` (bit 1) | Light transition stepping |
 | ZB/BLE RT | `ZB_RT_EN` (bit 13) | RF packet TX/RX and state machine |
+
+Timer 1 is a product peripheral, not part of the boot mask: a product that claims
+it (`PeripheralClaim { id: PeripheralId::Tmr1 }`) unmasks it in its own hardware
+init. The lamp does, for transition stepping; the fixture claims the timer but
+never unmasks it.
 
 Additional sources enabled at runtime:
 
@@ -966,6 +976,7 @@ Additional sources enabled at runtime:
 |--------|----------|---------|
 | System Timer | `SYSTEM_TIMER` (bit 20) | BLE state machine tick (enabled during `blc_ll_init_basic_mcu`) |
 | Timer 0 | `TMR0_EN` (bit 0) | 64-bit clock overflow + OTA timeout |
+| Timer 1 | `TMR1_EN` (bit 1) | product-owned stepping, unmasked by the product (the lamp's transition engine) |
 
 The GPIO pin interrupt (`GPIO_EN`, bit 18) is the only other product-available
 source. The platform never unmasks it: a product that claims a pin arms that pin
@@ -1022,7 +1033,7 @@ LLVM fork).
 - `irq_handler` must be a plain C function with external linkage and the symbol name `irq_handler` (no name-mangling). Do **not** mark it with any ISR attribute — all register save/restore is performed by `__irq`.
 - The C function sees a normal calling environment on entry.
 - The function **must reside in RAM** (`.ram_code` section) because the flash instruction cache may be disabled during RF operations.
-- The startup code allocates a dedicated IRQ stack sized to the exact rounded worst case across the gated images: **0x700 bytes (1792 B)** (`IRQ_STK_SIZE`), and sets `r13` to the top-of-stack in IRQ mode (`mode = 0x12`). No stack setup is required in `irq_handler` itself. `make stack-check` fails if the measured IRQ maximum exceeds `IRQ_STK_SIZE`; `make stack-size-check` fails unless the constant equals `round_up(max IRQ max, 0x100)`.
+- The startup code allocates a dedicated IRQ stack sized to the exact rounded worst case across the gated images: **0x600 bytes (1536 B)** (`IRQ_STK_SIZE`), and sets `r13` to the top-of-stack in IRQ mode (`mode = 0x12`). No stack setup is required in `irq_handler` itself. `make stack-check` fails if the measured IRQ maximum exceeds `IRQ_STK_SIZE`; `make stack-size-check` fails unless the constant equals `round_up(max IRQ max, 0x100)`.
 - `irq_handler` is not hand-written: `tlsr8266_platform::entry!` emits it, with `#[no_mangle]` and `#[link_section = ".ram_code"]`, for the product type it is given (`rust/crates/tlsr8266-platform/src/entry.rs`).
 
 ### 6.4 IRQ Dispatch Flow (`irq_handler`)
@@ -1255,8 +1266,9 @@ the installed `FirmwareIdentity`, `addressing::mac_id()` and
 `addressing::device_address()`; no product or radio code composes these bytes.
 `advertising::publish()` installs the 8 manufacturer bytes, and `pair_update_key`
 republishes the name together with those same bytes, so a pairing name change
-cannot drop the identity payload. `PlatformRadio::link_identity` hands the radio
-both blocks.
+cannot drop the identity payload. `PlatformRadio::link_mac` and
+`PlatformRadio::scan_response` hand the radio the MAC and the scan-response
+struct.
 
 **Manufacturer data (`AdvPrivate`, 8 bytes, AD type 0xFF):**
 
@@ -1775,10 +1787,15 @@ deployed firmware. The notable platform bindings are:
 - `Platform(MeshStatus)` writes are gated by
   `PlatformRadio::<P>::session_authenticated()`; a short write sets the enable
   flag and a longer one applies the node mask.
-- `Platform(SppCommand)` writes go to the SPP bridge (`0x12`/`0x52`); an
-  ordinary Read consumes (zeros) the buffer, while Read By Type does not.
+- `Platform(SppCommand)` writes are the SPP bridge (`0x12`/`0x52`): the platform
+  builds the 48-byte `Packet` itself (handle 21, the ATT opcode and the payload
+  zero-padded into the 30-byte value), wraps it in
+  `RadioFrame { tag: GattBridge, packet }` and submits it to its own mesh ingress
+  queue under the same login gate. The radio is profile-agnostic and never sees
+  the SPP handle. An ordinary Read consumes (zeros) the buffer, while Read By
+  Type does not.
 - `Platform(Ota)` plain reads return 16 × `0xe0` and then call
-  `tlsr8266_platform::ota::gatt::on_read`; writes go to
+  the platform's OTA read handler; writes go to
   `ota::gatt::on_write::<P>`, which bounds-checks them and stages them for the
   shared OTA engine.
 - `Platform(Pair)` plain reads call `mesh::pairing::pair_read_arm` and return
@@ -1978,6 +1995,11 @@ When a mesh command is received (e.g. from a BLE client or another mesh node), i
 ### 15.1 Overview
 
 OTA firmware updates are delivered over the **OTA** GATT characteristic (UUID `0x1913`). Packets are written with `Write Command` (no response). The firmware is written to a staging area in flash, then verified and applied on reboot.
+
+That is the BLE transport. There is no UART OTA transport in the firmware:
+`utilities/meshutils/flash_fw_uart.py` performs the over-mesh OTA of §26 through
+the UART `0x02` bridge, addressed to a mesh node (including the locally attached
+one).
 
 ### 15.2 `OtaState` Enum
 
@@ -2210,7 +2232,7 @@ All connection timing is expressed in units of **1250 µs** (one BLE slot = 1250
 | Parameter | Value |
 |-----------|-------|
 | BLE OTA packet data size | 16 bytes |
-| UART OTA packet data size | 8 bytes |
+| Over-mesh OTA packet data size (also the size the UART `0x02` bridge carries) | 8 bytes |
 | UART baud rate | 115,200 |
 | UART ACK timeout | 200 ms |
 | Max UART retries per packet | 100 |
@@ -2776,6 +2798,10 @@ The OTA packets are injected into the mesh flood like any other command. Interme
 ### 26.2 Flash Write Target
 
 The target node writes received OTA data to `0x40000` (OTA staging area, 128 KB max) and validates the image before rebooting into the new firmware (see §17 for full flash layout).
+
+This is also the only OTA path a host reaches over a serial link: the UART `0x02`
+bridge relays these commands into the mesh, and `flash_fw_uart.py` sends them.
+There is no UART OTA transport and no separate UART OTA packet format.
 
 ---
 

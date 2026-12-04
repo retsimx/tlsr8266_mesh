@@ -16,12 +16,12 @@
 //! 4. Persist the message in the panic sector; the valid flag is written last.
 //! 5. Reboot.
 //!
-//! Step 5 goes through [`tlsr8266_hal::pm::mcu_sw_reboot`], which is exactly the
-//! body of `tlsr8266_hal::pm::light_sw_reboot` (mask interrupts, keep a pending
-//! panic sentinel, publish the retained state, fire the hardware reset).
-//! `light_sw_reboot` is a thin alias, and the platform crate may not spell a
-//! `light*` identifier (`sdk/check_layering.py`'s platform-purity rule), so the
-//! product-neutral entry point is the one named here.
+//! Step 5 goes through [`tlsr8266_hal::pm::mcu_sw_reboot`], the neutral reboot
+//! entry point (mask interrupts, keep a pending panic sentinel, publish the
+//! product's retained state, fire the hardware reset). It is the only `.text`
+//! reboot wrapper the HAL exposes, and the platform crate may not spell a
+//! product-specific identifier (`sdk/check_layering.py`'s platform-purity rule),
+//! so the neutral name is the one used here.
 //!
 //! One `critical_section::with` deliberately spans steps 2-4 — including the
 //! blocking UART send and the flash erase/write of the panic record. That is

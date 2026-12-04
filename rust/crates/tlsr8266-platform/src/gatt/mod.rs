@@ -15,13 +15,14 @@ mod validate;
 
 use core::marker::PhantomData;
 
-use mesh_protocol::packet_types::{Packet, PacketAttCmd, PacketAttValue, PacketL2capHead};
+use mesh_protocol::packet_types::{
+    Packet, PacketAttCmd, PacketAttRawValue, PacketAttValue, PacketL2capHead,
+};
 use tlsr8266_hal::common::sync::CriticalSectionMutex;
 
 use crate::api::{PlatformError, Product};
 use crate::coex::PlatformRadio;
 use legacy_telink::legacy_attrs;
-use tlsr8266_radio::rf::drv_8266::rf_link_slave_data_write_payload;
 use tlsr8266_radio::{
     AttError, CompiledAttr, GattBackend, GattReadOutcome, GattReadRequest, GattWriteOutcome,
     GattWriteRequest, ProfileView, RadioCoexistence,
@@ -29,6 +30,7 @@ use tlsr8266_radio::{
 
 pub use base::seed_identity;
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub use base::set_spp_command_for_test;
 
 pub use crate::api::ProductAttribute;
@@ -187,6 +189,47 @@ fn mesh_status_write<P: Product>(l2cap_len: u16, payload: &[u8]) {
     }
 }
 
+/// Build the handle-21 SPP bridge frame and submit it to the mesh ingress.
+///
+/// The wire layout is the deployed Telink SPP write: `chan_id 4`, the ATT write
+/// opcode (`0x12` request / `0x52` command), handle 21, and the payload
+/// zero-padded to the 30-byte value. Only an authenticated session may write;
+/// the queue counts a full-queue drop itself.
+fn submit_spp_write<P: Product>(request: GattWriteRequest<'_>) {
+    if !session_authenticated::<P>() {
+        return;
+    }
+
+    let l2cap_len = request.l2cap_len;
+    let mut value = [0u8; 30];
+    let copy_len = request.payload.len().min(value.len());
+    value[..copy_len].copy_from_slice(&request.payload[..copy_len]);
+
+    let packet = Packet {
+        att_val: PacketAttRawValue {
+            head: PacketL2capHead {
+                dma_len: (l2cap_len as u32).saturating_add(6),
+                _type: 0,
+                rf_len: (l2cap_len as u8).saturating_add(4),
+                l2cap_len,
+                chan_id: 4,
+            },
+            opcode: match request.kind {
+                GattWriteKind::Request => 0x12,
+                GattWriteKind::Command => 0x52,
+            },
+            handle: 21,
+            handle1: 0,
+            value,
+        },
+    };
+
+    let _ = crate::mesh::queues::submit_frame(tlsr8266_radio::RadioFrame {
+        tag: tlsr8266_radio::FrameIngressTag::GattBridge,
+        packet,
+    });
+}
+
 impl<P: Product> GattBackend for PlatformGatt<P> {
     type Binding = AttrBinding<P::GattId>;
 
@@ -275,14 +318,7 @@ impl<P: Product> GattBackend for PlatformGatt<P> {
                     GattWriteOutcome::Accepted
                 }
                 PlatformAttrId::SppCommand => {
-                    rf_link_slave_data_write_payload::<PlatformRadio<P>>(
-                        match request.kind {
-                            GattWriteKind::Request => 0x12,
-                            GattWriteKind::Command => 0x52,
-                        },
-                        request.l2cap_len,
-                        request.payload,
-                    );
+                    submit_spp_write::<P>(request);
                     GattWriteOutcome::Accepted
                 }
                 PlatformAttrId::Ota => {
@@ -362,7 +398,7 @@ static PENDING_NOTIFICATIONS: CriticalSectionMutex<
 ///   than skipped in favour of a later row for the same id.
 ///
 /// The value is copied into the two-entry mailbox and drained by the
-/// connection-event path in [`crate::mesh::response::poll_status_notification`].
+/// connection-event path in `crate::mesh::response::poll_status_notification`.
 ///
 /// # Context and cost
 ///

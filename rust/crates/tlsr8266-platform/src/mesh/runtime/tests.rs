@@ -259,7 +259,6 @@ fn rx_iteration_routes_a_submitted_frame() {
 
     let frame = RadioFrame {
         tag: FrameIngressTag::RfValidatedAux,
-        rf_validated: true,
         packet: command_frame(0x20, DEVICE, 0x30, [4, 5, 6]),
     };
     assert!(queues::submit_frame(frame));

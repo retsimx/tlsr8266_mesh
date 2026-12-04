@@ -1,6 +1,6 @@
 //! The UART peripheral, its interrupt body and the ACK/retry transport.
 //!
-//! Everything that touches the UART hardware lives here: the one [`UART_HW`]
+//! Everything that touches the UART hardware lives here: the one `UART_HW`
 //! guard over [`UartDriver`], the two latches the interrupt sets and task
 //! context awaits, the bounded receive channel and the counters the composition
 //! root polls.
@@ -18,7 +18,7 @@
 //!
 //! ## Key responsibilities
 //!
-//! - [`UART_HW`]: the one owner of the UART peripheral registers
+//! - `UART_HW`: the one owner of the UART peripheral registers
 //! - [`take_rx_and_ack_tx_irq`]: the interrupt body, which only moves DMA bytes
 //!   and bumps a counter — never validates, logs or touches the mesh
 //! - [`uart_send_async`] / [`send_sync_panic`]: the async and panic-path sinks
@@ -53,7 +53,7 @@ type CsRawMutex = embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 /// Every register access goes through this one guard. It is only ever held for
 /// a handful of register reads/writes — never across an `.await`, a blocking
 /// flash call or another `CriticalSectionMutex`.
-pub static UART_HW: CriticalSectionMutex<UartDriver> =
+pub(crate) static UART_HW: CriticalSectionMutex<UartDriver> =
     CriticalSectionMutex::new(UartDriver::default_const());
 
 /// Serialises the two async transmitters (the receive task's ACKs and the send
@@ -145,7 +145,7 @@ pub fn init() {
 ///
 /// The driver's status read-modify-write is an associated function, so the
 /// guard is bound explicitly to keep it alive across the call: every
-/// `UART_STATUS` access goes through the one [`UART_HW`] owner.
+/// `UART_STATUS` access goes through the one `UART_HW` owner.
 pub fn clear_error() {
     let _hw = UART_HW.lock();
     UartDriver::clear_error();
@@ -154,7 +154,7 @@ pub fn clear_error() {
 /// Service a UART DMA interrupt.
 ///
 /// Reads and clears the DMA RX/TX flags and copies any received frame out
-/// under a short [`UART_HW`] critical section, **drops the guard**, then
+/// under a short `UART_HW` critical section, **drops the guard**, then
 /// signals [`UART_TX_DONE`] on TX complete and queues the raw frame for the
 /// receive task — counting a drop if that channel is full.
 ///
@@ -234,7 +234,7 @@ fn count_tx_event(counter: &AtomicU32) {
 
 /// Send a frame on the async path, waiting for the previous transfer to finish.
 ///
-/// Holds [`UART_TX_LOCK`] for the whole call and [`UART_HW`] only for the
+/// Holds [`UART_TX_LOCK`] for the whole call and `UART_HW` only for the
 /// single non-`await` arm block. On the 100 ms deadline the transfer is
 /// force-started and the function returns, so a lost TX-complete interrupt
 /// degrades to one late frame instead of livelocking the sender.
@@ -289,7 +289,7 @@ pub async fn uart_send_async(msg: &UartData) {
 ///
 /// # Safety
 ///
-/// Acquires [`UART_HW`] for the duration of the write, so it must never be
+/// Acquires `UART_HW` for the duration of the write, so it must never be
 /// called from a context that already holds that guard. `lock` has no
 /// production re-entrancy check and `panic = "abort"` never drops the outer
 /// guard, so a re-entrant call would hand `UartDriver::send_panic` a second
@@ -535,6 +535,7 @@ pub fn late_acks() -> u32 {
 /// by dropping a guard. Gated on `target_os`, not `test`: the firmware crate
 /// compiles this crate as a dependency and its tests need the same reset.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn reset_for_test() {
     *UART_HW.lock() = UartDriver::default_const();
     UART_SENT_DEDUP.lock().clear();

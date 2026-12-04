@@ -1,7 +1,7 @@
 //! # BLE Advertisement Module
 //!
 //! This module handles BLE advertisement state management, scan response generation,
-//! and advertisement channel cycling for the TLSR8266-based mesh lighting system.
+//! and advertisement channel cycling for the TLSR8266 BLE mesh radio.
 //!
 //! ## Key Responsibilities:
 //! - BLE advertisement sequence management
@@ -91,12 +91,9 @@ pub fn handle_ble_advertisement_state<C: RadioCoexistence>() {
 
         // Handle online status reporting if scheduled
         if MESH_DEVICE_ONLINE_STATUS.get() {
-            // The platform owns the online-status packet; the radio supplies the
-            // slot timing it measured.
-            C::on_post_advertisement(crate::coex::AdvertisementSlot {
-                tick: read_reg_system_tick(),
-                cycle: MESH_LISTEN_CYCLE_COUNT.get(),
-            });
+            // The platform owns the online-status packet; it builds it from the
+            // state it already holds.
+            C::on_post_advertisement();
             // Short delay before returning to listening (100µs)
             write_reg_system_tick_irq(CLOCK_SYS_CLOCK_1US * 100 + read_reg_system_tick());
         } else {

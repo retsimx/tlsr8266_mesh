@@ -63,12 +63,11 @@ unsafe impl critical_section::Impl for TlsrCriticalSection {
 
 /// Default interrupt configuration value used during initialization.
 ///
-/// This value enables two specific interrupt sources:
-/// - Timer1 interrupts (FLD_IRQ::TMR1_EN)
-/// - ZigBee/BLE RF real-time interrupts (FLD_IRQ::ZB_RT_EN)
-///
-/// These interrupts are essential for the mesh networking and timing functions.
-pub const IRQ_INIT_VALUE: u32 = FLD_IRQ::TMR1_EN.bits() | FLD_IRQ::ZB_RT_EN.bits();
+/// This value enables exactly one interrupt source: the ZigBee/BLE RF
+/// real-time interrupt (FLD_IRQ::ZB_RT_EN). Timer1 is product-owned, so a
+/// product enables it itself (see [`PRODUCT_IRQ_SOURCES`]) instead of every
+/// image inheriting it from the boot mask.
+pub const IRQ_INIT_VALUE: u32 = FLD_IRQ::ZB_RT_EN.bits();
 
 /// Interrupt sources a product may own and service.
 ///
@@ -232,10 +231,11 @@ pub fn irq_restore(en: u8) {
 /// # Notes
 ///
 /// * This function should be called early in the boot process
-/// * Enables only the necessary interrupts defined in IRQ_INIT_VALUE:
-///   - Timer1 interrupts for timing functions
+/// * Enables only the radio's real-time interrupt defined in IRQ_INIT_VALUE:
 ///   - ZigBee/BLE real-time interrupts for wireless communication
-/// * Other interrupts can be enabled later as needed by the application
+/// * TMR0 and the system timer are enabled later by the platform; TMR1 and the
+///   GPIO pin interrupt are product-owned and stay masked until a product
+///   unmasks them with `irq_enable_tmr1` / `irq_enable_gpio`.
 pub fn irq_init() {
     // Configure which specific interrupt sources are enabled
     write_reg_irq_mask(IRQ_INIT_VALUE);
@@ -633,6 +633,27 @@ mod tests {
                 value: IRQ_INIT_VALUE,
             }]
         );
+    }
+
+    /// `irq_init` must leave TMR1 masked: the timer is product-owned, so the
+    /// boot mask may not unmask it for every image.
+    #[test]
+    fn init_mask_excludes_tmr1() {
+        reset_fakes();
+
+        irq_init();
+
+        assert_eq!(
+            FakeMmio::reg32(IRQ_MASK),
+            0x2000,
+            "the boot mask must be exactly ZB_RT_EN"
+        );
+        assert_eq!(
+            FakeMmio::reg32(IRQ_MASK) & FLD_IRQ::TMR1_EN.bits(),
+            0,
+            "TMR1 is product-owned and must stay masked at boot"
+        );
+        assert_eq!(FakeMmio::reg32(IRQ_MASK), FLD_IRQ::ZB_RT_EN.bits());
     }
 
     /// Tests a typical critical section pattern using the interrupt functions.

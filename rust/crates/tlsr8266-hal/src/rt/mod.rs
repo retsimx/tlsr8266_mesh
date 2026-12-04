@@ -63,7 +63,7 @@ use core::ptr::{copy_nonoverlapping, write_bytes};
 // that the memory is mutated behind Rust's back (by the hardware stack pointer),
 // which is what lets this be a plain `static` instead of a `static mut`.
 #[repr(C, align(4))]
-struct IrqStack(core::cell::UnsafeCell<[u32; 0x700 / 4]>);
+struct IrqStack(core::cell::UnsafeCell<[u32; 0x600 / 4]>);
 
 // SAFETY: (4) `Sync` wrapper. The hardware IRQ stack is written only by
 // interrupt entry/exit assembly through the stack pointer. Rust code never
@@ -74,12 +74,12 @@ unsafe impl Sync for IrqStack {}
 
 #[no_mangle]
 #[used]
-static irq_stk: IrqStack = IrqStack(core::cell::UnsafeCell::new([0; 0x700 / 4]));
+static irq_stk: IrqStack = IrqStack(core::cell::UnsafeCell::new([0; 0x600 / 4]));
 
-// The assembler reserves the same stack with `.equ IRQ_STK_SIZE, 0x700`
+// The assembler reserves the same stack with `.equ IRQ_STK_SIZE, 0x600`
 // (`irq_stk + IRQ_STK_SIZE` is loaded as the initial `sp` below); this keeps the
 // Rust array and the asm constant from drifting apart silently.
-const _: () = assert!(core::mem::size_of::<IrqStack>() == 0x700);
+const _: () = assert!(core::mem::size_of::<IrqStack>() == 0x600);
 
 // Absolute symbols provided by `sdk/boot.link`. Taking the address of one
 // yields its numeric value.
@@ -151,7 +151,7 @@ global_asm!(
     .global __DATA_ADR_OFFSET
 
     /* Must match the IrqStack array above. */
-    .equ IRQ_STK_SIZE, 0x700
+    .equ IRQ_STK_SIZE, 0x600
 
     /* DEV_INFO_USER is 0, so the header carries only the mode nibble. */
     .equ FW_DEV_INFO, 0x4

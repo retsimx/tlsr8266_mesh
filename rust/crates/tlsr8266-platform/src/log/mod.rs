@@ -64,10 +64,13 @@ macro_rules! uprintln {
 }
 
 /// A byte stream to the host (e.g., host's stdout or stderr).
+///
+/// The fields are private: `length` is the invariant `as_bytes` relies on, and
+/// only [`UartStream::write_all`] may advance it.
 #[derive(Clone, Copy)]
 pub struct UartStream<const N: usize> {
-    pub length: usize,
-    pub out_buffer: [u8; N],
+    length: usize,
+    out_buffer: [u8; N],
 }
 
 /// Builds one chunked UART frame from the head of `buffer`.

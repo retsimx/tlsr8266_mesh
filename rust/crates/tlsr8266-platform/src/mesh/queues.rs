@@ -20,9 +20,9 @@ use embassy_sync::signal::Signal;
 use heapless::Vec;
 
 use mesh_protocol::packet_types::Packet;
+use mesh_protocol::platform::INTERNAL_PAR_RETRANSMIT_COUNT;
 use tlsr8266_hal::common::sync::CriticalSectionMutex;
 use tlsr8266_radio::coex::{FrameIngressTag, RadioFrame};
-use tlsr8266_radio::types::INTERNAL_PAR_RETRANSMIT_COUNT;
 
 use crate::api::PlatformError;
 
@@ -47,18 +47,18 @@ pub struct SendPkt {
 }
 
 /// Validated frames waiting for the mesh router.
-pub static MESH_RX_CHANNEL: Channel<CsRawMutex, RadioFrame, MESH_RX_QUEUE_CAPACITY> =
+pub(crate) static MESH_RX_CHANNEL: Channel<CsRawMutex, RadioFrame, MESH_RX_QUEUE_CAPACITY> =
     Channel::new();
 
 /// Mesh packets waiting to be transmitted, scanned for the earliest due packet.
-pub static MESH_TX_QUEUE: CriticalSectionMutex<Vec<SendPkt, MESH_TX_QUEUE_CAPACITY>> =
+pub(crate) static MESH_TX_QUEUE: CriticalSectionMutex<Vec<SendPkt, MESH_TX_QUEUE_CAPACITY>> =
     CriticalSectionMutex::new(Vec::new());
 
 /// Latched wake-up for the mesh TX task.
 ///
 /// Signalled by [`enqueue_mesh_tx`] (and by the retransmit re-queue) so the TX
 /// task rescans immediately instead of waiting for its deadline.
-pub static MESH_TX_WAKE: Signal<CsRawMutex, ()> = Signal::new();
+pub(crate) static MESH_TX_WAKE: Signal<CsRawMutex, ()> = Signal::new();
 
 /// Mesh frames dropped because [`MESH_RX_CHANNEL`] was full.
 static DROPPED_MESH_RX: AtomicU32 = AtomicU32::new(0);
@@ -132,13 +132,17 @@ pub fn dropped_mesh_tx() -> u32 {
     DROPPED_MESH_TX.load(Ordering::Relaxed)
 }
 
-/// Capacity of the mesh RX channel, for callers that size a batch.
+/// Capacity of the mesh RX channel, for the host test seam that sizes a batch.
+///
+/// The firmware never asks: its producers use the channel directly.
+#[cfg(not(target_os = "none"))]
 pub const fn rx_capacity() -> usize {
     MESH_RX_QUEUE_CAPACITY
 }
 
 /// Number of packets currently queued for transmission.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn tx_len_for_test() -> usize {
     MESH_TX_QUEUE.lock().len()
 }
@@ -149,6 +153,7 @@ pub fn tx_len_for_test() -> usize {
 /// between tests. Gated on `target_os`, not `test`, because the firmware crate
 /// compiles this crate as a dependency and its fixture needs the same reset.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn reset_for_test() {
     while MESH_RX_CHANNEL.try_receive().is_ok() {}
     MESH_TX_QUEUE.lock().clear();
@@ -177,7 +182,6 @@ pub fn queue_mesh_packet(pkt: &Packet) -> Result<(), PlatformError> {
     // router must not run it through the SPP session/auth path.
     let frame = RadioFrame {
         tag: FrameIngressTag::RfValidatedAux,
-        rf_validated: true,
         packet: *pkt,
     };
 
@@ -234,7 +238,6 @@ mod tests {
     fn test_frame(src: u16, dst: u16, sno: u8) -> RadioFrame {
         RadioFrame {
             tag: FrameIngressTag::RfValidatedAux,
-            rf_validated: true,
             packet: test_packet(src, dst, sno),
         }
     }
@@ -254,7 +257,6 @@ mod tests {
 
         let received = MESH_RX_CHANNEL.try_receive().unwrap();
         assert!(matches!(received.tag, FrameIngressTag::RfValidatedAux));
-        assert!(received.rf_validated);
         let sno = received.packet.ll_app().value.sno;
         let src = received.packet.ll_app().value.src;
         let dst = received.packet.ll_app().value.dst;

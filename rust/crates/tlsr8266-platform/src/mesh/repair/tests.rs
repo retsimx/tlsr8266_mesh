@@ -9,21 +9,21 @@ use crate::api::PlatformEvent;
 use crate::mesh::addressing::{set_device_address, set_validation_pending, validation_pending};
 use crate::mesh::persistence::PAIR_CONFIG_VALID_FLAG;
 use crate::mesh::queues;
-use crate::mesh::security::set_current_access_code;
+use crate::mesh::security::{set_current_access_code, set_paired_login};
 use crate::test_product::{take_events, TestProduct};
 use crate::uart::queues::TX_CHANNEL;
 use crate::{
     current_access_code, is_mesh_pair_enabled, pair_credentials_snapshot,
     reset_radio_state_for_test, set_mesh_pair_enabled, set_pair_config_mesh_credentials,
-    set_pair_credentials, set_paired_login,
+    set_pair_credentials,
 };
 use core::sync::atomic::Ordering;
+use mesh_protocol::platform::{INTERNAL_PAR_RETRANSMIT_COUNT, INTERNAL_PAR_SEND_ACK};
 use mesh_protocol::uart::UartMsg;
 use tlsr8266_hal::common::sync::CriticalSectionMutexGuard;
 use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
 use tlsr8266_hal::mcu::clock::{fake_clock, CLOCK_SYS_CLOCK_1US};
 use tlsr8266_radio::host_mmio::{FakeMmio, FLD_RF_IRQ_MASK, REG_BASE_ADDR};
-use tlsr8266_radio::types::{INTERNAL_PAR_RETRANSMIT_COUNT, INTERNAL_PAR_SEND_ACK};
 use tlsr8266_radio::{access_code, flash_config_index, set_ble_connected, set_flash_config_index};
 
 /// Flash base of the pairing sector in the factory radio configuration.

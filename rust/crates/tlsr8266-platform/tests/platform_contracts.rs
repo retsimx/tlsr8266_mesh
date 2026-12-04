@@ -8,10 +8,7 @@ use mesh_protocol::packet_types::PacketL2capHead;
 use tlsr8266_platform::api::{MeshRequest, MeshResponse, Product};
 use tlsr8266_platform::coex::PlatformRadio;
 use tlsr8266_platform::config::FirmwareIdentity;
-use tlsr8266_radio::{
-    AttTxPacket, ConnectionPlan, ConnectionSlot, FrameIngressTag, LinkAction, LinkEvent,
-    RadioAction, RadioCoexistence, RadioFrame,
-};
+use tlsr8266_radio::{AttTxPacket, ConnectionPlan, FrameIngressTag, RadioCoexistence, RadioFrame};
 
 /// Minimal product so `PlatformRadio<P>` can be named.
 struct FixtureProduct;
@@ -86,64 +83,45 @@ fn coexistence_reports_the_platform_identity_and_accepts_frames() {
     tlsr8266_platform::mesh::addressing::set_mac_id([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
     tlsr8266_platform::mesh::addressing::set_device_address(0x001f);
 
-    // The platform builds both payloads from the identity, the MAC and the live
-    // device address: address, vendor id and the exact advertisement shapes.
-    let identity = PlatformRadio::<FixtureProduct>::link_identity();
-    assert_eq!(identity.device_address, 0x001f);
-    assert_eq!(identity.vendor_id, 0x0211);
-    assert_eq!(identity.adv_len, 8);
+    // The platform builds the MAC and both advertisement payloads from the
+    // installed identity and the live device address.
     assert_eq!(
-        &identity.adv_payload[..8],
-        &[0x11, 0x02, 0x11, 0x02, 0x11, 0x22, 0x33, 0x44],
-        "the primary payload is the identity's manufacturer data"
+        PlatformRadio::<FixtureProduct>::link_mac(),
+        [0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+        "the link filters on the loaded MAC"
     );
-    assert_eq!(identity.scan_rsp_len, 31);
+
+    let scan = PlatformRadio::<FixtureProduct>::scan_response();
+    let manufacture_id = scan.manufacture_id;
+    let mesh_product_uuid = scan.mesh_product_uuid;
+    let mac_address = scan.mac_address;
+    let product_uuid = scan.product_uuid;
+    let status = scan.status;
+    let device_address = scan.device_address;
+    let rsv = scan.rsv;
+    assert_eq!(manufacture_id, 0x0211);
+    assert_eq!(mesh_product_uuid, 0x0211);
+    assert_eq!(mac_address, 0x44332211);
+    assert_eq!(product_uuid, 0x0002, "the installed product id");
+    assert_eq!(status, 0x01);
+    assert_eq!(device_address, 0x001f, "the live mesh address");
     assert_eq!(
-        &identity.scan_rsp_payload[8..13],
-        &[0x02, 0x00, 0x01, 0x1f, 0x00],
-        "product uuid, status and live device address"
-    );
-    assert_eq!(
-        &identity.scan_rsp_payload[13..29],
-        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        rsv,
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
         "the reserved block is the fixed ascending sequence"
-    );
-    assert_eq!(
-        &identity.scan_rsp_payload[29..],
-        &[0, 0],
-        "the tail of the 31-byte slot stays zero"
     );
 
     let frame = RadioFrame {
         tag: FrameIngressTag::GattBridge,
-        rf_validated: false,
         packet: packet(),
     };
-    assert!(
-        PlatformRadio::<FixtureProduct>::submit_aux_frame(frame).is_ok(),
-        "a validated frame enters the one platform-owned mesh queue"
-    );
-    assert_eq!(
-        PlatformRadio::<FixtureProduct>::on_link_event(LinkEvent::Disconnected),
-        LinkAction::None
-    );
+    PlatformRadio::<FixtureProduct>::submit_aux_frame(frame);
+
     assert!(matches!(
-        PlatformRadio::<FixtureProduct>::on_connection_slot(ConnectionSlot {
-            connected_tick: 0,
-            next_connect_tick: 0,
-            interval_ticks: 0,
-            tx_ready: false,
-            current_tick: 0,
-        }),
+        PlatformRadio::<FixtureProduct>::on_connection_slot(0),
         ConnectionPlan::Continue
     ));
-    assert!(matches!(
-        PlatformRadio::<FixtureProduct>::on_post_advertisement(tlsr8266_radio::AdvertisementSlot {
-            tick: 0,
-            cycle: 0
-        }),
-        RadioAction::Ignore
-    ));
+
     assert!(PlatformRadio::<FixtureProduct>::poll_deferred_att().is_none());
 }
 

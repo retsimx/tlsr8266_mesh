@@ -1,7 +1,7 @@
 //! # Timing and Synchronization Module
 //!
 //! This module handles BLE receive state configuration, channel hopping,
-//! and timing calculations for the TLSR8266-based mesh lighting system.
+//! and timing calculations for the TLSR8266 BLE mesh radio.
 //!
 //! ## Key Responsibilities:
 //! - BLE receive state configuration and timing

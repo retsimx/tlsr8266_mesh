@@ -190,12 +190,13 @@ def _shipping_metadata() -> dict:
             # F-14 (#125): the non-shipping second product.  Its dependency list
             # is the shipping composition surface it composes minus the ones it
             # does not use, plus the two embassy crates its own task set needs.
+            # F-23 (#151): the radio is not on it — a product reaches the radio
+            # only through the platform.
             _cargo_package(
                 "fixture-product",
                 [
                     _cargo_dependency("tlsr8266-platform"),
                     _cargo_dependency("tlsr8266-hal"),
-                    _cargo_dependency("tlsr8266-radio"),
                     _cargo_dependency("mesh-protocol"),
                     _cargo_dependency("embassy-executor"),
                     _cargo_dependency("embassy-time"),
@@ -1309,14 +1310,18 @@ class TestNonShippingFixture(unittest.TestCase):
         )
 
     def test_the_fixture_row_allows_only_its_composition_surface(self) -> None:
-        metadata = _metadata_with(
-            "fixture-product", _cargo_dependency("tlsr8266-pac")
-        )
-        violations = check_layering.audit_cargo_dag(metadata)
-        self.assertTrue(
-            any("workspace edge" in item.violation for item in violations),
-            [item.violation for item in violations],
-        )
+        # The radio is platform-internal: a product names the platform, never
+        # the layer below it.  The PAC is likewise platform/HAL vocabulary.
+        for dependency in ("tlsr8266-radio", "tlsr8266-pac"):
+            with self.subTest(dependency=dependency):
+                metadata = _metadata_with(
+                    "fixture-product", _cargo_dependency(dependency)
+                )
+                violations = check_layering.audit_cargo_dag(metadata)
+                self.assertTrue(
+                    any("workspace edge" in item.violation for item in violations),
+                    [item.violation for item in violations],
+                )
 
     def test_the_default_target_selecting_the_fixture_fails(self) -> None:
         _write(
@@ -1777,7 +1782,7 @@ class TestRadioPurity(unittest.TestCase):
         text = _lines(
             "use mesh_protocol::packet_types::Packet;",
             "impl RadioCoexistence for Radio {",
-            "    fn on_link_event(event: LinkEvent) {}",
+            "    fn on_link_lost() {}",
             "}",
         )
         self.assertEqual(self._audit(text), [])

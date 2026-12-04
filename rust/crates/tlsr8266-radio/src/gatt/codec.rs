@@ -11,79 +11,8 @@ use mesh_protocol::packet_types::{
 use crate::gatt::model::{AttError, GattWriteKind};
 use crate::rf::drv_8266::PKT_ERR_RSP;
 
-/// Legacy numeric opcode names kept for compatibility with existing host fixtures.
-/// New packet dispatch is typed and matches the complete opcode byte directly.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-pub enum GattOp {
-    AttOpErrorRsp = 0x01,
-    AttOpExchangeMtuReq = 0x02,
-    AttOpExchangeMtuRsp = 0x03,
-    AttOpFindInfoReq = 0x04,
-    AttOpFindInfoRsp = 0x05,
-    AttOpFindByTypeValueReq = 0x06,
-    AttOpFindByTypeValueRsp = 0x07,
-    AttOpReadByTypeReq = 0x08,
-    AttOpReadByTypeRsp = 0x09,
-    AttOpReadReq = 0x0a,
-    AttOpReadRsp = 0x0b,
-    AttOpReadBlobReq = 0x0c,
-    AttOpReadBlobRsp = 0x0d,
-    AttOpReadMultiReq = 0x0e,
-    AttOpReadMultiRsp = 0x0f,
-    AttOpReadByGroupTypeReq = 0x10,
-    AttOpReadByGroupTypeRsp = 0x11,
-    AttOpWriteReq = 0x12,
-    AttOpWriteRsp = 0x13,
-    AttOpPrepareWriteReq = 0x16,
-    AttOpPrepareWriteRsp = 0x17,
-    AttOpExecuteWriteReq = 0x18,
-    AttOpExecuteWriteRsp = 0x19,
-    AttOpHandleValueNoti = 0x1b,
-    AttOpHandleValueInd = 0x1d,
-    AttOpHandleValueCfm = 0x1e,
-    AttOpWriteCmd = 0x52,
-}
-
-impl TryFrom<u8> for GattOp {
-    type Error = ();
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            0x01 => Ok(Self::AttOpErrorRsp),
-            0x02 => Ok(Self::AttOpExchangeMtuReq),
-            0x03 => Ok(Self::AttOpExchangeMtuRsp),
-            0x04 => Ok(Self::AttOpFindInfoReq),
-            0x05 => Ok(Self::AttOpFindInfoRsp),
-            0x06 => Ok(Self::AttOpFindByTypeValueReq),
-            0x07 => Ok(Self::AttOpFindByTypeValueRsp),
-            0x08 => Ok(Self::AttOpReadByTypeReq),
-            0x09 => Ok(Self::AttOpReadByTypeRsp),
-            0x0a => Ok(Self::AttOpReadReq),
-            0x0b => Ok(Self::AttOpReadRsp),
-            0x0c => Ok(Self::AttOpReadBlobReq),
-            0x0d => Ok(Self::AttOpReadBlobRsp),
-            0x0e => Ok(Self::AttOpReadMultiReq),
-            0x0f => Ok(Self::AttOpReadMultiRsp),
-            0x10 => Ok(Self::AttOpReadByGroupTypeReq),
-            0x11 => Ok(Self::AttOpReadByGroupTypeRsp),
-            0x12 => Ok(Self::AttOpWriteReq),
-            0x13 => Ok(Self::AttOpWriteRsp),
-            0x16 => Ok(Self::AttOpPrepareWriteReq),
-            0x17 => Ok(Self::AttOpPrepareWriteRsp),
-            0x18 => Ok(Self::AttOpExecuteWriteReq),
-            0x19 => Ok(Self::AttOpExecuteWriteRsp),
-            0x1b => Ok(Self::AttOpHandleValueNoti),
-            0x1d => Ok(Self::AttOpHandleValueInd),
-            0x1e => Ok(Self::AttOpHandleValueCfm),
-            0x52 => Ok(Self::AttOpWriteCmd),
-            _ => Err(()),
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum AttRequest<'a> {
+pub(crate) enum AttRequest<'a> {
     ExchangeMtu,
     FindInfo {
         start: u16,
@@ -199,7 +128,7 @@ impl<'a> AttRequest<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum AttResponse {
+pub(crate) enum AttResponse {
     Silent,
     Deferred,
     ExchangeMtu,
@@ -615,14 +544,5 @@ mod tests {
             assert_eq!(err_handle, 7);
             assert_eq!(err_reason, error as u8);
         }
-    }
-
-    #[test]
-    fn gatt_op_numeric_names_match_the_wire_opcodes() {
-        assert_eq!(GattOp::try_from(0x02), Ok(GattOp::AttOpExchangeMtuReq));
-        assert_eq!(GattOp::try_from(0x10), Ok(GattOp::AttOpReadByGroupTypeReq));
-        assert_eq!(GattOp::try_from(0x52), Ok(GattOp::AttOpWriteCmd));
-        assert!(GattOp::try_from(0x00).is_err());
-        assert!(GattOp::try_from(0xff).is_err());
     }
 }

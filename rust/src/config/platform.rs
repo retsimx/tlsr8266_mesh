@@ -1,8 +1,9 @@
-//! Platform-layer configuration: mesh identity and credentials.
+//! This product's own defaults: mesh identity and credentials.
 //!
-//! Owned by the platform layer. Every product built on this firmware shares
-//! these values; no lamp-specific constant belongs here. Flash addresses are not
-//! configuration: `tlsr8266_platform::config::FLASH_MAP` is their one source.
+//! These are the lamp product's own values, not defaults every product shares.
+//! The composition root installs them at boot; another product supplies its own
+//! through its own composition root. Flash addresses are not configuration:
+//! `tlsr8266_platform::config::FLASH_MAP` is their one source.
 
 // General stuff
 

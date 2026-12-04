@@ -49,15 +49,24 @@ pub mod coex;
 pub mod config;
 
 pub use coex::{
-    AdvertisementSlot, AttTxPacket, ConnectionPlan, ConnectionSlot, FrameAuth, FrameIngressTag,
-    LinkAction, LinkEvent, LinkIdentity, QueueFull, RadioAction, RadioCoexistence, RadioFrame,
+    AttTxPacket, ConnectionPlan, FrameAuth, FrameIngressTag, RadioCoexistence, RadioFrame,
 };
 
 pub use gatt::{
-    AttError, AttRequest, AttResponse, AttrPermissions, AttrRole, AttrUuid, CompiledAttr,
-    GattBackend, GattOp, GattReadKind, GattReadOutcome, GattReadRequest, GattServer, GattWriteKind,
-    GattWriteOutcome, GattWriteRequest, ProfileView, ValueLength,
+    AttError, AttrPermissions, AttrRole, AttrUuid, CompiledAttr, GattBackend, GattReadKind,
+    GattReadOutcome, GattReadRequest, GattServer, GattWriteKind, GattWriteOutcome,
+    GattWriteRequest, ProfileView,
 };
+
+/// Host-only access to the radio's advertisement packet, for the host tests of
+/// the crates above it.
+///
+/// The static is `pub(crate)`: the radio builds and transmits it, and no
+/// production code outside this crate may read or write it. This accessor is
+/// compiled for host builds only, so the target image keeps no such surface.
+#[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+pub use rf::drv_8266::pkt_adv_for_test;
 /// Host-only access to the fake MMIO bank the radio runs against, for the
 /// tests of the crates above it (they may not name the PAC themselves).
 #[cfg(not(target_os = "none"))]

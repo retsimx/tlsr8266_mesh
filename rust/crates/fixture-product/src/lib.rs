@@ -5,7 +5,7 @@
 //! platform's `entry!` macro for the three ABI symbols a final TC32 image needs
 //! (`main_entrypoint`, `irq_handler` and `#[panic_handler]`), and links through
 //! the same `llc`/`ld.lld`/`sdk/boot.link` pipeline without editing
-//! `tlsr8266-platform` or `tlsr8266-radio`.
+//! `tlsr8266-platform` and without depending on `tlsr8266-radio` at all.
 //!
 //! It is deliberately *not* an appliance. There is no PWM, no lamp transition,
 //! no vendor advertisement payload and no release wiring. It does serve one real

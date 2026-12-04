@@ -2,11 +2,11 @@
 //!
 //! The platform owns the pacing of the mesh runtime; the radio owns the RF
 //! timing. [`mesh_rx_loop`] drains the single validated-frame channel into
-//! [`crate::mesh::router::route`] and [`mesh_tx_loop`] scans the transmit queue
+//! `crate::mesh::router::route` and [`mesh_tx_loop`] scans the transmit queue
 //! for the earliest due packet, applies the report-only and encryption rules
 //! and hands the bytes to the one RF primitive the radio exposes.
 //!
-//! Nothing here logs: queue overflow is counted by [`crate::mesh::queues`] and
+//! Nothing here logs: queue overflow is counted by `crate::mesh::queues` and
 //! the composition root turns the counter deltas into lines. Nothing here
 //! allocates, and no second packet queue or window exists.
 
@@ -82,10 +82,10 @@ enum SendScan {
 ///
 /// The scheduling scan is a three-state machine driven by one critical section:
 /// - [`SendScan::Empty`]: nothing queued; the buffer check happens before
-///   `clock_time64()`, so host tests never touch MMIO. Park on [`MESH_TX_WAKE`]
-///   until [`queues::enqueue_mesh_tx`] pushes a packet.
+///   `clock_time64()`, so host tests never touch MMIO. Park on `MESH_TX_WAKE`
+///   until `queues::enqueue_mesh_tx` pushes a packet.
 /// - [`SendScan::Wait`]: packets are queued but none is due yet; park on
-///   [`MESH_TX_WAKE`] with the earliest due tick as the deadline.
+///   `MESH_TX_WAKE` with the earliest due tick as the deadline.
 /// - [`SendScan::Ready`]: the first due packet was removed and is transmitted.
 ///
 /// A packet addressed to this device by this device is report-only: it is
@@ -213,6 +213,7 @@ static LAST_TX_PACKET: tlsr8266_hal::common::sync::CriticalSectionMutex<Option<P
 
 /// The packet handed to the RF primitive by the last transmission, if any.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn last_tx_packet_for_test() -> Option<Packet> {
     *LAST_TX_PACKET.lock()
 }

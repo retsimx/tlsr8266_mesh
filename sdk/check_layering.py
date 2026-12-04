@@ -309,8 +309,9 @@ ROOT_CRATE_NAMES = {os.path.normpath(DEFAULT_SRC_ROOT): FIRMWARE_CRATE}
 #   crate, and nothing may depend on it.
 # * `fixture-product` (F-14, #125) is the non-shipping second product: it
 #   composes the platform the same way the lamp does, so it names the same
-#   workspace crates and only the two embassy crates its own task set needs.  It
-#   is a leaf: nothing may depend on it (see `NON_SHIPPING_CRATES`).
+#   workspace crates minus the radio (F-23, #151: a product reaches the radio
+#   only through the platform) and only the two embassy crates its own task set
+#   needs.  It is a leaf: nothing may depend on it (see `NON_SHIPPING_CRATES`).
 CARGO_DAG = {
     "mesh-protocol": (frozenset(), frozenset({"bytemuck"}), frozenset()),
     "tlsr8266-pac": (frozenset(), frozenset({"bitflags", "paste"}), frozenset()),
@@ -348,7 +349,6 @@ CARGO_DAG = {
         frozenset({
             "tlsr8266-platform",
             "tlsr8266-hal",
-            "tlsr8266-radio",
             "mesh-protocol",
         }),
         frozenset({"embassy-executor", "embassy-time"}),

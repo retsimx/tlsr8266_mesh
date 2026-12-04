@@ -346,6 +346,11 @@ CI (`firmware` job) runs `make fixture` and asserts `main_entrypoint` and
 linker result rather than a claim. It is a two-command switch, and it is not an
 appliance.
 
+Its manifest composes `tlsr8266-platform`, `tlsr8266-hal` and `mesh-protocol`
+only: there is no `tlsr8266-radio` dependency, so a product that builds proves the
+platform re-exports everything a product needs. The direct-edge check is
+`cargo tree -p fixture-product --depth 1`.
+
 | It has | It does not have |
 |---|---|
 | its own `Product` impl, one `entry!` call, identity and `MeshDefaults` | PWM channels, light transitions or any lamp behaviour |
@@ -359,8 +364,8 @@ The fixture's loop calls `main_loop_iteration::<FixtureProduct>()`, so it now
 commits a due over-mesh re-pair exactly as the lamp does — that step is in the
 platform slice, not in the lamp's loop. Its `rtt` feature forwards to
 `tlsr8266-platform/rtt`, the same way the lamp's does, and its `on_irq` is the
-default no-op: it owns TMR1 only as a peripheral claim, with no handler behind
-it.
+default no-op: it owns TMR1 only as a peripheral claim, the platform's boot mask
+leaves that interrupt masked, and the product never unmasks it.
 
 Both products get their advertisement from the platform: `start` calls
 `advertising::publish()` as step 8, after the radio link is initialised and the

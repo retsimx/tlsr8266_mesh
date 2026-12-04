@@ -61,7 +61,6 @@ pub enum PacketWindowMode {
 pub enum OtaClaimant {
     Gatt = 1,
     Mesh = 2,
-    Uart = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,16 +384,19 @@ impl<const N: usize> PacketWindow<N> {
             .store(PacketWindowMode::Idle as u8, Ordering::Relaxed);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
     pub fn active_ota_claim(&self) -> Option<OtaClaim> {
         let _transition = self.transition.lock();
         let claim = self.claim.lock();
         *claim
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
     pub fn status_dropped_count(&self) -> u32 {
         self.status_dropped.get()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
     pub fn ota_dropped_count(&self) -> u32 {
         self.ota_dropped.get()
     }
@@ -449,6 +451,7 @@ pub fn end_ota() {
     PACKET_WINDOW.end_ota()
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn active_ota_claim() -> Option<OtaClaim> {
     PACKET_WINDOW.active_ota_claim()
 }
@@ -457,10 +460,12 @@ pub fn active_ota_claimant() -> Option<OtaClaimant> {
     PACKET_WINDOW.active_ota_claim().map(|claim| claim.claimant)
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn status_dropped_count() -> u32 {
     PACKET_WINDOW.status_dropped.get()
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // host-test seam: only host tests call it
 pub fn ota_dropped_count() -> u32 {
     PACKET_WINDOW.ota_dropped.get()
 }
@@ -645,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn gatt_mesh_uart_claim_order_is_single_claimant() {
+    fn gatt_mesh_claim_order_is_single_claimant() {
         let _serial = serial();
         reset_static();
 
@@ -668,18 +673,15 @@ mod tests {
             Err(OtaBeginError::AlreadyClaimed)
         );
         assert_eq!(active_ota_claim(), Some(mesh));
-
-        assert_eq!(
-            begin_ota(OtaClaimant::Uart, || true),
-            Err(OtaBeginError::AlreadyClaimed)
-        );
-        assert_eq!(active_ota_claim(), Some(mesh));
         end_ota();
 
-        let uart = begin_ota(OtaClaimant::Uart, || true).unwrap();
-        assert_eq!(active_ota_claim(), Some(uart));
+        // Releasing the window admits the next claimant, and each claim gets its
+        // own session number: exclusivity is per claim, not a one-shot.
+        let second_gatt = begin_ota(OtaClaimant::Gatt, || true).unwrap();
+        assert_eq!(active_ota_claim(), Some(second_gatt));
+        assert_ne!(second_gatt.session, gatt.session);
         assert_eq!(
-            begin_ota(OtaClaimant::Gatt, || true),
+            begin_ota(OtaClaimant::Mesh, || true),
             Err(OtaBeginError::AlreadyClaimed)
         );
         end_ota();
@@ -780,14 +782,14 @@ mod tests {
         for _ in 0..32 {
             reset_static();
             assert!(start_status_window());
-            let claim = begin_ota(OtaClaimant::Uart, || true).unwrap();
+            let claim = begin_ota(OtaClaimant::Gatt, || true).unwrap();
 
-            assert_eq!(claim.claimant, OtaClaimant::Uart);
+            assert_eq!(claim.claimant, OtaClaimant::Gatt);
             assert_eq!(
                 PACKET_WINDOW.mode.load(Ordering::Relaxed),
                 PacketWindowMode::Ota as u8
             );
-            assert_eq!(active_ota_claimant(), Some(OtaClaimant::Uart));
+            assert_eq!(active_ota_claimant(), Some(OtaClaimant::Gatt));
             end_ota();
             assert_eq!(
                 PACKET_WINDOW.mode.load(Ordering::Relaxed),
@@ -800,7 +802,7 @@ mod tests {
     fn repeated_fake_cs_stage_access_is_consistent() {
         let _serial = serial();
         reset_static();
-        assert!(begin_ota(OtaClaimant::Uart, || true).is_ok());
+        assert!(begin_ota(OtaClaimant::Mesh, || true).is_ok());
 
         for idx in 0..8 {
             PACKET_WINDOW.stage_ota_packet(idx, &packet(idx as u32 + 500));

@@ -1,7 +1,7 @@
 //! # BLE Link Layer IRQ Handler Module Collection
 //!
 //! This module collection implements the Bluetooth Low Energy (BLE) link layer interrupt handling
-//! for a TLSR8266-based mesh lighting system. The functionality has been decomposed into
+//! for the TLSR8266 BLE mesh radio. The functionality has been decomposed into
 //! focused, testable modules for better maintainability.
 //!
 //! ## Module Organization:

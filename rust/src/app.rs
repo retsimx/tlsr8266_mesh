@@ -1,5 +1,4 @@
 #![coverage(off)]
-use core::mem::size_of;
 
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Timer};
@@ -9,17 +8,11 @@ use crate::light::effects::led_indicate_step;
 use crate::light::LightFlashStore;
 use crate::product::LightProduct;
 use crate::version::BUILD_VERSION;
-use mesh_protocol::packet_types::Packet;
 use tlsr8266_hal::mcu::clock::is_16mhz_xtal;
 use tlsr8266_platform::runtime::{
     main_loop_iteration, platform_init, spawn_boot_task, start, RfPower,
 };
 use tlsr8266_platform::uprintln;
-
-// One shared packet window owns BLE status and OTA staging. Keep the platform
-// window depth and the 48-byte Packet layout in sync at compile time.
-mesh_protocol::const_assert!(tlsr8266_platform::window::PACKET_WINDOW_SLOTS == 16);
-mesh_protocol::const_assert!(size_of::<[Packet; 16]>() == 768);
 
 /// The firmware identity the platform stamps on this image.
 ///
@@ -154,7 +147,7 @@ mod tests {
     };
     use crate::light::status_probe;
     use crate::light::transitions::begin_transition;
-    use mesh_protocol::packet_types::PacketL2capHead;
+    use mesh_protocol::packet_types::{Packet, PacketL2capHead};
     use mesh_protocol::uart::{UartData, UartMsg, UART_DATA_LEN};
     use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
     use tlsr8266_hal::mcu::analog::fake_analog::FakeAnalog;
@@ -168,12 +161,15 @@ mod tests {
     };
     use tlsr8266_platform::flash::luminance::LUMINANCE_SECTOR;
     use tlsr8266_platform::mesh::addressing::set_device_address;
-    use tlsr8266_platform::mesh::queues as mesh_queues;
+    use tlsr8266_platform::test_support::{
+        enqueue_mesh_tx_for_test, reset_mesh_queues_for_test, rx_capacity_for_test,
+        submit_frame_for_test, tx_capacity_for_test,
+    };
     use tlsr8266_platform::uart::queues as uart_queues;
-    use tlsr8266_platform::uart::queues::TX_CHANNEL;
+    use tlsr8266_platform::uart::queues::{try_receive_for_test, tx_len_for_test};
     use tlsr8266_platform::uart::reset_for_test;
     use tlsr8266_platform::{
-        pair_setting_flag, set_pair_setting_flag, set_paired_login, set_security_enabled,
+        pair_setting_flag, set_pair_setting_flag, set_paired_login_for_test, set_security_enabled,
         PairAuthState,
     };
     use tlsr8266_radio::set_first_connection_timestamp;
@@ -225,7 +221,7 @@ mod tests {
     /// drain the channel; every line they drive is short enough to fit.
     fn log_frames() -> std::vec::Vec<UartData> {
         let mut frames = std::vec::Vec::new();
-        while let Ok(frame) = TX_CHANNEL.try_receive() {
+        while let Some(frame) = try_receive_for_test() {
             frames.push(frame);
         }
         frames
@@ -240,7 +236,7 @@ mod tests {
     /// test's delta and logs a line it did not create.
     fn reset_test_globals() {
         set_security_enabled(false);
-        set_paired_login(false);
+        set_paired_login_for_test(false);
         set_first_connection_timestamp(0);
         tlsr8266_platform::runtime::reset_drop_deltas_for_test();
     }
@@ -270,24 +266,23 @@ mod tests {
     #[test]
     fn test_report_mesh_queue_drops_logs_each_delta_once() {
         reset_log_capture();
-        mesh_queues::reset_for_test();
+        reset_mesh_queues_for_test();
         reset_test_globals();
 
         let packet = create_test_packet();
         let frame = tlsr8266_radio::RadioFrame {
             tag: tlsr8266_radio::FrameIngressTag::RfValidatedAux,
-            rf_validated: true,
             packet,
         };
-        for _ in 0..mesh_queues::rx_capacity() {
-            assert!(mesh_queues::submit_frame(frame));
+        for _ in 0..rx_capacity_for_test() {
+            assert!(submit_frame_for_test(frame));
         }
-        assert!(!mesh_queues::submit_frame(frame), "the RX queue is full");
-        for _ in 0..mesh_queues::MESH_TX_QUEUE_CAPACITY {
-            assert!(mesh_queues::enqueue_mesh_tx(&packet, 0, 0));
+        assert!(!submit_frame_for_test(frame), "the RX queue is full");
+        for _ in 0..tx_capacity_for_test() {
+            assert!(enqueue_mesh_tx_for_test(&packet, 0, 0));
         }
         assert!(
-            !mesh_queues::enqueue_mesh_tx(&packet, 0, 0),
+            !enqueue_mesh_tx_for_test(&packet, 0, 0),
             "the TX queue is full"
         );
 
@@ -313,7 +308,7 @@ mod tests {
         );
 
         assert!(
-            !mesh_queues::submit_frame(frame),
+            !submit_frame_for_test(frame),
             "still full, so one more drop"
         );
         main_loop_iteration::<LightProduct>();
@@ -326,7 +321,7 @@ mod tests {
         );
 
         // Leave the process-wide queues and marks clean for the next test.
-        mesh_queues::reset_for_test();
+        reset_mesh_queues_for_test();
         reset_test_globals();
     }
 
@@ -341,7 +336,7 @@ mod tests {
         reset_log_capture();
         // The platform slice reports every counter, so start from empty queues
         // and zero marks: a leftover mesh drop would be a second frame here.
-        mesh_queues::reset_for_test();
+        reset_mesh_queues_for_test();
         reset_test_globals();
 
         let msg = UartData {
@@ -356,7 +351,7 @@ mod tests {
 
         main_loop_iteration::<LightProduct>();
         assert_eq!(
-            TX_CHANNEL.len(),
+            tx_len_for_test(),
             uart_queues::TX_CAPACITY,
             "no report is written into a saturated queue"
         );
@@ -364,7 +359,7 @@ mod tests {
         // Drain to exactly halfway: `len > capacity / 2` is false, so the
         // suppressed delta is delivered now.
         for _ in 0..uart_queues::TX_CAPACITY / 2 {
-            assert!(TX_CHANNEL.try_receive().is_ok());
+            assert!(try_receive_for_test().is_some());
         }
         main_loop_iteration::<LightProduct>();
 
@@ -377,7 +372,7 @@ mod tests {
 
         main_loop_iteration::<LightProduct>();
         assert!(
-            TX_CHANNEL.try_receive().is_err(),
+            try_receive_for_test().is_none(),
             "an unchanged counter must not log again"
         );
 

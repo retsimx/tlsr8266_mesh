@@ -19,7 +19,7 @@
 //!
 //! Nothing here logs. Every counter exposed below is read by the firmware main
 //! loop, which turns the deltas into one line each — the same split
-//! [`crate::mesh::queues`] already uses.
+//! `crate::mesh::queues` already uses.
 
 use mesh_protocol::uart::{is_product_opcode, UartData, UART_PAYLOAD_MAX_SIZE};
 
@@ -28,6 +28,7 @@ use crate::api::PlatformError;
 pub mod bridge;
 pub mod protocol;
 pub mod queues;
+#[doc(hidden)]
 pub mod runtime;
 pub mod transport;
 
@@ -48,7 +49,7 @@ pub use transport::{
 ///
 /// The frame is `data[2] = op`, `data[3..3 + len] = payload`, zero elsewhere;
 /// the transport stamps the counter and recomputes the CRC on TX. It joins the
-/// shared 12-slot [`queues::TX_CHANNEL`], so a full channel returns
+/// shared 12-slot `queues::TX_CHANNEL`, so a full channel returns
 /// [`PlatformError::QueueFull`] and the drop is counted by
 /// [`queues::dropped_tx`].
 ///
@@ -99,6 +100,7 @@ pub(crate) fn send_message(msg: &UartData) -> Result<(), ()> {
 /// Gated on `target_os`, not `test`: the firmware crate compiles this crate as a
 /// dependency and its tests need the same reset.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn reset_for_test() {
     transport::reset_for_test();
     queues::reset_for_test();

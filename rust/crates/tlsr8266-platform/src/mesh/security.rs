@@ -165,7 +165,7 @@ pub fn is_paired_login() -> bool {
 }
 
 /// Set or clear the pairing login.
-pub fn set_paired_login(paired: bool) {
+pub(crate) fn set_paired_login(paired: bool) {
     PAIR_LOGIN_OK.set(paired);
 }
 
@@ -223,6 +223,7 @@ pub fn set_pair_config_mesh_credentials(name: [u8; 16], pwd: [u8; 16], ltk: [u8;
 /// The default-credential buffers are not touched: they are seeded from the
 /// installed [`MeshDefaults`], and `reset_radio_state_for_test` re-seeds them.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn reset_security_state_for_test() {
     PAIR_LOGIN_OK.set(false);
     PAIR_AC.set(0);

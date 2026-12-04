@@ -240,6 +240,7 @@ pub fn set_pair_credentials(credentials: PairStateData) {
 
 /// Restore every pairing static to its power-on value.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn reset_pairing_state_for_test() {
     *PAIR_STATE.lock() = DEFAULT_PAIR_STATE;
     MESH_PAIR_ENABLE.set(false);

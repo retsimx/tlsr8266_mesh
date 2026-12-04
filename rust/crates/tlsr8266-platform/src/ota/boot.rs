@@ -56,7 +56,7 @@ pub struct OtaBootConfig {
 ///
 /// Deliberately a `const`, never a `static`: a static would land in `.rodata`,
 /// which the copy itself erases, so the config must reach
-/// [`handle_ota_update`] by value before sector zero is gone.
+/// `handle_ota_update` by value before sector zero is gone.
 pub const BOOT_CONFIG: OtaBootConfig = OtaBootConfig {
     ready_flag_addr: super::storage::flash_layout::FLASH_ADR_OTA_READY_FLAG,
     ready_flag_value: super::storage::flash_layout::FLASH_OTA_READY_FLAG,

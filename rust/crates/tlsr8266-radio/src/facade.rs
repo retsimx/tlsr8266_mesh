@@ -1,12 +1,14 @@
-//! The radio surface: everything the firmware drives the radio through.
+//! The radio surface: the identity, pairing, link-state and boot-time entry
+//! points the platform drives the radio through.
 //!
-//! `app.rs` and `mesh/` name the radio only through this module (re-exported at
-//! the crate root). The radio statics themselves are `pub(crate)`: visible to
-//! the rest of the radio crate and rejected by rustc everywhere else, so a
-//! module outside the crate that names one of them —
-//! `tlsr8266_radio::rf::drv_8266::DEVICE_ADDRESS`, say — fails to compile instead of
-//! merely failing review. The crate is the fence; nothing can widen it back by
-//! accident.
+//! This module (re-exported at the crate root) is the boundary the layers above
+//! may name. The radio's mutable state — `CURRENT_RF_STATE`, `PKT_ADV`,
+//! `LIGHT_RX_BUFFER_WRITE_POINTER`, the advertising flags and the BLE connection
+//! ticks — is `pub(crate)`, visible to the radio crate and rejected by rustc
+//! everywhere else, so a module outside the crate cannot read or write it. Host
+//! tests reach the one static they need through `pkt_adv_for_test`, which is
+//! compiled only for non-target builds. The crate is the fence; nothing can
+//! widen it back by accident.
 
 // The read path and the write path are both public: the firmware reads the
 // active profile (`radio_config()` returns a copy) and installs a new one

@@ -123,6 +123,7 @@ pub fn report() {
 
 /// Clears every mark. Host tests only: the marks are process-wide.
 #[cfg(not(target_os = "none"))]
+#[doc(hidden)]
 pub fn reset_for_test() {
     for mark in [
         &MESH_TX_DROPS,

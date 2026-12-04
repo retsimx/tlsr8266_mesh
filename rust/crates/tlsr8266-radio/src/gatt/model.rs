@@ -4,7 +4,7 @@
 //! Nothing here knows a UUID, a handle or a value. The platform compiles the
 //! deployed table out of these types and supplies the backend.
 
-pub type ValueLength = u8;
+pub(crate) type ValueLength = u8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]

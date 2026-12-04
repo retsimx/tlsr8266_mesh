@@ -3,21 +3,29 @@
 //!
 //! # Layout
 //!
-//! * [`fsm`] — pure chunk decision table (`u16` wrap and saturating size bound);
-//! * [`storage`] — staging-area flash reads/writes, verification, the
+//! * `fsm` — pure chunk decision table (`u16` wrap and saturating size bound);
+//! * `storage` — staging-area flash reads/writes, verification, the
 //!   blank-scan that finds dirty staging sectors, and ready-flag arming;
-//! * [`engine`] — the sole owner of runtime state, timeouts, the completion
+//! * `engine` — the sole owner of runtime state, timeouts, the completion
 //!   funnel and the connection-slot servicing;
-//! * [`gatt`], [`mesh`], [`uart`] — transport adapters that decode their own
-//!   framing into an [`OtaChunk`] and call the engine;
-//! * [`boot`] — the RAM-resident boot-time image copier.
+//! * `gatt` and `mesh` — transport adapters that decode their own framing
+//!   into an `OtaChunk` and call the engine;
+//! * `boot` — the RAM-resident boot-time image copier.
+//!
+//! # Public surface
+//!
+//! Products name only [`BOOT_CONFIG`], [`OtaBootConfig`] (to hand the boot
+//! copier its flash layout) and [`flash_layout`]. Every other item here is
+//! crate-internal: the platform drives the transports, the engine and the
+//! completion funnel itself, and nothing lets a product start, finish or
+//! reboot an OTA transfer.
 //!
 //! # Transport neutrality
 //!
 //! Raw `mesh_protocol::packet_types::Packet` never crosses this module boundary:
-//! the GATT adapter stages a typed [`window::StagedOtaSlot`] into the shared
+//! the GATT adapter stages a typed `window::StagedOtaSlot` into the shared
 //! packet window, and every transport hands the engine an owned-data-free
-//! [`OtaChunk`].
+//! `OtaChunk`.
 //!
 //! # Legacy behaviour
 //!
@@ -28,31 +36,29 @@
 //! flash verification also leaves the cursor alone, but it no longer ends the
 //! session at once: the device retries the write against the same address, up
 //! to three attempts in total, and only exhausting them finishes `Error`. See
-//! [`engine::process_chunk`].
+//! `engine::process_chunk`.
 //!
 //! # Boot rule
 //!
-//! [`check_ota_area_startup`] consults the ready flag first. An armed flag, or
+//! `check_ota_area_startup` consults the ready flag first. An armed flag, or
 //! one that cannot be read, means a staged image may be waiting for the boot
 //! copier, so nothing is erased. Only an unarmed flag runs the full blank-scan
 //! of the staging area and erases the dirty sectors.
 
-pub mod boot;
-pub mod engine;
-pub mod fsm;
-pub mod gatt;
-pub mod mesh;
-pub mod storage;
-pub mod uart;
+pub(crate) mod boot;
+pub(crate) mod engine;
+pub(crate) mod fsm;
+pub(crate) mod gatt;
+pub(crate) mod mesh;
+pub(crate) mod storage;
 
-pub use boot::{handle_ota_update, ota_boot_copy, OtaBootConfig, BOOT_CONFIG};
-pub use engine::{
-    finish_and_reboot, is_gatt_ota_in_progress, is_mesh_ota_blocked, is_timeout_expired,
-    on_1s_tick, on_link_disconnected, process_chunk, ChunkOutcome, OtaChunk, OtaFrameError,
-    OtaTransport,
-};
-pub use mesh::{ota_data as mesh_ota_data, start_ota as mesh_start_ota};
+pub use boot::{OtaBootConfig, BOOT_CONFIG};
 pub use storage::flash_layout;
+
+pub(crate) use boot::handle_ota_update;
+pub(crate) use engine::{
+    finish_and_reboot, is_gatt_ota_in_progress, on_1s_tick, on_link_disconnected,
+};
 
 use tlsr8266_radio::ConnectionPlan;
 
@@ -70,7 +76,7 @@ use crate::api::Product;
 /// Why unarmed boots scan: the boot copier disarms the sentinel with `0x00` and
 /// reboots, so the next boot erases the copied image once; a reset mid-transfer
 /// also leaves the flag unarmed with a half-written image behind.
-pub fn check_ota_area_startup() {
+pub(crate) fn check_ota_area_startup() {
     recover_staging(
         storage::is_ready_flag_armed(),
         storage::erase_dirty_staging_sectors,
@@ -93,7 +99,7 @@ fn recover_staging(armed: Result<bool, ()>, clean: impl FnOnce() -> u32) -> u32 
 /// Returns `Continue` when no transfer is running, `SkipToNextEvent` while one
 /// is (the radio must not run bridge/mesh work for this slot) and `Disconnect`
 /// once the reboot was latched.
-pub fn poll_connection_slot<P: Product>(current_tick: u32) -> ConnectionPlan {
+pub(crate) fn poll_connection_slot<P: Product>(current_tick: u32) -> ConnectionPlan {
     engine::poll_connection_slot::<P>(current_tick)
 }
 

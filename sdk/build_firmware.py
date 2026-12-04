@@ -5,7 +5,8 @@ This replaces the IR/link half of the ``Makefile`` with a pure-LLVM pipeline:
 Cargo emits LLVM IR, then ``llvm-link`` -> ``opt`` -> ``llc`` -> ``ld.lld`` ->
 ``llvm-objcopy`` produce the image. The vendored ``tc32-elf-*`` toolchain and the
 text-assembly startup path are gone; reset vectors and startup code are emitted
-from Rust (``rust/src/startup.rs``, ``global_asm!``) into an ordinary IR module.
+from Rust (``tlsr8266-hal/src/rt/mod.rs``, ``global_asm!``) into an ordinary IR
+module.
 
 The driver exists to fix two defects that made no-op and feature-switching
 builds unsafe:
@@ -36,8 +37,9 @@ Caching model
   directory (run from ``rust/`` so rustup finds ``rust-toolchain.toml``); the
   exact-IR selection makes the stale-hash hazard impossible without a second
   target dir.
-* ``rust/src/version.rs`` is the single source of truth for ``BUILD_VERSION``:
-  the driver only reads it (``make bump-version`` stays the only mutator).
+* The version file is a per-selection input (``--version-file``);
+  ``rust/src/version.rs`` is only the default. The driver only reads it
+  (``make bump-version`` stays the only mutator).
 
 All subprocesses go through :func:`run_command`, and every relative path is
 anchored at the repository root, so the driver is cwd-independent.
@@ -156,6 +158,11 @@ OPT_PRESERVE_ROOT_REGEXES = (
     r"^_Unwind_[A-Za-z0-9_]+$",
 )
 OPT_PRESERVE_API_NAME = "opt_preserve_api.txt"
+
+# ABI roots `tlsr8266_platform::entry!` always emits. The linked IR must define
+# both: if one is absent the image has no legal entry point, so failing closed
+# here is cheaper than discovering it as a linker address error.
+REQUIRED_ABI_PRESERVE_ROOTS = ("irq_handler", "main_entrypoint")
 
 LLC_FLAGS = "-march=thumb -mcpu=arm9 -mattr=+soft-float,-v6,+tc32"
 # Fixed per-stage flags that are not user-tunable but do change the image, so
@@ -738,12 +745,21 @@ def _tool_entry(path: Path) -> dict[str, object]:
 
 
 LLVM_SYMBOL_RE = re.compile(r'@(?:"([^"]+)"|([A-Za-z0-9_.$-]+))')
+LLVM_DEFINE_RE = re.compile(
+    r'^\s*define\b[^\n@]*@(?:"([^"]+)"|([A-Za-z0-9_.$-]+))', re.MULTILINE
+)
 
 
 def resolve_preserve_roots(ll_paths: Sequence[Path]) -> list[str]:
-    """Resolve the exact roots and narrow emitted-name patterns against linked IR."""
+    """Resolve the exact roots and narrow emitted-name patterns against linked IR.
+
+    Every name in :data:`REQUIRED_ABI_PRESERVE_ROOTS` must be *defined* (not
+    merely declared) by the linked IR, so a package that can never be a product
+    image fails here instead of linking without an entry point.
+    """
     resolved = set(OPT_PRESERVE_ROOTS)
     linked_names: set[str] = set()
+    defined_names: set[str] = set()
     for ll_path in ll_paths:
         source = Path(ll_path)
         try:
@@ -757,6 +773,19 @@ def resolve_preserve_roots(ll_paths: Sequence[Path]) -> list[str]:
             name = match.group(1) or match.group(2)
             if name:
                 linked_names.add(name)
+        for match in LLVM_DEFINE_RE.finditer(text):
+            name = match.group(1) or match.group(2)
+            if name:
+                defined_names.add(name)
+
+    missing = [
+        name for name in REQUIRED_ABI_PRESERVE_ROOTS if name not in defined_names
+    ]
+    if missing:
+        raise BuildError(
+            "linked IR does not define required ABI preserve root(s): "
+            + ", ".join(missing)
+        )
 
     compiled = tuple(re.compile(pattern) for pattern in OPT_PRESERVE_ROOT_REGEXES)
     for name in linked_names:

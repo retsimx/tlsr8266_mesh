@@ -27,7 +27,8 @@ A missing file is **exit 2**; a rule that cannot read its input must not report
 OK.
 
 **Pass 2 — universal rules** over the composition root (``rust/src``) and every
-``rust/crates/*/src`` tree.  One permanent rule per line of defence won by R-9
+workspace member's source root, derived from ``cargo metadata --no-deps``
+([`workspace_crate_roots`]).  One permanent rule per line of defence won by R-9
 (#45):
 
 * ``state-removed`` — any ``crate::state`` reference is a violation.  This rule
@@ -71,17 +72,19 @@ deleted ``rust/src/sdk/`` subtree):
   macro-generated and moved it into ``tlsr8266-platform``.  ``irq.rs`` stays in
   the file set below as a regression guard, so it cannot come back with a raw
   register path.
-* ``reserved-peripheral`` — the product's own subsystems (``light``,
-  ``product``, ``app``, ``irq``, ``config``) may not name a HAL entry point that
-  claims a radio/platform-reserved peripheral: TMR0 configuration, ``uart::init``,
-  ``spi::*``, ``crypto::aes*``/``crypto::encode_password``, the flash sector
-  primitives, ``pm::usb_dp_pullup_en`` and the watchdog arming calls.  The
-  classification is const data in ``tlsr8266-platform::config`` and the product
-  proves its claim table at compile time; this rule is the other half, keeping
-  the product's production code from seizing a reserved unit behind the table's
-  back.  ``watchdog::wd_clear`` is not banned: clearing the watchdog is the
-  keepalive, not a claim.  The rule is scoped to the one audited tree that holds
-  the composition root, so a workspace crate's own ``config`` module is unaffected.
+* ``reserved-peripheral`` — every non-test module of a *product tree* (see
+  [`is_product_tree`]; the lamp, the fixture and any future product, shipping or
+  not) may not name a HAL entry point that claims a radio/platform-reserved
+  peripheral: TMR0 configuration, ``uart::init``, ``spi::*``,
+  ``crypto::aes*``/``crypto::encode_password``, the flash sector primitives,
+  ``pm::usb_dp_pullup_en`` and the watchdog arming calls.  The classification is
+  const data in ``tlsr8266-platform::config`` and the product proves its claim
+  table at compile time; this rule is the other half, keeping the product's
+  production code from seizing a reserved unit behind the table's back.
+  ``watchdog::wd_clear`` is not banned: clearing the watchdog is the keepalive,
+  not a claim.  The owner label in the report is the file's top-level module,
+  or the crate name for the crate root.  ``#[cfg(test)] mod name;`` bodies are
+  exempt, exactly like an inline test module.
 
 **Pass 2 also carries the subsystem isolation table.**  ``SUBSYSTEM_PURITY``
 maps each vertical subsystem of ``rust/src`` to the ``crate::`` modules and
@@ -162,11 +165,11 @@ product code with its own terms.  F-14 (#125) split the domains apart:
   (``PROTOCOL_ALIAS_GATED_CRATES``); a non-renaming import such as ``use
   mesh_protocol::packet_types::Packet;`` is untouched.
 * ``hook-field`` — a ``fn(...)`` function-pointer *type* in the radio, the
-  platform or the firmware's ``{app,irq,light,product}`` modules is a
-  project-owned hook seam.  Only a function definition's own parameter list is
-  exempt (``runtime::boot``'s ``fn(&Spawner)``); ``impl Fn`` / ``FnOnce`` /
-  ``FnMut`` never match because they are statically dispatched and carry no
-  ``fn(`` spelling.
+  platform or any non-test module of a product tree is a project-owned hook
+  seam.  Only a function definition's own parameter list is exempt
+  (``runtime::boot``'s ``fn(&Spawner)``); ``impl Fn`` / ``FnOnce`` / ``FnMut``
+  never match because they are statically dispatched and carry no ``fn(``
+  spelling.
 
 Every one of these reads ``production_code()`` and resolves
 ``#[cfg(test)] mod name;`` body files through ``test_only_module_files``, so a
@@ -174,19 +177,19 @@ rejection test may name what it rejects while production code may not.
 
 **Pass 3 — per-crate ``unsafe`` ratchet.**  ``MAX_PRODUCTION_UNSAFE_BY_CRATE``
 holds one ceiling per shipping workspace member, and the budget is enforced for
-**all six** shipping roots, not just the firmware: a crate can no longer
-acquire ``unsafe`` freely.  The non-shipping fixture product is audited by every
-other rule but is deliberately absent from the map: it never reaches an image,
-so it must not be charged to a shipping ceiling (and it must not inflate the
-workspace total either).  The tool reports ``unsafe-budget`` only when a root
-*exceeds* its ceiling, so removing ``unsafe`` never fails the tool; the
-one-way half is a test that asserts ``measured == ceiling`` for every shipping
-root, which is what forces the map down when sites disappear.  Code gated by
+**every** shipping root, not just the firmware: a crate can no longer acquire
+``unsafe`` freely.  The non-shipping fixture product is audited by every other
+rule but is deliberately absent from the map: it never reaches an image, so it
+must not be charged to a shipping ceiling (and it must not inflate the workspace
+total either).  The tool reports ``unsafe-budget`` only when a root *exceeds* its
+ceiling, so removing ``unsafe`` never fails the tool; the one-way half is a test
+that asserts ``measured == ceiling`` for every shipping root, which is what
+forces the map down when sites disappear.  Code gated by
 ``#[cfg(not(target_os = "none"))]`` never reaches the firmware image, so it is
 excluded from the count — but it is *not* exempt from ``static-mut`` or
-``undocumented-unsafe``.  ``ROOT_CRATE_NAMES`` maps the firmware source root to
-its Cargo package name (``rust/src`` is ``tlsr8266_mesh``); crate roots use
-their manifest directory name.
+``undocumented-unsafe``.  Each audited root's package name is read from ``cargo
+metadata``; the only hand-written mapping left is ``rust/src`` →
+``tlsr8266_mesh`` inside [`_crate_name`], used by hermetic CLI runs.
 
 **Known limitation.**  The gate is textual.  It sees the tokens and paths the
 source *writes*, so a ``macro_rules!`` or proc-macro whose expansion names a
@@ -215,18 +218,20 @@ Usage::
 
     python3 sdk/check_layering.py [--src-root PATH] [--crate-root PATH ...]
 
-``--crate-root`` is repeatable.  When omitted, every workspace crate root is
-audited; when given, exactly the named paths are.  Any explicit
-``--src-root``/``--crate-root`` marks the run as hermetic: the Cargo DAG pass,
-the non-shipping classification and the per-crate ratchet are skipped, because
-a fixture tree has no ``Cargo.toml`` and must not be charged to a shipping
-ceiling.  A ``--crate-root`` without ``--src-root`` also drops the firmware
-subsystem pass, because ``--crate-root`` then names exactly the trees to audit.
+``--crate-root`` is repeatable.  When omitted, every workspace member's source
+root is derived from ``cargo metadata`` and audited; when given, exactly the
+named paths are.  Any explicit ``--src-root``/``--crate-root`` marks the run as
+hermetic: the Cargo DAG pass, the non-shipping classification and the per-crate
+ratchet are skipped, because a fixture tree has no ``Cargo.toml`` and must not
+be charged to a shipping ceiling.  A ``--crate-root`` without ``--src-root``
+also drops the firmware subsystem pass, because ``--crate-root`` then names
+exactly the trees to audit.  A ``--src-root`` run still audits the workspace
+crates around it, so a named firmware tree cannot lose the surrounding layout.
 A hermetic run names every pass it skipped on one stdout line
 (``hermetic mode: ... skipped``), so a copy-pasted invocation cannot be
 mistaken for the full gate.  The no-argument form audits the DAG, the
-non-shipping classification, the composition root and all five library crates,
-including the non-shipping fixture product.
+non-shipping classification, the composition root and every other workspace
+member, including the non-shipping fixture product.
 
 Exit codes: ``0`` clean, ``1`` one or more violations in any pass, ``2``
 usage/IO error, a root that was explicitly named but cannot be used, or a Cargo
@@ -252,43 +257,20 @@ import os
 import re
 import subprocess
 import sys
-from typing import Iterator, NamedTuple
+from typing import AbstractSet, Iterator, NamedTuple, Sequence
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)
 DEFAULT_SRC_ROOT = os.path.join(REPO_ROOT, "rust", "src")
-DEFAULT_CRATE_ROOT = os.path.join(REPO_ROOT, "rust", "crates", "mesh-protocol", "src")
-# Every workspace crate audited by the universal pass when `--crate-root` is
-# omitted.  A new crate is added here in the same change that creates it.
-DEFAULT_CRATE_ROOTS = (
-    DEFAULT_CRATE_ROOT,
-    os.path.join(REPO_ROOT, "rust", "crates", "tlsr8266-pac", "src"),
-    os.path.join(REPO_ROOT, "rust", "crates", "tlsr8266-hal", "src"),
-    # C-10 (#72): the radio layer, extracted from the `rust/src/sdk/` tree that
-    # C-10 then deleted.
-    os.path.join(REPO_ROOT, "rust", "crates", "tlsr8266-radio", "src"),
-    os.path.join(REPO_ROOT, "rust", "crates", "tlsr8266-platform", "src"),
-    # F-14 (#125): the non-shipping fixture product, the second `Product` that
-    # proves the platform composes more than the lamp.  It is audited with every
-    # universal rule and its own purity terms, but never charged to the
-    # shipping `unsafe` ratchet (see `NON_SHIPPING_CRATES`).
-    os.path.join(REPO_ROOT, "rust", "crates", "fixture-product", "src"),
-)
-
-# The firmware Cargo package.  Its source root is `rust/src`, so the package
-# name cannot be read off the directory: this map is the one place that knows
-# `rust/src` belongs to `tlsr8266_mesh`.  Every other audited root is
-# `rust/crates/<package>/src` and takes its name from the manifest directory.
-FIRMWARE_CRATE = "tlsr8266_mesh"
-ROOT_CRATE_NAMES = {os.path.normpath(DEFAULT_SRC_ROOT): FIRMWARE_CRATE}
 
 # ---------------------------------------------------------------------------
 # Cargo DAG: (allowed workspace deps, allowed external non-dev, allowed dev).
 # ---------------------------------------------------------------------------
 # `None` is "no ceiling", never "no check": `WORKSPACE_FORBIDDEN_EXTERNAL` still
-# applies, and the firmware crate may never appear as a dependency of a library
-# crate.  A dependency whose name is a workspace member is a workspace edge;
-# everything else is external.  Build-dependencies count as non-dev.
+# applies, and no crate may be a dependency of another when it is a *product*
+# tree (derived by `main` and passed to `audit_cargo_dag`).  A dependency whose
+# name is a workspace member is a workspace edge; everything else is external.
+# Build-dependencies count as non-dev.
 #
 # Why each row is what it is:
 #
@@ -493,7 +475,7 @@ COMPOSITION_ROOT_FILES = frozenset({"app.rs", "irq.rs"})
 # claim table with `const _: () = assert!(claims_are_valid(..))`. These are the
 # HAL calls that *claim* a radio/platform-reserved unit, so the product's own
 # subsystems may not name them: the unit arrives through a platform contract
-# instead (the luminance store, the platform runtime's boot step, ...).
+# instead (the product store, the platform runtime's boot step, ...).
 #
 # `watchdog::wd_clear` is deliberately absent. Clearing the watchdog is the
 # main-loop keepalive every product performs, not a claim on the peripheral; the
@@ -519,11 +501,11 @@ RESERVED_HAL_ENTRY_MODULES = ("spi",)
 # Prefixes: every `crypto::aes*` routine drives the AES unit.
 RESERVED_HAL_ENTRY_PREFIXES = ("crypto::aes",)
 
-# The product subsystems: the layers that compose this lamp above the platform.
-# Their production code may claim `ProductAvailable` units only. The rule is
-# applied to the product tree only — the audited root that holds the composition
-# root — so a workspace crate's own `config` module is not caught by the name alone.
-RESERVED_HAL_OWNERS = frozenset({"light", "product", "app", "irq", "config"})
+# The reserved-peripheral rule is applied to every non-test module of a product
+# tree (`is_product_tree`), whichever product it is and whether or not it ships.
+# A product proves its claim table at compile time and the platform hands each
+# reserved unit over through its own contract; the product's own production code
+# may not seize one behind that table's back.
 
 # One-way ratchet, per crate: lower a ceiling when `unsafe` sites disappear,
 # never raise it.  Every number was measured by running this gate on the tree
@@ -684,23 +666,19 @@ PLATFORM_AUDIT_CRATES = frozenset({"tlsr8266-platform"})
 
 # Firmware module roots audited as *product* code.  The shipping lamp is a
 # product the same way the fixture is; these roots may not name the fixture's
-# vocabulary either.  Selected inside the audited tree that holds the
-# composition root (`product_tree`), so a hermetic `--src-root` fixture gets the
-# same rules as `rust/src`, and keyed by top-level module name so both the
-# directory form (`light/mod.rs`) and the module-file form (`app.rs`) match.
+# vocabulary either.  Selected inside a shipping product tree
+# (`is_product_tree` and not `NON_SHIPPING_CRATES`), so the fixture's own
+# `product` module keeps its own terms, and keyed by top-level module name so
+# both the directory form (`light/mod.rs`) and the module-file form (`app.rs`)
+# match.
 PRODUCT_AUDIT_ROOTS = frozenset({"light", "product"})
 PRODUCT_PURITY_TERMS = (("product-purity", _FIXTURE_PURITY_TERMS),)
 
 # Crates whose *whole* production tree is hook-field-gated: the two layers that
 # must not grow a callback registry.  Selected by crate name, like every other
-# crate-level purity rule.
+# crate-level purity rule.  Every product tree (see `is_product_tree`) is gated
+# the same way over its whole non-test production tree, whichever product it is.
 HOOK_FIELD_GATED_CRATES = frozenset({"tlsr8266-radio", "tlsr8266-platform"})
-# The product modules and the composition root of the tree that holds
-# `app.rs`/`irq.rs`: the layers that used to install hooks into the platform
-# (the deleted `light::set_status_update_hook` registered there).  A
-# `fn(&Spawner)` parameter and `impl Fn` bounds are allowed by the matcher, not
-# by an exemption here.
-HOOK_FIELD_GATED_ROOTS = frozenset({"app", "irq", "light", "product"})
 
 # Crates whose `mesh_protocol` path terms a renaming import would defeat.  Both
 # halves of the split are path rules — the platform must not name
@@ -719,6 +697,17 @@ CI_WORKFLOW_LABEL = os.path.join(".github", "workflows", "ci.yml")
 # Root-module file names: the only files for which "directly under the root"
 # means "the audited root's own module".
 _CRATE_ROOT_FILES = frozenset({"lib.rs", "main.rs"})
+
+# A crate that defines the `entry!` macro is the platform, not a product: the
+# invocation below would otherwise make `tlsr8266-platform` its own product tree.
+# The definition lives in `src/entry.rs`, not `lib.rs`, so every file is scanned.
+_PRODUCT_ENTRY_DEFINITION_RE = re.compile(r"\bmacro_rules!\s+entry\b")
+# A product proves itself by expanding the platform's ABI entry macro in its
+# crate root.  `production_code()` masks comments and string literals, so a doc
+# comment that merely mentions the macro cannot opt a crate in.
+_PRODUCT_ENTRY_INVOCATION_RE = re.compile(
+    r"\btlsr8266_platform\s*::\s*entry\s*!"
+)
 
 _CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 # A module body in its own file is declared from the parent, so the body file
@@ -917,13 +906,68 @@ def load_cargo_metadata(repo_root: str) -> dict:
     return metadata
 
 
+def _package_source_target(package: dict) -> dict | None:
+    """The ``lib`` target, else the ``bin`` target, of one metadata package."""
+    targets = [
+        target
+        for target in package.get("targets", ())
+        if isinstance(target, dict)
+    ]
+    for wanted in ("lib", "bin"):
+        for target in targets:
+            kinds = target.get("kind") or ()
+            if isinstance(kinds, str):
+                kinds = (kinds,)
+            if wanted in kinds:
+                return target
+    return None
+
+
+def workspace_crate_roots(metadata: dict) -> list[tuple[str, str]]:
+    """``(package_name, src_dir)`` for every member in ``cargo metadata`` JSON.
+
+    The audited roots used to be a hand-maintained tuple; they are derived from
+    each member's ``lib`` target ``src_path`` (falling back to a ``bin`` target)
+    so a new crate is audited by existing in the workspace, and a renamed crate
+    cannot silently drop out of the gate.  Raises [`GateError`] when a member has
+    neither target or when the target's source directory does not exist: the
+    root set must not shrink without a failure.
+    """
+    roots: list[tuple[str, str]] = []
+    for package in metadata.get("packages", ()):
+        if not isinstance(package, dict):
+            continue
+        name = package.get("name")
+        if not name:
+            continue
+        target = _package_source_target(package)
+        if target is None:
+            raise GateError(
+                f"workspace member `{name}` has no `lib` or `bin` target"
+            )
+        src_path = target.get("src_path")
+        if not src_path:
+            raise GateError(
+                f"workspace member `{name}` has a target with no `src_path`"
+            )
+        src_dir = os.path.abspath(os.path.dirname(src_path))
+        if not os.path.isdir(src_dir):
+            raise GateError(
+                f"workspace member `{name}` has no source directory at {src_dir}"
+            )
+        roots.append((name, src_dir))
+    return roots
+
+
 def _dependency_kind(dependency: dict) -> str | None:
     """``"dev"``, ``"build"`` or ``None`` (a normal dependency)."""
     kind = dependency.get("kind")
     return kind if kind in ("dev", "build") else None
 
 
-def audit_cargo_dag(metadata: dict) -> list[Violation]:
+def audit_cargo_dag(
+    metadata: dict, *, product_crates: AbstractSet[str] = frozenset()
+) -> list[Violation]:
     """Validate ``cargo metadata --no-deps`` JSON against [`CARGO_DAG`].
 
     Pure: no cargo, no filesystem.  Every violation carries the rule name
@@ -932,11 +976,15 @@ def audit_cargo_dag(metadata: dict) -> list[Violation]:
 
     Rules: the workspace members are exactly the [`CARGO_DAG`] keys; a
     dependency whose name is a member must be on that crate's allowed workspace
-    list (and the firmware crate and every [`NON_SHIPPING_CRATES`] entry may
-    never be one of them); every other dependency must be on the external/dev
-    allowlist, or is a violation when the row has a ceiling; ``mry`` is a
-    violation in every crate and every kind; and the workspace edge graph is
-    acyclic.
+    list, no member may depend (normal, dev or build) on a product tree crate or
+    on a [`NON_SHIPPING_CRATES`] entry; every other dependency must be on the
+    external/dev allowlist, or is a violation when the row has a ceiling;
+    ``mry`` is a violation in every crate and every kind; and the workspace edge
+    graph is acyclic.
+
+    ``product_crates`` is derived by ``main`` from [`workspace_crate_roots`] and
+    [`is_product_tree`], not read from the metadata: a product is a leaf, so no
+    other member may ship on top of it.
     """
     violations: list[Violation] = []
     reported: set[str] = set()
@@ -973,16 +1021,17 @@ def audit_cargo_dag(metadata: dict) -> list[Violation]:
             kind = _dependency_kind(dependency)
             if dependency_name in members:
                 edges[name].add(dependency_name)
-                if dependency_name == FIRMWARE_CRATE:
-                    report(
-                        f"`{name}` may not depend on the firmware crate "
-                        f"`{FIRMWARE_CRATE}`"
-                    )
-                elif dependency_name in NON_SHIPPING_CRATES:
+                if dependency_name in NON_SHIPPING_CRATES:
                     report(
                         f"`{name}` may not depend on the non-shipping crate "
                         f"`{dependency_name}`: it exists to prove the product "
                         "boundary, never to ship"
+                    )
+                elif dependency_name in product_crates:
+                    report(
+                        f"`{name}` may not depend on the product crate "
+                        f"`{dependency_name}`: a product is a leaf, so nothing "
+                        "may ship on top of it"
                     )
                 elif dependency_name not in allowed_workspace:
                     report(
@@ -1375,6 +1424,52 @@ def production_code(text: str) -> str:
     return blank_copy(text, strip_test_code(text, mask_source(text)))
 
 
+def is_product_tree(paths: Sequence[str], root: str) -> bool:
+    """Whether the audited tree at ``root`` is a product.
+
+    A product is a crate that expands the platform's ABI macro
+    ``tlsr8266_platform::entry!`` in its crate root (``lib.rs``, else
+    ``main.rs``): the macro stamps ``irq_handler``/``main_entrypoint``, so the
+    marker cannot be forgotten without failing the link.  The crate that
+    *defines* the macro is the platform, not a product, and it defines it in
+    ``src/entry.rs`` rather than ``lib.rs`` — hence the whole file set is
+    scanned for ``macro_rules! entry`` before the crate root is read.
+
+    Both scans read [`production_code`], so a doc comment or string literal that
+    mentions either form cannot opt a crate in or out.
+    """
+    for path in paths:
+        name = os.fspath(path)
+        if not name.endswith(".rs"):
+            continue
+        with open(name, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        if _PRODUCT_ENTRY_DEFINITION_RE.search(production_code(text)):
+            return False
+    for name in ("lib.rs", "main.rs"):
+        root_module = os.path.join(root, name)
+        if not os.path.isfile(root_module):
+            continue
+        with open(root_module, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        return bool(_PRODUCT_ENTRY_INVOCATION_RE.search(production_code(text)))
+    return False
+
+
+def _module_body_directory(path: str) -> str:
+    """The directory a module body's children live in.
+
+    ``<dir>/mod.rs`` and the crate roots keep children in ``<dir>/``; any other
+    ``<dir>/<stem>.rs`` keeps them in ``<dir>/<stem>/``.  This is the file-level
+    half of [`_module_segments`]'s rule, used by [`test_only_module_files`].
+    """
+    directory = os.path.dirname(path)
+    stem = os.path.splitext(os.path.basename(path))[0]
+    if stem in {"mod", "lib", "main"}:
+        return directory
+    return os.path.join(directory, stem)
+
+
 def test_only_module_files(paths: list[str]) -> set[str]:
     """Resolve every module body declared as ``#[cfg(test)] mod name;``.
 
@@ -1392,6 +1487,13 @@ def test_only_module_files(paths: list[str]) -> set[str]:
       in ``<dir>/``: ``<dir>/tests.rs`` / ``<dir>/tests/mod.rs``;
     - any other ``<dir>/<stem>.rs`` keeps them in ``<dir>/<stem>/``:
       ``<dir>/<stem>/tests.rs`` / ``<dir>/<stem>/tests/mod.rs``.
+
+    A resolved body's own module directory is then closed over whole: its child
+    modules are declared with a plain ``mod name;`` (the parent is already
+    ``#[cfg(test)]``), which Rust only compiles for a test build, so the whole
+    tree is test code.  This is what keeps ``rust/src/wire_contract_tests/`` —
+    an external ``#[cfg(test)] mod wire_contract_tests;`` whose children sit
+    beside ``mod.rs`` — on the same footing as an inline test module.
     """
     known = {os.path.normpath(path) for path in paths}
     found: set[str] = set()
@@ -1404,13 +1506,9 @@ def test_only_module_files(paths: list[str]) -> set[str]:
         except OSError:
             continue
         code = blank_copy(text, mask_source(text))
-        directory = os.path.dirname(path)
-        stem = os.path.splitext(os.path.basename(path))[0]
-        bases = [directory]
-        # `mod.rs` and the crate roots are their own directory; every other file
-        # owns a subdirectory named after it.
-        if stem not in {"mod", "lib", "main"}:
-            bases.append(os.path.join(directory, stem))
+        # The parent may be a `mod.rs`/crate root or any other file; a
+        # declaration is looked for in both of its possible homes.
+        bases = {os.path.dirname(path), _module_body_directory(path)}
         for match in _CFG_TEST_MOD_RE.finditer(code):
             name = match.group(1)
             for base in bases:
@@ -1422,6 +1520,12 @@ def test_only_module_files(paths: list[str]) -> set[str]:
                     if candidate in known and candidate not in found:
                         found.add(candidate)
                         pending.append(candidate)
+                        # The body's own module directory is test code too.
+                        prefix = _module_body_directory(candidate) + os.sep
+                        for other in known:
+                            if other.startswith(prefix) and other not in found:
+                                found.add(other)
+                                pending.append(other)
     return found
 
 
@@ -1732,18 +1836,6 @@ def audit_reserved_peripheral_source(text: str, path: str, owner: str) -> list[V
     return found
 
 
-def _product_owner(module: tuple[str, ...]) -> str | None:
-    """The product subsystem a crate-relative module path belongs to.
-
-    A product subsystem is a top-level module (``light``, ``product``) or a
-    top-level module file (``app``, ``irq``, ``config``); a file nested one or
-    more levels below it belongs to the same subsystem.
-    """
-    if not module:
-        return None
-    return module[0] if module[0] in RESERVED_HAL_OWNERS else None
-
-
 def subsystem_roots(src_root: str) -> dict[str, str]:
     """The real path of every [`SUBSYSTEM_PURITY`] row under ``src_root``.
 
@@ -1836,7 +1928,6 @@ def audit_universal_source(
     module: tuple[str, ...],
     subsystem: str | None = None,
     composition_root: bool = False,
-    product_owner: str | None = None,
 ) -> tuple[list[Violation], int]:
     """Apply every universal rule to one file.
 
@@ -1848,6 +1939,10 @@ def audit_universal_source(
     ``"ota"``); such a file also gets that row's purity rules and, for the leaf
     rows, ``logging-macro``.  ``composition_root`` marks ``app.rs``/``irq.rs``,
     which may not reference the PAC at all.
+
+    The product-tree rules (``reserved-peripheral`` and ``hook-field``) are
+    applied by [`audit_universal`], which resolves the tree's test-module bodies
+    once; this per-file pass takes no product flag.
 
     Returns the violations and the number of production ``unsafe`` tokens, so
     the caller can total the budget across the tree.
@@ -1928,13 +2023,6 @@ def audit_universal_source(
                     match.start(), "logging-macro", match.group(0).replace(" ", "")
                 )
 
-    # The product's own subsystems may not claim a radio/platform-reserved unit
-    # by calling its HAL driver; `product_owner` is `None` for every other tree.
-    if product_owner is not None:
-        collector.found.extend(
-            audit_reserved_peripheral_source(text, path, product_owner)
-        )
-
     collector.found.sort(key=lambda item: (item.line, item.rule, item.violation))
     return collector.found, unsafe_total
 
@@ -1978,32 +2066,17 @@ def _is_composition_root(path: str, root: str) -> bool:
 def _crate_name(root: str) -> str:
     """The Cargo package that owns an audited source root.
 
-    ``rust/src`` belongs to ``tlsr8266_mesh`` and is the one root the directory
-    name cannot answer, so it is resolved through [`ROOT_CRATE_NAMES`]; every
-    other root is ``rust/crates/<package>/src`` and takes the manifest
-    directory's name.
+    Used for the hermetic runs that name a root by path: ``rust/src`` belongs
+    to ``tlsr8266_mesh`` and is the one root the directory name cannot answer,
+    so it is special-cased; every other root is ``rust/crates/<package>/src``
+    and takes the manifest directory's name.  The non-hermetic run derives the
+    package name from ``cargo metadata`` and passes it in, so this fallback is
+    only a convenience for ``--src-root``/``--crate-root`` fixtures.
     """
     normalized = os.path.normpath(os.path.abspath(root))
-    if normalized in ROOT_CRATE_NAMES:
-        return ROOT_CRATE_NAMES[normalized]
+    if normalized == os.path.normpath(os.path.abspath(DEFAULT_SRC_ROOT)):
+        return "tlsr8266_mesh"
     return os.path.basename(os.path.dirname(normalized))
-
-
-def _in_hook_scope(
-    crate_name: str, module: tuple[str, ...], product_tree: bool
-) -> bool:
-    """Whether a file is inside a hook-field-gated scope.
-
-    A gated crate covers its whole tree; the product roots cover the tree that
-    holds the composition root, so ``app.rs`` (``("app",)``) and
-    ``light/fsm.rs`` (``("light", "fsm")``) both match while ``ota/mod.rs``
-    does not.
-    """
-    if crate_name in HOOK_FIELD_GATED_CRATES:
-        return True
-    return (
-        product_tree and bool(module) and module[0] in HOOK_FIELD_GATED_ROOTS
-    )
 
 
 def audit_universal(
@@ -2036,12 +2109,14 @@ def audit_universal(
     disables them, which is what the workspace crate trees want (they have no
     subsystems).
 
-    Every file also gets its crate's [`CRATE_PURITY_TERMS`] rules, the firmware
-    product roots get [`PRODUCT_PURITY_TERMS`], and a [`HOOK_FIELD_GATED_ROOTS`]
-    file gets ``hook-field``.  ``#[cfg(test)] mod name;`` bodies resolved by
-    [`test_only_module_files`] are exempt from the crate purity and logging
-    rules, but never from the universal ones: only production code is what the
-    purity rule is about, and a rejected site is still real Rust.
+    Every file also gets its crate's [`CRATE_PURITY_TERMS`] rules and the
+    shipping product roots get [`PRODUCT_PURITY_TERMS`].  A product tree (see
+    [`is_product_tree`]) has ``reserved-peripheral`` and ``hook-field`` applied
+    to every non-test module, and a [`HOOK_FIELD_GATED_CRATES`] member to every
+    file likewise.  ``#[cfg(test)] mod name;`` bodies resolved by
+    [`test_only_module_files`] are exempt from the crate purity, logging and
+    product-tree rules, but never from the universal ones: only production code
+    is what those rules are about, and a rejected site is still real Rust.
     """
     name = crate_name if crate_name is not None else _crate_name(root)
     ceiling = MAX_PRODUCTION_UNSAFE_BY_CRATE.get(name)
@@ -2061,12 +2136,12 @@ def audit_universal(
     # its own file exempt from the crate purity rules.  It is a per-tree read, so
     # it is done once for every audited root rather than only for the platform.
     test_modules = test_only_module_files(paths)
-    # The product tree is the one audited root that holds the composition root:
-    # only its subsystems are held to the peripheral-claim rule.  The
-    # *shipping*-product audits need one more condition: the fixture product
-    # also owns an `app.rs`/`irq.rs`, and its `product` module is its own, so it
-    # must not be judged as the lamp.
-    product_tree = any(_is_composition_root(path, root) for path in paths)
+    # A product tree is detected from its own crate root, not from the presence
+    # of a composition-root file: the fixture product has one too, and a future
+    # product may lay its modules out differently.  The *shipping*-product audits
+    # need one more condition: the fixture also owns a `product` module, so it
+    # must not be judged with the lamp's purity terms.
+    product_tree = is_product_tree(paths, root)
     shipping_product = product_tree and name not in NON_SHIPPING_CRATES
     for path in paths:
         with open(path, "r", encoding="utf-8") as handle:
@@ -2078,10 +2153,10 @@ def audit_universal(
             module,
             subsystem=_subsystem_of(path, roots),
             composition_root=_is_composition_root(path, root),
-            product_owner=_product_owner(module) if product_tree else None,
         )
         violations.extend(found)
-        if os.path.normpath(path) not in test_modules:
+        in_test_module = os.path.normpath(path) in test_modules
+        if not in_test_module:
             violations.extend(
                 audit_crate_purity_source(text, _display_path(path), name)
             )
@@ -2100,8 +2175,19 @@ def audit_universal(
                 violations.extend(
                     audit_purity_terms_source(text, _display_path(path), rule, terms)
                 )
-        if _in_hook_scope(name, module, shipping_product):
+        # A gated crate is gated whole; a product tree is gated over its
+        # non-test modules.  The two sets are disjoint today, and the single
+        # predicate keeps a future crate in both from being reported twice.
+        if name in HOOK_FIELD_GATED_CRATES or (product_tree and not in_test_module):
             violations.extend(audit_hook_field_source(text, _display_path(path)))
+        if product_tree and not in_test_module:
+            # The owner label is the file's top-level module (`light`, `app`,
+            # ...), or the crate itself for the crate root and any non-module
+            # file, so every product file is claimed by a named layer.
+            owner = module[0] if module else name
+            violations.extend(
+                audit_reserved_peripheral_source(text, _display_path(path), owner)
+            )
         unsafe_total += count
 
     if ratcheted and ceiling is not None and unsafe_total > ceiling:
@@ -2506,15 +2592,12 @@ def rust_files(root: str) -> list[str]:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    default_crates = ", ".join(
-        os.path.relpath(item, REPO_ROOT) for item in DEFAULT_CRATE_ROOTS
-    )
     parser = argparse.ArgumentParser(
         description=(
             "Audit the Cargo workspace DAG, the non-shipping crate "
             "classification, the firmware subsystem isolation and the per-crate "
-            "`unsafe` ratchet over rust/src/ plus every rust/crates/*/src/ "
-            "workspace crate."
+            "`unsafe` ratchet over rust/src/ plus every workspace member's "
+            "source root, derived from `cargo metadata`."
         )
     )
     parser.add_argument(
@@ -2533,10 +2616,10 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "workspace crate source root for the universal pass; repeatable "
-            f"(default: every workspace crate, currently {default_crates}; "
-            "explicit values audit only those paths and skip the Cargo DAG pass, "
-            "the `unsafe` ratchet and — unless `--src-root` is also given — the "
-            "firmware subsystem pass)"
+            "(default: every workspace member's source root, derived from "
+            "`cargo metadata`; explicit values audit only those paths and skip "
+            "the Cargo DAG pass, the `unsafe` ratchet and — unless `--src-root` "
+            "is also given — the firmware subsystem pass)"
         ),
     )
     return parser
@@ -2558,18 +2641,41 @@ def main(argv: list[str] | None = None) -> int:
     # `Cargo.toml`, and its `unsafe` count must not be charged to a shipping
     # ceiling.  Only the no-argument (CI) form runs the full gate.
     hermetic = src_root_given or crate_roots_given
-    # An explicit `--crate-root` names exactly the trees to audit: the default
+    # An explicit `--crate-root` names exactly the trees to audit: the derived
     # list is a convenience for the no-argument run, never an implicit extra
     # root, and the firmware pass then runs only when `--src-root` asks for it.
     run_src = src_root_given or not crate_roots_given
+
+    # The audited roots are derived from `cargo metadata`, loaded once for every
+    # run that includes the workspace (the no-argument form, and a hermetic
+    # `--src-root` run that keeps auditing the workspace crates around it).  A
+    # hermetic `--crate-root` run names exactly its trees and needs no metadata.
+    metadata: dict | None = None
+    derived_roots: list[tuple[str, str]] = []
+    if not crate_roots_given:
+        try:
+            metadata = load_cargo_metadata(REPO_ROOT)
+            derived_roots = workspace_crate_roots(metadata)
+        except GateError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
 
     dag_violations: list[Violation] = []
     fixture_violations: list[Violation] = []
     if not hermetic:
         try:
-            dag_violations = audit_cargo_dag(load_cargo_metadata(REPO_ROOT))
+            # A product tree is a leaf: no other member may depend on it.  The
+            # set is read from the trees, not from a hand-maintained table.
+            product_crates = frozenset(
+                name
+                for name, src_dir in derived_roots
+                if is_product_tree(rust_files(src_dir), src_dir)
+            )
+            dag_violations = audit_cargo_dag(
+                metadata, product_crates=product_crates
+            )
             fixture_violations = audit_non_shipping_fixture(REPO_ROOT)
-        except GateError as exc:
+        except (OSError, UnicodeDecodeError, GateError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
@@ -2588,18 +2694,35 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: no .rs files under {src_root}", file=sys.stderr)
             return 2
 
-    # `(crate name, source root, .rs files)` per audited workspace crate.
+    # `(crate name, source root, .rs files)` per audited workspace crate.  The
+    # tree the firmware pass covers is not audited twice: `rust/src` is one of
+    # the derived roots, and its package name comes from the metadata.
     crate_audits: list[tuple[str, str, list[str]]] = []
-    for value in args.crate_root if crate_roots_given else DEFAULT_CRATE_ROOTS:
+    crate_entries: list[tuple[str | None, str]] = (
+        [(None, value) for value in args.crate_root]
+        if crate_roots_given
+        else [(name, src_dir) for name, src_dir in derived_roots]
+    )
+    for package, value in crate_entries:
         resolved_crate = _resolve(value, "--crate-root")
         if resolved_crate is None:
             return 2
+        if (
+            run_src
+            and os.path.normpath(resolved_crate)
+            == os.path.normpath(src_root)
+        ):
+            continue
         crate_paths = rust_files(resolved_crate)
         if not crate_paths:
             print(f"error: no .rs files under {resolved_crate}", file=sys.stderr)
             return 2
         crate_audits.append(
-            (_crate_name(resolved_crate), resolved_crate, crate_paths)
+            (
+                package if package is not None else _crate_name(resolved_crate),
+                resolved_crate,
+                crate_paths,
+            )
         )
 
     src_violations: list[Violation] = []
@@ -2626,7 +2749,10 @@ def main(argv: list[str] | None = None) -> int:
             )
         for label, crate_root, crate_paths in crate_audits:
             found, _crate_unsafe_total = audit_universal(
-                crate_paths, crate_root, enforce_budget=not hermetic
+                crate_paths,
+                crate_root,
+                crate_name=label,
+                enforce_budget=not hermetic,
             )
             crate_violations.extend(found)
             crate_results.append(

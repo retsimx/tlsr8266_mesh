@@ -62,7 +62,7 @@ From the repository root, run:
 make
 ```
 
-The built firmware will be in the `_build` directory (`_build/lightblemesh` and `_build/lightblemesh.bin`; use `make FEATURES=rtt` for RTT logging and `make check` to run `stack-check` and `image-size-check`). `sdk/build_firmware.py` resolves `llc`, `llvm-link`, `opt`, `ld.lld`, and `llvm-objcopy` from, in order, the `--llc`/`--llvm-link`/`--opt`/`--ld`/`--objcopy` flags, the `LLC`/`LLVM_LINK`/`OPT`/`LLD`/`LLVM_OBJCOPY` environment variables, a `.env` file at the repository root, and finally `../llvm/build-native/bin/<tool>` then `../llvm/build/bin/<tool>`; `LLC=/path/to/llc make` still works because the Makefile forwards these as flags. Repeated `make` runs are incremental thanks to the per-feature manifest cache, and `make bump-version` is the explicit way to bump the lamp's `BUILD_VERSION` (it edits only `rust/src/version.rs`; a product with its own `--version-file` bumps that file itself).
+The built firmware will be in the `_build` directory (`_build/lightblemesh` and `_build/lightblemesh.bin`; use `make FEATURES=rtt` for RTT logging and `make check` to run `stack-check` and `image-size-check`). `sdk/build_firmware.py` resolves `llc`, `llvm-link`, `opt`, `ld.lld`, and `llvm-objcopy` from, in order, the `--llc`/`--llvm-link`/`--opt`/`--ld`/`--objcopy` flags, the `LLC`/`LLVM_LINK`/`OPT`/`LLD`/`LLVM_OBJCOPY` environment variables, a `.env` file at the repository root, and finally `../llvm/build-native/bin/<tool>` then `../llvm/build/bin/<tool>`; `LLC=/path/to/llc make` still works because the Makefile forwards these as flags. Repeated `make` runs are incremental thanks to the per-feature manifest cache, and `make bump-version` is the explicit way to bump the selected product's `BUILD_VERSION`: it edits the file named by `VERSION_FILE` (default `rust/src/version.rs`, so `make bump-version VERSION_FILE=rust/crates/fixture-product/src/version.rs` bumps the fixture instead).
 
 > **Clean builds on toolchain bumps:** Whenever `rust/rust-toolchain.toml` is bumped — especially across Cargo target-layout changes (such as Cargo 1.100+ moving build outputs from `deps/` to `build/<crate>/<hash>/out/`) — run `cd rust && cargo clean` (or `make distclean`) before rebuilding so stale `deps/` artifacts and new `build/` artifacts do not linger together in `rust/target/`. Use `make clean` to wipe `_build` alone, or `make distclean` to wipe `_build` and `rust/target/`.
 
@@ -388,7 +388,7 @@ reliability review.
 
 - **Configuration erase** — `tlsr8266_platform::flash::erase_config_sectors`,
   driven by the factory-reset boot sequence. The whole erase plan (pairing,
-  luminance, device/group, the panic sector, the four free sectors, and the
+  product, device/group, the panic sector, the four free sectors, and the
   reset-count sector last) runs inside one `critical_section::with`. It is safe
   because nothing may run the radio or a timer against a half-erased
   configuration, and the device reboots immediately after the sequence. The

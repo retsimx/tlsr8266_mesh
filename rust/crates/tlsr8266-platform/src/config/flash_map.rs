@@ -32,7 +32,7 @@ pub enum RegionKind {
     Reserved,
     Mac,
     Pairing,
-    Luminance,
+    Product,
     DeviceGroup,
     ResetCount,
     Panic,
@@ -50,8 +50,8 @@ pub struct Region {
 /// The declared layout of the 512 KiB flash.
 ///
 /// This is the single source of every flash address and of every sector's reset
-/// fate: the OTA staging layout, the panic record and the product's luminance
-/// store all read their addresses from here, and one erase plan drives factory
+/// fate: the OTA staging layout, the panic record and the product's own storage
+/// sector all read their addresses from here, and one erase plan drives factory
 /// reset. Ordinary const data, promoted to `'static`, so a caller can hold the
 /// region slice without an allocator.
 #[derive(Clone, Copy, Debug)]
@@ -98,7 +98,7 @@ const REGIONS: &[Region] = &[
         policy: ResetPolicy::Erase,
     },
     Region {
-        kind: RegionKind::Luminance,
+        kind: RegionKind::Product,
         start: 0x78000,
         end: 0x79000,
         policy: ResetPolicy::Erase,
@@ -244,7 +244,7 @@ const fn expected_occurrences(kind: RegionKind) -> u32 {
         | RegionKind::OtaStaging
         | RegionKind::Mac
         | RegionKind::Pairing
-        | RegionKind::Luminance
+        | RegionKind::Product
         | RegionKind::DeviceGroup
         | RegionKind::ResetCount
         | RegionKind::Panic => 1,
@@ -259,7 +259,7 @@ const REGION_KINDS: [RegionKind; 10] = [
     RegionKind::Reserved,
     RegionKind::Mac,
     RegionKind::Pairing,
-    RegionKind::Luminance,
+    RegionKind::Product,
     RegionKind::DeviceGroup,
     RegionKind::ResetCount,
     RegionKind::Panic,
@@ -374,7 +374,7 @@ const fn flash_map_is_valid(regions: &[Region]) -> bool {
         && has_policy(regions, RegionKind::OtaStaging, ResetPolicy::Special)
         && has_policy(regions, RegionKind::ResetCount, ResetPolicy::Special)
         && has_policy(regions, RegionKind::Pairing, ResetPolicy::Erase)
-        && has_policy(regions, RegionKind::Luminance, ResetPolicy::Erase)
+        && has_policy(regions, RegionKind::Product, ResetPolicy::Erase)
         && has_policy(regions, RegionKind::DeviceGroup, ResetPolicy::Erase)
         && has_policy(regions, RegionKind::Panic, ResetPolicy::Erase)
 }

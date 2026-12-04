@@ -123,6 +123,17 @@ def _executable(path: Path) -> Path:
     return tool
 
 
+def _abi_fixture_ir(*extra_lines: str) -> str:
+    """Synthetic linked IR that defines the two required product entry points."""
+    return "\n".join(
+        (
+            "define void @irq_handler() { ret void }",
+            "define void @main_entrypoint() { ret void }",
+            *extra_lines,
+        )
+    ) + "\n"
+
+
 def _artifact(*filenames: Path | str, kind: tuple[str, ...] = ("lib",)) -> str:
     return json.dumps(
         {
@@ -150,8 +161,14 @@ class _RepoCase(_TempCase):
         self.repo = self.root / "repo"
         self.out = self.repo / "_build"
         # rustc emits IR as `<crate>-<hash>.ll`; the rlib carries the `lib` prefix.
-        self.ll_a = _write(self.repo / DEPS_REL / "alpha-11111111.ll", "alpha\n")
-        self.ll_b = _write(self.repo / DEPS_REL / "beta-22222222.ll", "beta\n")
+        self.ll_a = _write(
+            self.repo / DEPS_REL / "alpha-11111111.ll",
+            _abi_fixture_ir("define void @alpha_marker() { ret void }"),
+        )
+        self.ll_b = _write(
+            self.repo / DEPS_REL / "beta-22222222.ll",
+            _abi_fixture_ir("define void @beta_marker() { ret void }"),
+        )
         self.version_rs = _write(
             self.repo / "rust/src/version.rs", "pub const BUILD_VERSION: u32 = 3543;\n"
         )
@@ -802,28 +819,25 @@ class TestManifestAndCache(_RepoCase):
 
         synthetic = _write(
             self.repo / "synthetic.ll",
-            "\n".join(
-                [
-                    "define void @__aeabi_memcpy4() { ret void }",
-                    "declare i8 @_critical_section_1_0_acquire()",
-                    "declare void @_RNvNtCsgudHjhsztDx_4core9panicking5panic_fmt()",
-                    "declare void @_RNvNtCsgudHjhsztDx_4core9panicking18panic_bounds_check()",
-                    "declare void @_RNvNtCsgudHjhsztDx_4core9panicking20panic_cannot_unwind()",
-                    "declare void @_RNvCsk71k48rTdWK_7___rustc17rust_begin_unwind()",
-                    "declare void @rust_eh_personality()",
-                    "declare void @_Unwind_Resume()",
-                    "declare i32 @memcmp(ptr, ptr, i32)",
-                    "declare void @tlsr8266_rf_link_slave_data_write()",
-                    "declare void @tlsr8266_ota_boot_copy()",
-                    "declare void @tlsr8266_pair_write()",
-                    "declare void @tlsr8266_dispatch_ota_write()",
-                    "declare void @tlsr8266_l2cap_att_handler()",
-                    "declare void @_RNvNtCsgudHjhsztDx_4core9panicking23unreachable_default_msg()",
-                    "declare void @_RNvNtNtCsgudHjhsztDx_4core9panicking11panic_const23panic_const_rem_by_zero()",
-                    "define void @unrelated_public_symbol() { ret void }",
-                ]
-            )
-            + "\n",
+            _abi_fixture_ir(
+                "define void @__aeabi_memcpy4() { ret void }",
+                "declare i8 @_critical_section_1_0_acquire()",
+                "declare void @_RNvNtCsgudHjhsztDx_4core9panicking5panic_fmt()",
+                "declare void @_RNvNtCsgudHjhsztDx_4core9panicking18panic_bounds_check()",
+                "declare void @_RNvNtCsgudHjhsztDx_4core9panicking20panic_cannot_unwind()",
+                "declare void @_RNvCsk71k48rTdWK_7___rustc17rust_begin_unwind()",
+                "declare void @rust_eh_personality()",
+                "declare void @_Unwind_Resume()",
+                "declare i32 @memcmp(ptr, ptr, i32)",
+                "declare void @tlsr8266_rf_link_slave_data_write()",
+                "declare void @tlsr8266_ota_boot_copy()",
+                "declare void @tlsr8266_pair_write()",
+                "declare void @tlsr8266_dispatch_ota_write()",
+                "declare void @tlsr8266_l2cap_att_handler()",
+                "declare void @_RNvNtCsgudHjhsztDx_4core9panicking23unreachable_default_msg()",
+                "declare void @_RNvNtNtCsgudHjhsztDx_4core9panicking11panic_const23panic_const_rem_by_zero()",
+                "define void @unrelated_public_symbol() { ret void }",
+            ),
         )
         resolved = build_firmware.resolve_preserve_roots([synthetic])
         self.assertIn("__aeabi_memcpy4", resolved)
@@ -852,6 +866,39 @@ class TestManifestAndCache(_RepoCase):
         api = build_firmware.write_opt_public_api_file(stage, [synthetic])
         self.assertEqual(api, stage / "opt_preserve_api.txt")
         self.assertEqual(api.read_text(encoding="utf-8").splitlines(), resolved)
+
+    def test_missing_irq_handler_definition_raises_build_error(self) -> None:
+        synthetic = _write(
+            self.repo / "missing-irq.ll",
+            "\n".join(
+                (
+                    "define void @main_entrypoint() { ret void }",
+                    # A declaration is not a definition: the ABI root is absent.
+                    "declare void @irq_handler()",
+                )
+            )
+            + "\n",
+        )
+        with self.assertRaises(build_firmware.BuildError) as caught:
+            build_firmware.resolve_preserve_roots([synthetic])
+        self.assertIn("irq_handler", str(caught.exception))
+        self.assertNotIn("main_entrypoint", str(caught.exception))
+
+    def test_missing_main_entrypoint_definition_raises_build_error(self) -> None:
+        synthetic = _write(
+            self.repo / "missing-main.ll",
+            "\n".join(
+                (
+                    "define void @irq_handler() { ret void }",
+                    "declare void @main_entrypoint()",
+                )
+            )
+            + "\n",
+        )
+        with self.assertRaises(build_firmware.BuildError) as caught:
+            build_firmware.resolve_preserve_roots([synthetic])
+        self.assertIn("main_entrypoint", str(caught.exception))
+        self.assertNotIn("irq_handler", str(caught.exception))
 
     def test_resolved_preserve_roots_invalidate_cache_and_hash_file(self) -> None:
         baseline = self.compute()
@@ -1287,7 +1334,7 @@ class TestPipelineCommands(_TempCase):
     def test_linker_script_flag_and_manifest_agree(self) -> None:
         stage = self.root / "_build" / "default"
         linker = _write(self.root / "sdk" / "fixture.link", "ENTRY(reset)\n")
-        ll_path = _write(self.root / "ir" / "alpha-11111111.ll", "alpha\n")
+        ll_path = _write(self.root / "ir" / "alpha-11111111.ll", _abi_fixture_ir())
         tools = {name: Path(f"/tools/{name}") for name in build_firmware.TOOL_ORDER}
         ll_paths = [ll_path]
 

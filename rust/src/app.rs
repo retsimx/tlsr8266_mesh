@@ -159,7 +159,7 @@ mod tests {
     use tlsr8266_platform::api::{
         AdminAction, CredentialChange, PairingEvent, PairingPhase, PlatformEvent, Product,
     };
-    use tlsr8266_platform::flash::luminance::LUMINANCE_SECTOR;
+    use tlsr8266_platform::flash::product_store::PRODUCT_SECTOR;
     use tlsr8266_platform::mesh::addressing::set_device_address;
     use tlsr8266_platform::test_support::{
         enqueue_mesh_tx_for_test, reset_mesh_queues_for_test, rx_capacity_for_test,
@@ -507,7 +507,7 @@ mod tests {
 
         // The light tick saved the luminance entry.
         let mut saved = [0u8; 7];
-        FakeFlash::read_slice(LUMINANCE_SECTOR, &mut saved);
+        FakeFlash::read_slice(PRODUCT_SECTOR, &mut saved);
         assert_eq!(saved[0], 0xA5, "the tick's save path ran");
         // The radio service reached the platform's pairing service: the expired
         // window was settled.

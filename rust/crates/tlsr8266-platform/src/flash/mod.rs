@@ -1,6 +1,6 @@
 //! Flash-side platform helpers that the one flash map drives.
 
-pub mod luminance;
+pub mod product_store;
 
 use tlsr8266_hal::drivers::flash::flash_erase_sector;
 

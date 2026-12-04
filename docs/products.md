@@ -253,12 +253,20 @@ and one byte of state.
    and a loop of `Timer::after(...)` + `runtime::main_loop_iteration::<P>()` +
    its own work. Do not add boot steps around those two calls: the identity
    install, the radio, mesh, security and task order all live inside `start`.
-5. **Teach the gates about the crate** in `sdk/check_layering.py`:
-   `DEFAULT_CRATE_ROOTS` (so the universal rules audit it), `CARGO_DAG` (its
-   workspace and external edges), and either
+5. **Teach the gates about the crate** in `sdk/check_layering.py`: the audited
+   roots need no table entry. `workspace_crate_roots` derives them from
+   `cargo metadata --no-deps`, and a crate is recognised as a product tree
+   because its root module invokes `tlsr8266_platform::entry!` (the crate that
+   defines `macro_rules! entry` is excluded), so the `reserved-peripheral` and
+   `hook-field` rules apply to it automatically. Keep that invocation in
+   `lib.rs` (or `main.rs` for a binary crate): the scan reads only the crate
+   root, so expanding `entry!` from a submodule is not detected and the tree
+   would not get those rules. The remaining per-product items are `CARGO_DAG`
+   (its workspace and external edges),
    `MAX_PRODUCTION_UNSAFE_BY_CRATE` (a shipping product, with its measured
    ceiling) or `NON_SHIPPING_CRATES` (a proof product, with its image stem — see
-   [below](#the-fixture-is-a-proof-not-a-supported-appliance)).
+   [below](#the-fixture-is-a-proof-not-a-supported-appliance)), and the
+   build/baseline surface in the next step.
 6. **Give it a build surface.** Either pass the product inputs per invocation
    (next section) or add a target to the `Makefile` the way `fixture` does. A
    shipping product normally just overrides the four defaults; a second default

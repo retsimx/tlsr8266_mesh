@@ -405,6 +405,231 @@ fn main_loop_iteration_services_the_factory_reset_timing_window() {
     fake_clock::reset();
 }
 
+// --- login window ---------------------------------------------------------
+
+/// `reg_dma_tx_rptr` / `reg_dma_tx_wptr`: the DMA TX ring pointers that
+/// `is_add_packet_buf_ready` and `rf_link_add_tx_packet` read.
+const REG_DMA_TX_RPTR: u32 = 0x52a;
+const REG_DMA_TX_WPTR: u32 = 0x52b;
+/// `reg_dma_tx_fifo`: the DMA TX queue registration write.
+const REG_DMA_TX_FIFO: u32 = 0x52c;
+
+/// How many writes the bank recorded at `offset`.
+fn fifo_writes_at(offset: u32) -> usize {
+    FakeMmio::writes()
+        .iter()
+        .filter(|write| write.addr == offset | REG_BASE_ADDR)
+        .count()
+}
+
+/// Leave `used` slots occupied in the DMA TX ring.
+///
+/// One queued slot is enough room for the terminate packet and skips the
+/// empty-buffer marker `rf_link_add_tx_packet` writes when the ring has nothing
+/// in it, so one registration is exactly one packet.
+fn seed_tx_ring(used: u8) {
+    FakeMmio::set_reg8(REG_DMA_TX_RPTR, 0);
+    FakeMmio::set_reg8(REG_DMA_TX_WPTR, used);
+    FakeMmio::clear_writes();
+}
+
+/// Set the login-window inputs, run one main-loop pass at `now_ticks`, and
+/// return the DMA TX FIFO registrations that pass produced.
+///
+/// `rf_link_slave_proc` also runs in the pass, so callers compare this delta and
+/// never an absolute total.
+fn login_window_pass(security: bool, logged_in: bool, connected: bool, now_ticks: u64) -> usize {
+    crate::test_support::set_connected_for_test::<TestProduct>(connected);
+    crate::mesh::security::set_paired_login(logged_in);
+    crate::mesh::security::set_security_enabled(security);
+
+    fake_clock::set_ticks(now_ticks);
+    FakeMmio::clear_writes();
+    main_loop_iteration::<TestProduct>();
+
+    fifo_writes_at(REG_DMA_TX_FIFO)
+}
+
+/// Reset every process-wide singleton the login-window test touches: the shared
+/// main-loop fixture plus the security, link and ring state it drives directly.
+fn reset_login_window_fixture() {
+    reset_main_loop_fixture();
+    crate::mesh::security::set_security_enabled(false);
+    crate::mesh::security::set_paired_login(false);
+    crate::test_support::set_connected_for_test::<TestProduct>(false);
+    tlsr8266_radio::set_link_connect_tick(0);
+    fake_clock::reset();
+    seed_tx_ring(0);
+}
+
+/// The login window is enforced by the main-loop slice, not by a product.
+///
+/// Every case runs through [`main_loop_iteration::<TestProduct>`], so the
+/// predicate order, the placement after `rf_link_slave_proc` and the "fires
+/// once" consequence of consuming the connect tick are all proven through the
+/// real slice.
+#[test]
+fn auth_window_rule() {
+    /// The window in microseconds, and the margin either side of it the design
+    /// names (59.9 s and 60.1 s).
+    const AUTH_WINDOW_US: u64 = AUTH_WINDOW_S as u64 * 1_000_000;
+    const MARGIN_US: u64 = 100_000;
+    /// Ticks in one microsecond on the host's 32 MHz system clock.
+    const TICKS_PER_US: u64 = tlsr8266_hal::mcu::clock::CLOCK_SYS_CLOCK_1US as u64;
+    /// The connect tick: far enough below the 32-bit wrap that the 60 s window
+    /// cannot wrap during the test.
+    const CONNECT_TICK: u32 = 1_000_000;
+    /// A ring with one queued slot: room for the packet, no empty marker.
+    const ONE_QUEUED_SLOT: u8 = 1;
+    /// `is_add_packet_buf_ready` is false at three used slots.
+    const FULL_TX_RING: u8 = 3;
+
+    assert_eq!(AUTH_WINDOW_S, 60, "the documented login window is 60 s");
+
+    let ticks_at = |us: u64| CONNECT_TICK as u64 + us * TICKS_PER_US;
+    let inside = ticks_at(AUTH_WINDOW_US - MARGIN_US);
+    let outside = ticks_at(AUTH_WINDOW_US + MARGIN_US);
+
+    reset_login_window_fixture();
+
+    // 1. Security on, not logged in, connected at T: silent inside the window,
+    //    one termination just after it.
+    tlsr8266_radio::set_link_connect_tick(CONNECT_TICK);
+    seed_tx_ring(ONE_QUEUED_SLOT);
+    assert_eq!(
+        login_window_pass(true, false, true, inside),
+        0,
+        "a link still inside the window must not be terminated"
+    );
+    seed_tx_ring(ONE_QUEUED_SLOT);
+    assert_eq!(
+        login_window_pass(true, false, true, outside),
+        1,
+        "an unauthenticated link past the window must queue LL_TERMINATE_IND"
+    );
+    assert_eq!(
+        tlsr8266_radio::link_connect_tick(),
+        0,
+        "the termination consumes the connect tick so the rule fires once"
+    );
+
+    // 2. Logged in at T + 10 s and still logged in at T + 70 s: none.
+    tlsr8266_radio::set_link_connect_tick(CONNECT_TICK);
+    seed_tx_ring(ONE_QUEUED_SLOT);
+    assert_eq!(
+        login_window_pass(true, true, true, ticks_at(10_000_000)),
+        0,
+        "a logged-in link must never be terminated"
+    );
+    seed_tx_ring(ONE_QUEUED_SLOT);
+    assert_eq!(
+        login_window_pass(true, true, true, ticks_at(70_000_000)),
+        0,
+        "a logged-in link past the window is unaffected"
+    );
+
+    // 3. The same link loses its login after the window: one termination on the
+    //    next pass.
+    seed_tx_ring(ONE_QUEUED_SLOT);
+    assert_eq!(
+        login_window_pass(true, false, true, ticks_at(70_000_000)),
+        1,
+        "a login revoked after the window is terminated on the next pass"
+    );
+
+    // 4. Security off at T + 70 s: the rule does not run.
+    tlsr8266_radio::set_link_connect_tick(CONNECT_TICK);
+    seed_tx_ring(ONE_QUEUED_SLOT);
+    assert_eq!(
+        login_window_pass(false, false, true, ticks_at(70_000_000)),
+        0,
+        "the rule is gated on security being enabled"
+    );
+
+    // 5. No link, and separately no recorded connect tick: none.
+    tlsr8266_radio::set_link_connect_tick(CONNECT_TICK);
+    seed_tx_ring(ONE_QUEUED_SLOT);
+    assert_eq!(
+        login_window_pass(true, false, false, ticks_at(70_000_000)),
+        0,
+        "with no connection there is no link to terminate"
+    );
+    assert_eq!(
+        tlsr8266_radio::link_connect_tick(),
+        CONNECT_TICK,
+        "dropping the connection must not fabricate a connect tick"
+    );
+    tlsr8266_radio::set_link_connect_tick(0);
+    seed_tx_ring(ONE_QUEUED_SLOT);
+    assert_eq!(
+        login_window_pass(true, false, true, ticks_at(70_000_000)),
+        0,
+        "with no connect tick the window never opened"
+    );
+
+    // 6. After the termination pass the tick is 0 and a further pass queues
+    //    nothing: the rule fires once.
+    tlsr8266_radio::set_link_connect_tick(CONNECT_TICK);
+    seed_tx_ring(ONE_QUEUED_SLOT);
+    assert_eq!(
+        login_window_pass(true, false, true, outside),
+        1,
+        "the window fires on an unauthenticated link"
+    );
+    assert_eq!(
+        tlsr8266_radio::link_connect_tick(),
+        0,
+        "the termination consumes the connect tick"
+    );
+    seed_tx_ring(ONE_QUEUED_SLOT);
+    assert_eq!(
+        login_window_pass(true, false, true, ticks_at(AUTH_WINDOW_US + 2 * MARGIN_US)),
+        0,
+        "a further pass with no connect tick must queue nothing"
+    );
+
+    // 7. A full TX ring defers: nothing queued, the connect tick survives, and
+    //    the next pass after the ring drains queues one terminate.
+    tlsr8266_radio::set_link_connect_tick(CONNECT_TICK);
+    seed_tx_ring(FULL_TX_RING);
+    assert_eq!(
+        login_window_pass(true, false, true, outside),
+        0,
+        "a full TX FIFO must defer the termination to a later pass"
+    );
+    assert_eq!(
+        tlsr8266_radio::link_connect_tick(),
+        CONNECT_TICK,
+        "a deferred termination keeps the connect tick so the pass retries"
+    );
+
+    // The ring drains. Starting from empty, `rf_link_add_tx_packet` writes the
+    // DMA empty marker before the packet (the radio facade test pins that), so
+    // two registrations are exactly one terminate packet.
+    seed_tx_ring(0);
+    assert_eq!(
+        login_window_pass(true, false, true, ticks_at(AUTH_WINDOW_US + 2 * MARGIN_US)),
+        2,
+        "the drained ring queues exactly one terminate packet: empty marker plus packet"
+    );
+    assert_eq!(
+        tlsr8266_radio::link_connect_tick(),
+        0,
+        "the retried termination consumes the connect tick"
+    );
+
+    // The suite runs `--test-threads=1`: leave every static this test touched at
+    // its power-on value, including the radio's post-termination deadline armed
+    // by the termination passes above.
+    crate::mesh::security::set_security_enabled(false);
+    crate::mesh::security::set_paired_login(false);
+    crate::test_support::set_connected_for_test::<TestProduct>(false);
+    tlsr8266_radio::set_link_connect_tick(0);
+    crate::reset_radio_state_for_test();
+    fake_clock::reset();
+    FakeMmio::reset();
+}
+
 // --- shared fixtures ------------------------------------------------------
 
 /// The host-test mesh defaults `platform_init` installs.

@@ -68,6 +68,22 @@ pub(crate) static PAIR_LOGIN_OK: AtomicBool = AtomicBool::new(false);
 /// Global security enable flag: when true, packets are encrypted.
 pub(crate) static SECURITY_ENABLE: AtomicBool = AtomicBool::new(false);
 
+/// How long a newly connected central has to log in before the platform drops
+/// the link, in seconds. Enforced on every main-loop pass.
+///
+/// The rule is "not logged in at the check, measured from connect": a central
+/// that never logs in is terminated 60 s after connecting, and a live link whose
+/// login is revoked after 60 s is terminated on the next pass. Logged-in links
+/// are unaffected.
+///
+/// The reference is the radio's connect tick on the 32 MHz system clock, which
+/// wraps every ~134.2 s. A never-logged-in link is terminated at 60 s as
+/// specified; a login revoked more than ~134 s after connect can be detected up
+/// to ~60 s late (until the wrapped difference passes 60 s again). Accepted;
+/// carrying a 64-bit deadline here would cost a critical section on the hot
+/// path for no security gain.
+pub const AUTH_WINDOW_S: u32 = 60;
+
 /// Access code derived from the mesh name and password; the radio filters mesh
 /// traffic on it.
 pub(crate) static PAIR_AC: AtomicU32 = AtomicU32::new(0);

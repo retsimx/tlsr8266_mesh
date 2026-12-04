@@ -2,8 +2,6 @@
 // `mesh_protocol::legacy::*` and platform facts in `mesh_protocol::platform`;
 // the layers above import those directly, so the radio re-exports none of them.
 
-pub const AUTH_TIME: u32 = 60;
-
 pub const LIGHT_RX_BUFF_COUNT: usize = 8;
 pub const BLT_FIFO_TX_PACKET_COUNT: usize = 12;
 
@@ -444,7 +442,6 @@ mod tests {
     /// * Constants must match hardware and protocol requirements
     #[test]
     fn test_light_constants() {
-        assert_eq!(AUTH_TIME, 60);
         assert_eq!(UPDATE_CONNECT_PARA_DELAY_MS, 1000);
 
         // Buffer size constants

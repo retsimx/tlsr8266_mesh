@@ -721,6 +721,7 @@ mod tests {
     use super::*;
     use crate::coex::STUB_ACCESS_CODE;
     use crate::coex::STUB_SECURITY_ON;
+    use crate::irq::connection::BLE_TERMINATE_ARMED_TICK;
     use crate::rf::drv_8266::BLE_SCAN_RESPONSE_INTERVAL_US;
     use mesh_protocol::packet_types::{Packet, PacketLlInit};
     use tlsr8266_hal::mcu::clock::{fake_clock, CLOCK_SYS_CLOCK_1US};
@@ -788,6 +789,7 @@ mod tests {
         BLE_PERIPHERAL_WINDOW_OFFSET.set(0);
         LIGHT_CONN_SN_MASTER.set(0);
         SLAVE_CONNECTED_TICK.set(0);
+        BLE_TERMINATE_ARMED_TICK.set(0);
         STUB_SECURITY_ON.set(false);
         BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP.set(0);
         SLAVE_LINK_INTERVAL.set(0);

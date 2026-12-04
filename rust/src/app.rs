@@ -172,7 +172,7 @@ mod tests {
         pair_setting_flag, set_pair_setting_flag, set_paired_login_for_test, set_security_enabled,
         PairAuthState,
     };
-    use tlsr8266_radio::set_first_connection_timestamp;
+    use tlsr8266_radio::set_link_connect_tick;
 
     /// Deliver one platform pairing event through the product seam.
     fn deliver_pairing_event(event: PairingEvent) {
@@ -237,7 +237,7 @@ mod tests {
     fn reset_test_globals() {
         set_security_enabled(false);
         set_paired_login_for_test(false);
-        set_first_connection_timestamp(0);
+        set_link_connect_tick(0);
         tlsr8266_platform::runtime::reset_drop_deltas_for_test();
     }
 

@@ -521,9 +521,10 @@ normative — design 018 §5):
     edges are the platform's `RadioCoexistence` implementation rather than a
     registry. The only injection before `rf_drv_init(true)` is the
     `install_config` call in the next step.
-12. **Radio config and GATT identity** — `tlsr8266_platform::install_config(FIRMWARE_IDENTITY, RADIO_CONFIG)`
-    installs the radio config, remembers the product's `FirmwareIdentity` and
-    seeds the pairing credentials and the platform-owned GATT identity buffers,
+12. **Radio config and GATT identity** — `tlsr8266_platform::install_config(FIRMWARE_IDENTITY, MESH_DEFAULTS)`
+    installs `RadioConfig { vendor_id }` from the identity, remembers the
+    product's `FirmwareIdentity` and `MeshDefaults`, and seeds the pairing
+    credentials and the platform-owned GATT identity buffers,
     so the first advertisement carries the vendor id and the first GATT read the
     configured names and version. There is no separate GATT profile
     initialisation call: the 28-handle profile is a compile-time `.rodata`
@@ -1133,11 +1134,47 @@ The device uses `ADV_IND` (connectable undirected advertising, type 0x00) with s
 
 | Type | Value | Description |
 |------|-------|-------------|
-| 0x09 | Complete Local Name | Mesh network name |
-| 0xFF | Manufacturer Specific | Mesh-specific data |
+| 0x01 | Flags | `0x05` (LE General Discoverable, BR/EDR not supported) |
+| 0x09 | Complete Local Name | Mesh network name (pairing republishes it) |
+| 0xFF | Manufacturer Specific | The 8-byte `AdvPrivate` payload below |
 | UUID | (inserted at offset 3) | Service UUID |
 
 `MAX_ADV_DATA_LEN = 0x25 (37)` = maximum rf_len.
+
+**The platform builds both payloads.** `tlsr8266_platform::advertising` composes
+the primary advertisement's manufacturer block and the scan-response block from
+the installed `FirmwareIdentity`, `addressing::mac_id()` and
+`addressing::device_address()`; no product or radio code composes these bytes.
+`advertising::publish()` installs the 8 manufacturer bytes, and `pair_update_key`
+republishes the name together with those same bytes, so a pairing name change
+cannot drop the identity payload. `PlatformRadio::link_identity` hands the radio
+both blocks.
+
+**Manufacturer data (`AdvPrivate`, 8 bytes, AD type 0xFF):**
+
+| Offset | Size | Field | Value |
+|--------|------|-------|-------|
+| 0 | 2 | `manufacture_id` | `identity.vendor_id` (LE) |
+| 2 | 2 | `mesh_product_uuid` | `identity.vendor_id` (LE) |
+| 4 | 4 | `mac_address` | `mac[0..4]` (LE) |
+
+**Scan response payload (`AdvRspPrivate`, 29 bytes, after the `0xFF1E` handle):**
+
+| Offset | Size | Field | Value |
+|--------|------|-------|-------|
+| 0 | 2 | `manufacture_id` | `identity.vendor_id` (LE) |
+| 2 | 2 | `mesh_product_uuid` | `identity.vendor_id` (LE) |
+| 4 | 4 | `mac_address` | `mac[0..4]` (LE) |
+| 8 | 2 | `product_uuid` | `identity.product_id` (LE) |
+| 10 | 1 | `status` | `0x01` |
+| 11 | 2 | `device_address` | live `addressing::device_address()` (LE) |
+| 13 | 16 | `rsv` | `00 01 02 … 0f` |
+
+The lamp's `product_id` is `0x0002`, so its advertisement and scan-response bytes
+are unchanged. The fixture sets its own vendor id `0x02A5` and `product_id
+0x0001`, so it advertises its own MAC prefix, `product_uuid 0x0001` and the
+`00..0f` reserved block instead of the MAC `0` and `0x1234` the radio statics
+used to serve.
 
 ### 8.3 Channel Sequence
 
@@ -1176,7 +1213,7 @@ After the third channel, a short delay transitions to mesh listening:
      - `adv_a` = MAC address.
      - `handle` = 0xFF1E (mesh handle).
      - `device_address` = current `DEVICE_ADDRESS`.
-     - Append `ADV_RSP_PRI_DATA`.
+     - Append the platform's 29-byte `AdvRspPrivate` block (§8.2).
    - Schedule TX: write `reg_rf_sched_tick = rx_time + BLE_SCAN_RESPONSE_INTERVAL_US × 32`.
    - Set `reg_rf_mode_control = 0x85` (SRX2TX mode).
    - Point DMA3 to response packet.
@@ -1564,7 +1601,7 @@ referenced as `PlatformGatt::<P>::LEGACY_ATTRS`, a promoted const in `.rodata`.
 The platform profile adds no GATT SRAM; its only mutable GATT bytes are the
 identity, CCCD, status and SPP buffers in
 `tlsr8266-platform/src/gatt/base.rs`, seeded by
-`tlsr8266_platform::install_config` from the `FirmwareIdentity` and `RadioConfig`.
+`tlsr8266_platform::install_config` from the `FirmwareIdentity`.
 A product's rows may own their own statics: the fixture keeps its CCCD's two
 bytes in `fixture-product`, not in the platform.
 
@@ -1587,9 +1624,9 @@ attribute the device serves.
 | 8 | 0x2803 | Characteristic | 1/1 | FW Revision properties (0x02) | `Static` | — |
 | 9 | 0x2A26 | Char Value | 4/4 | Firmware version (BUILD_VERSION) | `Platform(FirmwareVersion)` | — |
 | 10 | 0x2803 | Characteristic | 1/1 | Manufacturer Name properties (0x02) | `Static` | — |
-| 11 | 0x2A29 | Char Value | 11/16 | Manufacturer name (MESH_NAME) | `Platform(ManufacturerName)` | — |
+| 11 | 0x2A29 | Char Value | 6/16 | Manufacturer name (`identity.manufacturer`, "Telink") | `Platform(ManufacturerName)` | — |
 | 12 | 0x2803 | Characteristic | 1/1 | Model Number properties (0x02) | `Static` | — |
-| 13 | 0x2A24 | Char Value | 12/12 | "model id 123" | `Platform(ModelNumber)` | — |
+| 13 | 0x2A24 | Char Value | 6/12 | Model number (`identity.model`, "tLight") | `Platform(ModelNumber)` | — |
 | 14 | 0x2803 | Characteristic | 1/1 | HW Revision properties (0x02) | `Static` | — |
 | 15 | 0x2A27 | Char Value | 4/4 | 0x22222222 | `ConstValue` | — |
 | 16 | 128-bit | Primary Service | 16/16 | Telink SPP Service | `ConstValue` | — |
@@ -1624,8 +1661,9 @@ mutation (handle 1 is silent) and write commands are silent, matching the
 deployed firmware. The notable platform bindings are:
 
 - `Platform(DeviceName)`, `Platform(ManufacturerName)`, `Platform(FirmwareVersion)`
-  and `Platform(ModelNumber)` are read-only; the first two serve the clamped
-  dynamic lengths above.
+  and `Platform(ModelNumber)` are read-only. The three strings are the
+  identity's `name`, `manufacturer` and `model`, each clamped to its row's
+  `max_len` (19, 16 and 12); the firmware revision is the 4-byte build word.
 - `Platform(MeshStatus)` writes are gated by
   `PlatformRadio::<P>::session_authenticated()`; a short write sets the enable
   flag and a longer one applies the node mask.

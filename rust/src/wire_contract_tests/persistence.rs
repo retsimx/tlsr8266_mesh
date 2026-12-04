@@ -10,14 +10,16 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use tlsr8266_hal::drivers::flash::fake_flash::{FakeFlash, FakeFlashMode};
 use tlsr8266_hal::mcu::crypto::{encode_password, fake_crypto};
 use tlsr8266_pac::fake_mmio::FakeMmio;
-use tlsr8266_platform::config::{RegionKind, FLASH_MAP};
+use tlsr8266_platform::config::{MeshDefaults, RegionKind, FLASH_MAP};
 use tlsr8266_platform::mesh::addressing::set_validation_pending;
 use tlsr8266_platform::mesh::persistence::{pair_save_key, write_out_of_mesh_credentials};
-use tlsr8266_platform::mesh::security::{pair_config_defaults, pair_config_encode_key};
+use tlsr8266_platform::mesh::security::{
+    mesh_defaults, pair_config_defaults, pair_config_encode_key,
+};
 use tlsr8266_platform::{
     reset_radio_state_for_test, set_mesh_pair_enabled, set_pair_credentials, PairStateData,
 };
-use tlsr8266_radio::{flash_config_index, radio_config, set_flash_config_index, RadioConfig};
+use tlsr8266_radio::{flash_config_index, set_flash_config_index};
 
 /// Datasheet offsets of the two SPI registers the flash driver drives.
 const REG_MASTER_SPI_DATA: u32 = 0x0c;
@@ -96,12 +98,12 @@ fn reset_host_fakes() {
 }
 
 /// The encoded password `write_out_of_mesh_credentials` derives from the
-/// active configuration, computed with the same real AES path.
-fn expected_encoded_password(cfg: &RadioConfig) -> [u8; 16] {
+/// installed mesh defaults, computed with the same real AES path.
+fn expected_encoded_password(cfg: &MeshDefaults) -> [u8; 16] {
     let key = pair_config_encode_key();
     let mut password = [0u8; 16];
-    let len = min(cfg.default_mesh_pwd.len(), password.len());
-    password[..len].copy_from_slice(&cfg.default_mesh_pwd.as_bytes()[..len]);
+    let len = min(cfg.pwd.len(), password.len());
+    password[..len].copy_from_slice(&cfg.pwd.as_bytes()[..len]);
     encode_password(&key, &password)
 }
 
@@ -115,7 +117,7 @@ fn pairing_sector() -> u32 {
 #[test]
 fn write_out_of_mesh_credentials_writes_all_four_blocks() {
     reset_host_fakes();
-    let cfg = radio_config();
+    let cfg = mesh_defaults();
     let slot = pairing_sector();
 
     let mut expected_name = [0u8; 16];
@@ -154,7 +156,7 @@ fn write_out_of_mesh_credentials_withholds_the_flag_when_a_payload_write_fails()
     FakeFlash::set_mode(FakeFlashMode::SpiRegisters);
     let _restore = RestoreInMemoryFlash;
 
-    let cfg = radio_config();
+    let cfg = mesh_defaults();
     let slot = pairing_sector();
 
     // The name block (+16) is the last payload block: let the LTK and the

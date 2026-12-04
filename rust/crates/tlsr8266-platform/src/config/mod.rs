@@ -13,7 +13,7 @@ mod peripheral;
 pub use flash_map::{
     FlashMap, Region, RegionKind, ResetErasePlan, ResetPolicy, FLASH_END, FLASH_MAP, SECTOR_SIZE,
 };
-pub use identity::{FirmwareIdentity, PANIC_SECTOR, PANIC_VALID_FLAG};
+pub use identity::{FirmwareIdentity, MeshDefaults, PANIC_SECTOR, PANIC_VALID_FLAG};
 pub use peripheral::{
     claims_are_valid, class_of, gpio_pin, PeripheralClaim, PeripheralClass, PeripheralId,
 };

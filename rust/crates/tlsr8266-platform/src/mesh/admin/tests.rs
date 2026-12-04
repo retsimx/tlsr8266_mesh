@@ -269,13 +269,13 @@ fn kick_out_unknown_reason_falls_back_to_out_of_mesh() {
 #[test]
 fn kick_out_out_of_mesh_erases_then_writes_credentials() {
     reset();
-    let cfg = radio_config();
+    let mesh = crate::mesh::security::mesh_defaults();
     let (_, _, ltk) = crate::mesh::security::pair_config_defaults();
     let mut expected_name = [0u8; 16];
-    let name = cfg.out_of_mesh_name.as_bytes();
+    let name = mesh.out_of_mesh_name.as_bytes();
     expected_name[..name.len().min(16)].copy_from_slice(&name[..name.len().min(16)]);
     let mut password = [0u8; 16];
-    let pwd = cfg.default_mesh_pwd.as_bytes();
+    let pwd = mesh.pwd.as_bytes();
     password[..pwd.len().min(16)].copy_from_slice(&pwd[..pwd.len().min(16)]);
     let expected_password = tlsr8266_hal::mcu::crypto::encode_password(
         &crate::mesh::security::pair_config_encode_key(),
@@ -290,8 +290,8 @@ fn kick_out_out_of_mesh_erases_then_writes_credentials() {
 
     assert_eq!(FakeFlash::erase_count(0x77000), 1);
     let mut expected_flags = [0u8; 16];
-    expected_flags[0] = cfg.pair_valid_flag;
-    expected_flags[15] = cfg.pair_valid_flag;
+    expected_flags[0] = mesh.pair_valid_flag;
+    expected_flags[15] = mesh.pair_valid_flag;
     expected_flags[1] = 1;
     assert_eq!(flash_block(0x77000), expected_flags);
     assert_eq!(flash_block(0x77010), expected_name);

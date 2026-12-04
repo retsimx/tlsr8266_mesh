@@ -7,12 +7,14 @@ mod compat_fixture {
     ));
 }
 
-use crate::light::effects::{adv_private_to_bytes, build_vendor_adv_data};
 use crate::product::LightProduct;
 use compat_fixture::Parser;
 use mesh_protocol::crc::crc16;
 use tlsr8266_hal::drivers::flash::fake_flash::FakeFlash;
+use tlsr8266_platform::advertising::{payloads, private_bytes, scan_response_bytes};
 use tlsr8266_platform::gatt::PlatformGatt;
+use tlsr8266_platform::mesh::addressing::{device_address, mac_id, set_device_address, set_mac_id};
+use tlsr8266_platform::mesh::admin::{firmware_identity, set_firmware_identity};
 use tlsr8266_radio::{AttrRole, AttrUuid};
 
 #[test]
@@ -210,27 +212,44 @@ fn ota_flash_regions_advertising_and_sram_match_fixture() {
     assert_eq!(dev_addr, [0x1f, 0x00]);
     assert_eq!(build_version, [0x78, 0x56, 0x34, 0x12]);
 
-    let mac_id = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
-    let (pri, rsp) = build_vendor_adv_data(mac_id, 0x0211, 0x001f);
+    // The advertisement and scan response are built by the platform from the
+    // installed identity, the loaded MAC and the live device address. Seeding
+    // the shipped lamp identity means this pins exactly what the image
+    // advertises: the fixture bytes below are the lamp's wire contract.
     assert_eq!(
-        adv_private_to_bytes(&pri),
-        p.bytes("advertising.private.bytes").unwrap().as_slice()
+        crate::app::FIRMWARE_IDENTITY.vendor_id,
+        0x0211,
+        "the lamp's manufacturer id is the fixture's"
+    );
+    assert_eq!(
+        crate::app::FIRMWARE_IDENTITY.product_id,
+        0x0002,
+        "the lamp's scan-response product uuid is the fixture's 00 02"
     );
 
-    let mut rsp_bytes = [0u8; 29];
-    rsp_bytes[0..2].copy_from_slice(&rsp.manufacture_id.to_le_bytes());
-    rsp_bytes[2..4].copy_from_slice(&rsp.mesh_product_uuid.to_le_bytes());
-    rsp_bytes[4..8].copy_from_slice(&rsp.mac_address.to_le_bytes());
-    rsp_bytes[8..10].copy_from_slice(&rsp.product_uuid.to_le_bytes());
-    rsp_bytes[10] = rsp.status;
-    rsp_bytes[11..13].copy_from_slice(&rsp.device_address.to_le_bytes());
-    rsp_bytes[13..29].copy_from_slice(&rsp.rsv);
+    let previous_identity = firmware_identity();
+    let previous_mac = mac_id();
+    let previous_address = device_address();
+    let lamp_mac = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+    set_firmware_identity(crate::app::FIRMWARE_IDENTITY);
+    set_mac_id(lamp_mac);
+    set_device_address(0x001f);
+
+    let (private, scan_rsp) = payloads();
     assert_eq!(
-        rsp_bytes.as_slice(),
+        private_bytes(&private).as_slice(),
+        p.bytes("advertising.private.bytes").unwrap().as_slice()
+    );
+    assert_eq!(
+        scan_response_bytes(&scan_rsp).as_slice(),
         p.bytes("advertising.scan_rsp.private_bytes")
             .unwrap()
             .as_slice()
     );
+
+    set_firmware_identity(previous_identity);
+    set_mac_id(previous_mac);
+    set_device_address(previous_address);
 
     assert_eq!(
         p.bytes("advertising.init_flags").unwrap(),

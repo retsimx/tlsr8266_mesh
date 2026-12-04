@@ -29,9 +29,7 @@ use std::sync::Mutex;
 use mesh_protocol::packet_types::{Packet, PacketAttRawValue, PacketL2capHead};
 use tlsr8266_radio::GattServer;
 
-use super::{
-    base, clear_pending_notifications, seed_identity, set_spp_command_for_test, PlatformGatt,
-};
+use super::{clear_pending_notifications, seed_identity, set_spp_command_for_test, PlatformGatt};
 use crate::test_product::TestProduct;
 
 static GATT_SERIAL: Mutex<()> = Mutex::new(());
@@ -42,9 +40,23 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
+/// The deployed product composition the response matrix is pinned against: the
+/// device name, DIS manufacturer name, model number and build version the lamp
+/// installs at boot.
+fn canonical_identity() -> crate::config::FirmwareIdentity {
+    crate::config::FirmwareIdentity {
+        name: b"Telink tLight",
+        manufacturer: "Telink",
+        model: "tLight",
+        firmware_version: 0,
+        ..crate::config::FirmwareIdentity::default()
+    }
+}
+
 /// Restore every GATT-owned global, then serve the power-on defaults.
 fn reset_gatt() {
     super::base::reset_identity_for_test();
+    seed_identity(&canonical_identity());
     // A notification queued by an earlier test must not reach the next one.
     clear_pending_notifications();
 }

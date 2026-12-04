@@ -66,8 +66,8 @@ class GattFixtureTests(unittest.TestCase):
             GATT.as_str(f"{prefix}.behavior")
 
         self.assertEqual(GATT.as_bytes("gatt.row.03.value"), b"Telink tLight")
-        self.assertEqual(GATT.as_bytes("gatt.row.11.value"), b"out_of_mesh")
-        self.assertEqual(GATT.as_bytes("gatt.row.13.value"), b"model id 123")
+        self.assertEqual(GATT.as_bytes("gatt.row.11.value"), b"Telink")
+        self.assertEqual(GATT.as_bytes("gatt.row.13.value"), b"tLight")
         self.assertEqual(GATT.as_bytes("gatt.row.19.value"), bytes((0x01, 0x00)))
         self.assertEqual(GATT.as_bytes("gatt.row.21.value"), bytes(16))
         self.assertEqual(GATT.as_bytes("gatt.row.24.value"), b"\xe0" * 16)

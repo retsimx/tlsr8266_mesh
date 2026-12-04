@@ -17,32 +17,15 @@ pub struct PlatformRadio<P: Product>(PhantomData<P>);
 
 impl<P: Product> RadioCoexistence for PlatformRadio<P> {
     fn link_identity() -> LinkIdentity {
-        let (private, scan) = tlsr8266_radio::adv_private_data();
-        let vendor_id = tlsr8266_radio::radio_config().vendor_id;
+        let (private, scan) = crate::advertising::payloads();
+        let vendor_id = private.manufacture_id;
         let device_address = crate::mesh::addressing::device_address();
 
         let mut adv_payload = [0u8; 31];
-        let manufacture_id = private.manufacture_id;
-        let mesh_product_uuid = private.mesh_product_uuid;
-        let mac_address = private.mac_address;
-        adv_payload[0..2].copy_from_slice(&manufacture_id.to_le_bytes());
-        adv_payload[2..4].copy_from_slice(&mesh_product_uuid.to_le_bytes());
-        adv_payload[4..8].copy_from_slice(&mac_address.to_le_bytes());
+        adv_payload[..8].copy_from_slice(&crate::advertising::private_bytes(&private));
 
         let mut scan_rsp_payload = [0u8; 31];
-        let rsp_manufacture = scan.manufacture_id;
-        let rsp_uuid = scan.mesh_product_uuid;
-        let rsp_mac = scan.mac_address;
-        let product_uuid = scan.product_uuid;
-        let status = scan.status;
-        let rsv = scan.rsv;
-        scan_rsp_payload[0..2].copy_from_slice(&rsp_manufacture.to_le_bytes());
-        scan_rsp_payload[2..4].copy_from_slice(&rsp_uuid.to_le_bytes());
-        scan_rsp_payload[4..8].copy_from_slice(&rsp_mac.to_le_bytes());
-        scan_rsp_payload[8..10].copy_from_slice(&product_uuid.to_le_bytes());
-        scan_rsp_payload[10] = status;
-        scan_rsp_payload[11..13].copy_from_slice(&device_address.to_le_bytes());
-        scan_rsp_payload[13..29].copy_from_slice(&rsv);
+        scan_rsp_payload[..29].copy_from_slice(&crate::advertising::scan_response_bytes(&scan));
 
         LinkIdentity {
             mac: crate::mesh::addressing::mac_id(),

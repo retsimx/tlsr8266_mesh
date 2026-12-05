@@ -205,8 +205,8 @@ class HilFixtureSchemaTests(unittest.TestCase):
         matrix = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(matrix["schema_version"], 1)
         self.assertIs(matrix["secret_free"], True)
-        self.assertEqual(set(matrix["images"]), {"rtt", "base", "next"})
-        for profile in ("rtt", "base", "next"):
+        self.assertEqual(set(matrix["images"]), {"rtt", "base", "next", "fixture"})
+        for profile in ("rtt", "base", "next", "fixture"):
             image = matrix["images"][profile]
             self.assertIn("elf", image)
             self.assertIn("bin", image)
@@ -222,10 +222,10 @@ class HilFixtureSchemaTests(unittest.TestCase):
         self.assertIs(preflight["same_artifacts_across_crystals"], True)
         self.assertIs(preflight["no_env_read"], True)
 
-        self.assertEqual(matrix["stages"], [0, 1, 2, 3, 4, 5])
-        self.assertEqual(set(matrix["stage_assertions"]), {str(stage) for stage in range(6)})
+        self.assertEqual(matrix["stages"], [0, 1, 2, 3, 4, 5, 6])
+        self.assertEqual(set(matrix["stage_assertions"]), {str(stage) for stage in range(7)})
         for profile, crystal, stages in (
-            ("12mhz", 12, [0, 1, 2, 3, 4, 5]),
+            ("12mhz", 12, [0, 1, 2, 3, 4, 5, 6]),
             ("16mhz", 16, [0, 1, 2, 3, 4]),
         ):
             self.assertEqual(matrix["profiles"][profile]["crystal_mhz"], crystal)

@@ -14,10 +14,16 @@ The pairing protocol consists of the following phases:
 
 Usage:
   python mesh_add.py --mesh_address <addr> [--mesh_name <name>] [--mesh_password <pwd>] [--mesh_ltk <ltk>]
+                     [--factory_name <name>] [--factory_password <pwd>]
 
 Credentials may also be supplied through the environment (MESH_NAME,
 MESH_PASSWORD, MESH_LTK) or the repository-root .env file, which keeps them
 out of shell history and `ps` output. CLI flags take precedence.
+
+--factory_name and --factory_password set the factory default credentials used
+for the initial device scan and the first authentication only. They default to
+"out_of_mesh" and "123"; the target mesh credentials still come from
+--mesh_name/--mesh_password (or the environment/.env).
 
 Examples:
   # Add a light with address 5 to mesh "myhome" with password "securepass"
@@ -66,6 +72,8 @@ def build_arg_parser():
     args_parser.add_argument('--mesh_name', help=f"The name of the mesh. eg `mymesh`. (Must be 16 bytes or fewer). Default: ${MESH_NAME_ENV}, .env {MESH_NAME_ENV}, then {DEFAULT_MESH_NAME}", required=False, type=str, default=None)
     args_parser.add_argument('--mesh_password', help=f"The password of the mesh. eg `mymeshpwd` (Must be 16 bytes or fewer). Default: ${MESH_PASSWORD_ENV}, .env {MESH_PASSWORD_ENV}, then {DEFAULT_MESH_PASSWORD}", required=False, type=str, default=None)
     args_parser.add_argument('--mesh_ltk', help=f"The long-term key for the mesh in hex format (32 hex characters / 16 bytes). Default: ${MESH_LTK_ENV} or .env {MESH_LTK_ENV}, then the public default LTK", required=False, type=str)
+    args_parser.add_argument('--factory_name', help=f"The factory default mesh name advertised by an unprovisioned device, used for the initial scan and first authentication only. Default: {DEFAULT_MESH_NAME}", required=False, type=str, default=DEFAULT_MESH_NAME)
+    args_parser.add_argument('--factory_password', help=f"The factory default mesh password used for the first authentication only. Default: {DEFAULT_MESH_PASSWORD}", required=False, type=str, default=DEFAULT_MESH_PASSWORD)
     return args_parser
 
 
@@ -117,9 +125,9 @@ async def main():
             print(f"Aborted. Provide a custom LTK with --mesh_ltk or {MESH_LTK_ENV} (environment or .env).")
             return
 
-    # Scan for unprovisioned device (advertising with default name)
-    print(f"Scanning for unprovisioned device with name 'out_of_mesh'...")
-    device = await BleakScanner.find_device_by_name(name="out_of_mesh", timeout=5)
+    # Scan for unprovisioned device (advertising with factory default name)
+    print(f"Scanning for unprovisioned device with name '{args.factory_name}'...")
+    device = await BleakScanner.find_device_by_name(name=args.factory_name, timeout=5)
 
     if not device:
         print("Unable to find any devices")
@@ -130,7 +138,7 @@ async def main():
         async with BleakClient(device.address) as client:
             # ----- PHASE 1: AUTHENTICATION AND SESSION KEY ESTABLISHMENT -----
             print("Authenticating with device...")
-            session_key = await authenticate(client, DEFAULT_MESH_NAME, DEFAULT_MESH_PASSWORD)
+            session_key = await authenticate(client, args.factory_name, args.factory_password)
             print("Authentication successful, session established")
 
             # ----- PHASE 2: DEVICE CONFIGURATION FOR MESH -----

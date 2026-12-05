@@ -393,6 +393,14 @@ mesh state report (`0x3e` to `0xffff`), a UART state frame (`0x81`) and, when th
 central has subscribed, a notification of the state characteristic. Two writes in
 one 10 ms loop coalesce into one report of the latest state.
 
+The fixture also boots on silicon now. HIL stage 6 flashes it and proves its own
+identity advertisement, an over-mesh credential switch driven by `mesh_add.py`,
+a bridged `0x3c`/`0x3d` product command and reply, its own GATT
+read/write/notify, and its stack watermarks against the image baseline, then
+restores the lamp. That stage runs on the bench only: the fixture is still
+absent from every release and every CI upload path (see
+[the acceptance suite](firmware.md#hardware-in-the-loop-acceptance-suite)).
+
 The non-shipping status is enforced, not just documented. `sdk/check_layering.py`
 keeps `NON_SHIPPING_CRATES = {"fixture-product": "fixture_switch"}` and fails
 the build if:

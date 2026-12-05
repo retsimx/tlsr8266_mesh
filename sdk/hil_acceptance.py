@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
@@ -18,9 +19,48 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 MATRIX_PATH = REPO_ROOT / "tests" / "fixtures" / "hil_matrix.json"
 PATCHED_TOOLCHAIN = Path("/home/lewis/Projects/lights/llvm/build-native/bin")
 
+STAGE_COUNT = 7
+# Staging order: the lamp images, then the non-shipping fixture used by stage 6.
+IMAGE_ORDER = ("rtt", "base", "next", "fixture")
+
 
 class HilError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class ImageSpec:
+    """One image's build selection, with the matrix defaults already merged."""
+
+    name: str
+    features: str
+    package: str
+    image: str
+    version_file: str
+
+    @property
+    def gated(self) -> bool:
+        """A spec with its own version file also owns a stack baseline."""
+        return bool(self.version_file)
+
+
+def image_specs(matrix: dict) -> list[ImageSpec]:
+    """Return every image in staging order, merging the top-level build block.
+
+    Images that declare their own ``package``/``image``/``version_file`` carry
+    the fixture's product selection; the rest inherit the shipping lamp's.
+    """
+    build = matrix["build"]
+    return [
+        ImageSpec(
+            name=name,
+            features=matrix["images"][name]["features"],
+            package=matrix["images"][name].get("package", build["package"]),
+            image=matrix["images"][name].get("image", build["image"]),
+            version_file=matrix["images"][name].get("version_file", ""),
+        )
+        for name in IMAGE_ORDER
+    ]
 
 
 def load_matrix(path: str | Path = MATRIX_PATH) -> dict:
@@ -29,6 +69,42 @@ def load_matrix(path: str | Path = MATRIX_PATH) -> dict:
         matrix = json.load(handle)
     validate_matrix(matrix)
     return matrix
+
+
+def _validate_image_selection(name: str, image: dict) -> None:
+    """Check an image that declares its own product selection.
+
+    ``package``/``image``/``version_file`` are accepted together or not at all:
+    a half-declared selection would fall back to the lamp's package while still
+    naming the fixture's version file, and the build would gate the wrong tree.
+    """
+    declared = {key: image[key] for key in ("package", "image", "version_file") if key in image}
+    if not declared:
+        return
+    if len(declared) != 3:
+        raise HilError(
+            f"incomplete {name} image selection: package, image and version_file "
+            "are accepted together or not at all"
+        )
+    for key in ("package", "image"):
+        value = declared[key]
+        if (
+            not isinstance(value, str)
+            or not value
+            or "/" in value
+            or "\\" in value
+            or value in (".", "..")
+        ):
+            raise HilError(f"invalid {name} {key}: {value!r}")
+    version_file = declared["version_file"]
+    if (
+        not isinstance(version_file, str)
+        or not version_file
+        or version_file.startswith("/")
+        or "\\" in version_file
+        or ".." in version_file
+    ):
+        raise HilError(f"invalid {name} version_file: {version_file!r}")
 
 
 def validate_matrix(matrix: dict) -> None:
@@ -50,7 +126,7 @@ def validate_matrix(matrix: dict) -> None:
     images = matrix.get("images")
     if not isinstance(images, dict):
         raise HilError("HIL matrix images section is required")
-    for name in ("rtt", "base", "next"):
+    for name in IMAGE_ORDER:
         image = images.get(name)
         if not isinstance(image, dict):
             raise HilError(f"missing {name} image metadata")
@@ -64,6 +140,7 @@ def validate_matrix(matrix: dict) -> None:
                 f"invalid {name} features {features!r}: "
                 "the _build/<slug> directory must equal the feature token"
             )
+        _validate_image_selection(name, image)
 
     build = matrix.get("build")
     if not isinstance(build, dict):
@@ -82,8 +159,8 @@ def validate_matrix(matrix: dict) -> None:
         raise HilError("silent fallback must be disabled")
 
     stages = matrix.get("stages")
-    if stages != list(range(6)):
-        raise HilError("HIL stages must be [0, 1, 2, 3, 4, 5]")
+    if stages != list(range(STAGE_COUNT)):
+        raise HilError(f"HIL stages must be {list(range(STAGE_COUNT))}")
 
     profiles = matrix.get("profiles")
     if not isinstance(profiles, dict):
@@ -91,11 +168,19 @@ def validate_matrix(matrix: dict) -> None:
     for name in ("12mhz", "16mhz"):
         if name not in profiles:
             raise HilError(f"missing {name} profile")
-        profile_stages = profiles[name].get("stages")
-        if not isinstance(profile_stages, list) or any(
-            stage not in range(6) for stage in profile_stages
-        ):
-            raise HilError(f"invalid stages in {name} profile")
+        profile = profiles[name]
+        if not isinstance(profile, dict):
+            raise HilError(f"invalid {name} profile")
+        if "stages" not in profile:
+            raise HilError(f"missing {name} profile stages")
+        stage_lists = {
+            key: value for key, value in profile.items() if key.endswith("stages")
+        }
+        for key, profile_stages in stage_lists.items():
+            if not isinstance(profile_stages, list) or any(
+                stage not in range(STAGE_COUNT) for stage in profile_stages
+            ):
+                raise HilError(f"invalid {key} in {name} profile")
 
     if matrix.get("secret_free") is not True:
         raise HilError("HIL matrix must declare secret_free=true")
@@ -113,7 +198,7 @@ def parse_stages(value: str | None, default: Iterable[int]) -> list[int]:
             stage = int(item)
         except ValueError as exc:
             raise HilError(f"invalid stage: {item}") from exc
-        if stage not in range(6):
+        if stage not in range(STAGE_COUNT):
             raise HilError(f"stage out of range: {stage}")
         if stage not in stages:
             stages.append(stage)
@@ -135,7 +220,15 @@ def validate_toolchain(toolchain_bin: str) -> Path:
     if not toolchain.is_dir():
         raise HilError(f"patched TC32 toolchain directory not found: {toolchain}")
 
-    required = ("llc", "llvm-link", "opt", "ld.lld", "llvm-objcopy")
+    required = (
+        "llc",
+        "llvm-link",
+        "opt",
+        "ld.lld",
+        "llvm-objcopy",
+        "llvm-objdump",
+        "llvm-nm",
+    )
     missing = [name for name in required if not (toolchain / name).is_file()]
     if missing:
         raise HilError(
@@ -197,23 +290,31 @@ def image_artifact_paths(
 def build_image(
     worktree: Path,
     toolchain: Path,
-    features: str,
+    spec: ImageSpec,
     staging: Path,
-    image_name: str,
-    package: str,
-    image_stem: str,
 ) -> dict[str, Path]:
-    """Build one image from the matrix's product selection, then stage it.
+    """Build one image from its spec's product selection, then stage it.
 
-    The matrix names the cargo package and the image stem, and both are passed
-    through to ``make``: the driver must measure the product the matrix
-    describes, so there is no second, implicit default to disagree with.
+    The spec names the cargo package, the image stem, the feature selection and
+    (for a gated image) its version file, and all of them are passed through to
+    ``make``: the driver must measure the product the matrix describes, so there
+    is no second, implicit default to disagree with. A gated image also owns a
+    stack baseline, produced by the same two gate goals ``make check`` runs, with
+    ``STACK_BASELINE`` pointed at this image so a feature build cannot clobber
+    another selection's baseline. The stack analyser reads the fork's objdump and
+    nm, so those are passed explicitly too: their defaults point at a build that
+    has neither.
     """
-    command = [
-        "make",
-        *((["FEATURES=rtt"] if features == "rtt" else [])),
-        f"PACKAGE={package}",
-        f"TARGET={image_stem}",
+    command = ["make"]
+    if spec.features:
+        command.append(f"FEATURES={spec.features}")
+    command += [
+        f"PACKAGE={spec.package}",
+        f"TARGET={spec.image}",
+    ]
+    if spec.version_file:
+        command.append(f"VERSION_FILE={spec.version_file}")
+    command += [
         f"LLC={toolchain / 'llc'}",
         f"LLVM_LINK={toolchain / 'llvm-link'}",
         f"OPT={toolchain / 'opt'}",
@@ -222,38 +323,64 @@ def build_image(
     ]
     subprocess.run(command, cwd=str(worktree), check=True)
 
-    elf, bin_path = image_artifact_paths(worktree, image_stem, features)
-    if not elf.is_file() or not bin_path.is_file():
-        raise HilError(f"build did not produce {image_name} ELF and BIN")
+    baseline = Path(worktree) / "_build" / f"stack-baseline-{spec.name}.json"
+    if spec.gated:
+        gate = [
+            *command,
+            f"STACK_BASELINE=_build/stack-baseline-{spec.name}.json",
+            f"LLVM_OBJDUMP={toolchain / 'llvm-objdump'}",
+            f"LLVM_NM={toolchain / 'llvm-nm'}",
+            "stack-check",
+            "image-size-check",
+        ]
+        subprocess.run(gate, cwd=str(worktree), check=True)
 
-    staged_elf = staging / f"{image_name}.elf"
-    staged_bin = staging / f"{image_name}.bin"
+    elf, bin_path = image_artifact_paths(worktree, spec.image, spec.features)
+    if not elf.is_file() or not bin_path.is_file():
+        raise HilError(f"build did not produce {spec.name} ELF and BIN")
+
+    staged_elf = staging / f"{spec.name}.elf"
+    staged_bin = staging / f"{spec.name}.bin"
     shutil.copy2(elf, staged_elf)
     shutil.copy2(bin_path, staged_bin)
-    return {"elf": staged_elf, "bin": staged_bin}
+    staged: dict[str, Path] = {"elf": staged_elf, "bin": staged_bin}
+    if spec.gated:
+        if not baseline.is_file():
+            raise HilError(f"gate did not produce {spec.name} stack baseline")
+        staged_stack = staging / f"{spec.name}.stack.json"
+        shutil.copy2(baseline, staged_stack)
+        staged["stack"] = staged_stack
+    return staged
 
 
-def find_prebuilt(repo: Path, image_name: str) -> dict[str, Path]:
+def find_prebuilt(repo: Path, spec: ImageSpec) -> dict[str, Path]:
+    """Locate every staged artifact for one spec under ``_build``."""
     candidates = (
         repo / "_build" / "hil",
         repo / "_build",
     )
     for directory in candidates:
-        elf = directory / f"{image_name}.elf"
-        bin_path = directory / f"{image_name}.bin"
-        if elf.is_file() and bin_path.is_file():
-            return {"elf": elf, "bin": bin_path}
+        found = {
+            "elf": directory / f"{spec.name}.elf",
+            "bin": directory / f"{spec.name}.bin",
+        }
+        if spec.gated:
+            found["stack"] = directory / f"{spec.name}.stack.json"
+        if all(path.is_file() for path in found.values()):
+            return found
+    names = ", ".join(sorted(path.name for path in found.values()))
     raise HilError(
-        f"--skip-build could not find prebuilt {image_name}.elf and {image_name}.bin "
-        f"under {repo / '_build'}"
+        f"--skip-build could not find prebuilt {names} under {repo / '_build'}"
     )
 
 
 def stage_images(bench: dict, staged: dict[str, dict[str, Path]], dry_run: bool = False) -> None:
     paths = [
         str(staged[name][kind])
-        for name in ("rtt", "base", "next")
+        for name in IMAGE_ORDER
         for kind in ("bin", "elf")
+    ] + [
+        str(staged[name]["stack"]) for name in IMAGE_ORDER if "stack" in staged[name]
     ]
     command = [
         "scp",
@@ -264,7 +391,7 @@ def stage_images(bench: dict, staged: dict[str, dict[str, Path]], dry_run: bool 
 
 
 def invoke_runner(bench: dict, stages: list[int], dry_run: bool = False) -> None:
-    full_run = stages == list(range(6))
+    full_run = stages == list(range(STAGE_COUNT))
     if full_run:
         run(["ssh", bench["host"], bench["runner"]], dry_run=dry_run)
         return
@@ -279,6 +406,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         matrix = load_matrix()
+        specs = image_specs(matrix)
         stages = parse_stages(args.stages, matrix["profiles"][args.profile]["stages"])
 
         print(
@@ -287,16 +415,29 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.dry_run:
             staged = {
-                name: {
-                    "bin": Path("/tmp") / f"{name}.bin",
-                    "elf": Path("/tmp") / f"{name}.elf",
+                spec.name: {
+                    "bin": Path("/tmp") / f"{spec.name}.bin",
+                    "elf": Path("/tmp") / f"{spec.name}.elf",
+                    **(
+                        {"stack": Path("/tmp") / f"{spec.name}.stack.json"}
+                        if spec.gated
+                        else {}
+                    ),
                 }
-                for name in ("rtt", "base", "next")
+                for spec in specs
             }
             if not args.skip_build:
-                print("DRY-RUN: build rtt, base, and next in temporary git worktrees")
+                print(
+                    "DRY-RUN: build "
+                    + ", ".join(spec.name for spec in specs)
+                    + " in temporary git worktrees"
+                )
             else:
-                print("DRY-RUN: skip-build; use prebuilt rtt/base/next images")
+                print(
+                    "DRY-RUN: skip-build; use prebuilt "
+                    + "/".join(spec.name for spec in specs)
+                    + " images"
+                )
             stage_images(matrix["bench"], staged, dry_run=True)
             invoke_runner(matrix["bench"], stages, dry_run=True)
             return 0
@@ -306,43 +447,23 @@ def main(argv: list[str] | None = None) -> int:
             toolchain = validate_toolchain(args.toolchain_bin)
 
         if args.skip_build:
-            staged = {
-                name: find_prebuilt(REPO_ROOT, name)
-                for name in ("rtt", "base", "next")
-            }
+            staged = {spec.name: find_prebuilt(REPO_ROOT, spec) for spec in specs}
         else:
             staged: dict[str, dict[str, Path]] = {}
-            package = matrix["build"]["package"]
-            image_stem = matrix["build"]["image"]
             with tempfile.TemporaryDirectory(prefix="hil_acceptance_") as temp:
                 parent = Path(temp)
                 worktrees: list[Path] = []
                 try:
-                    rtt = add_temp_worktree(REPO_ROOT, parent, "rtt")
-                    worktrees.append(rtt)
-                    staged["rtt"] = build_image(
-                        rtt, toolchain, "rtt", parent, "rtt", package, image_stem
-                    )
-
-                    base = add_temp_worktree(REPO_ROOT, parent, "base")
-                    worktrees.append(base)
-                    staged["base"] = build_image(
-                        base, toolchain, "", parent, "base", package, image_stem
-                    )
-
-                    next_worktree = add_temp_worktree(REPO_ROOT, parent, "next")
-                    worktrees.append(next_worktree)
-                    old_version, new_version = bump_version_in_worktree(next_worktree)
-                    print(f"temporary next image BUILD_VERSION: {old_version} -> {new_version}")
-                    staged["next"] = build_image(
-                        next_worktree,
-                        toolchain,
-                        "",
-                        parent,
-                        "next",
-                        package,
-                        image_stem,
-                    )
+                    for spec in specs:
+                        worktree = add_temp_worktree(REPO_ROOT, parent, spec.name)
+                        worktrees.append(worktree)
+                        if spec.name == "next":
+                            old_version, new_version = bump_version_in_worktree(worktree)
+                            print(
+                                "temporary next image BUILD_VERSION: "
+                                f"{old_version} -> {new_version}"
+                            )
+                        staged[spec.name] = build_image(worktree, toolchain, spec, parent)
 
                     stage_images(matrix["bench"], staged)
                     invoke_runner(matrix["bench"], stages)

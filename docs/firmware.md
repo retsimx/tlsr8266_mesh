@@ -268,6 +268,57 @@ world per test.
 
 > **Coverage tool version:** `nightly-2026-11-20` (Cargo 1.100+ target layout) requires `cargo-llvm-cov >= 0.8.6`. If an older version is already installed locally, upgrade it with `cargo install cargo-llvm-cov --force`.
 
+### Hardware-in-the-loop acceptance suite
+
+`sdk/hil_acceptance.py` drives a secret-free acceptance suite that runs only
+against the bench: it reads `tests/fixtures/hil_matrix.json`, builds and stages
+every image the matrix names, then invokes `/root/hil-accept/run.sh` over SSH.
+The runner and the `.env` it reads live only on the bench host and are never
+committed.
+
+| Stage | Proves |
+|---|---|
+| 0 | SWire NVM baseline and RTT boot: banner, advancing `HEARTBEAT`, zero panics, `out_of_mesh` advertising |
+| 1 | BLE provisioning to mesh address `0x1f`, and pairing state persistence across a flash reset |
+| 2 | UART bridge active, live peer status |
+| 3 | BLE and UART light control, PWM/analog output, reset persistence, groups |
+| 4 | OTA gate: downgrade guard, dirty `0x40000` staging recovery, BLE OTA to the `next` image |
+| 5 | Factory reset: five timed SWire resets, BLE kick-out |
+| 6 | The non-shipping fixture product on silicon (12 MHz profile only) |
+
+Stage 6 flashes the fixture, then proves that it boots on the platform (RTT
+banner and advancing `HEARTBEAT`, no panics), advertises its own identity out of
+mesh, refuses an unauthenticated read of its product characteristic with ATT
+`0x08`, commits an over-mesh credential switch when `mesh_add.py` pairs it with
+the bench credentials, answers the bridged `0x3c`/`0x3d` product commands with
+`0x3e` replies, serves its own GATT characteristic (read, write and notify),
+and finishes with its IRQ and main stack watermarks inside the staged baseline
+bounds. It always restores the lamp image on the way out, including after a
+failure. A negative image built from the same commit with the platform's
+`mesh_pair_proc_effect` call removed passes steps 1–4 and fails step 5 on the
+same bench script, so the credential switch is the firmware's work rather than
+the harness's.
+
+The matrix, driver and driver tests are committed; the bench runner
+(`/root/hil-accept/run.sh`, `accept.py`) and its `.env` are not, and the HIL
+driver reads no `.env`. The suite stages four `.bin`/`.elf` pairs — `rtt`,
+`base`, `next` and `fixture` — plus `fixture.stack.json`, the fixture image's
+stack baseline used as stage 6's bounds. The fixture image is flashed from the
+bench artifacts directory only: CI never uploads it and it is never released.
+
+`--profile 12mhz` runs stages 0–6; `--profile 16mhz` runs 0–4, the
+timing-sensitive stages, so stage 6 is a 12 MHz-scoped proof. `--dry-run` prints
+what would be built, staged and run without touching `_build` or the bench:
+
+```bash
+python3 sdk/hil_acceptance.py --profile 12mhz --dry-run
+```
+
+That prints the four artifact pairs plus the stack file, one `scp`, and the
+single full run with stages 0–6. Drop `--dry-run` to build, stage and run;
+`--stages 0,6` narrows a run and `--skip-build` reuses the images already in
+`_build`.
+
 <a id="llvm"></a>
 ## LLVM Build Instructions
 

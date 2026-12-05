@@ -19,6 +19,15 @@
       "bin": "next.bin",
       "features": "",
       "description": "Temporary-worktree V+1 firmware image"
+    },
+    "fixture": {
+      "elf": "fixture.elf",
+      "bin": "fixture.bin",
+      "features": "rtt",
+      "package": "fixture-product",
+      "image": "fixture_switch",
+      "version_file": "rust/crates/fixture-product/src/version.rs",
+      "description": "Non-shipping fixture product (RTT), HIL stage 6 only"
     }
   },
   "build": {
@@ -38,7 +47,7 @@
     "env": "off-repo-secret-never-inspect",
     "no_env_read": true
   },
-  "stages": [0, 1, 2, 3, 4, 5],
+  "stages": [0, 1, 2, 3, 4, 5, 6],
   "stage_assertions": {
     "0": [
       "RTT boot banner and HEARTBEAT present",
@@ -68,12 +77,21 @@
       "factory reset succeeds",
       "five timed SWire resets complete",
       "BLE kick-out succeeds"
+    ],
+    "6": [
+      "fixture RTT boot banner and HEARTBEAT present, zero panics",
+      "fixture advertises its own identity out of mesh",
+      "unauthenticated read of the product characteristic is refused with ATT 0x08",
+      "pairing with mesh_add.py commits the over-mesh credential switch",
+      "product mesh command and reply over the BLE bridge",
+      "product GATT read, write and notify",
+      "lamp image restored and advertising out of mesh"
     ]
   },
   "profiles": {
     "12mhz": {
       "crystal_mhz": 12,
-      "stages": [0, 1, 2, 3, 4, 5]
+      "stages": [0, 1, 2, 3, 4, 5, 6]
     },
     "16mhz": {
       "crystal_mhz": 16,

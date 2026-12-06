@@ -56,7 +56,12 @@ $(BUILD_DIR)/$(TARGET).bin: $(BUILD_DIR)/$(TARGET)
 bump-version:
 	bash sdk/increment_version.sh "$(VERSION_FILE)"
 
-STACK_BASELINE = $(BUILD_DIR)/stack-baseline-$(FEATURE_PROFILE).json
+# One stack baseline per image: the lamp (`TARGET=lightblemesh`) keeps
+# `stack-baseline-<profile>.json`; any other TARGET gets
+# `stack-baseline-<TARGET>-<profile>.json`, so `make check TARGET=<stem>` can
+# never overwrite the lamp's baseline. STACK_BASELINE=<path> on the make command
+# line still wins.
+STACK_BASELINE = $(BUILD_DIR)/stack-baseline-$(if $(filter lightblemesh,$(TARGET)),,$(TARGET)-)$(FEATURE_PROFILE).json
 
 # A feature build also refreshes the shared `_build/<TARGET>` copy, so a gate
 # that read that path blindly would measure whichever selection happens to have
@@ -84,9 +89,14 @@ stack-check:
 # Cross-image IRQ stack check: fails unless every gated baseline carries the same
 # IRQ_STK_SIZE and that size equals round_up(worst irq_max, 0x100), so the stack
 # neither overflows nor wastes SRAM. Needs the default, RTT and fixture
-# baselines; CI runs it after the fixture build. Does not rebuild.
+# baselines (named explicitly, so a missing one still fails) and also checks
+# every other $(BUILD_DIR)/stack-baseline-*.json that exists, e.g. one written by
+# `make check TARGET=<stem>`. A stale baseline is checked too; `make clean` (or
+# deleting the file) removes it. CI runs it after the fixture build. Does not
+# rebuild.
+STACK_SIZE_BASELINES = $(sort $(BUILD_DIR)/stack-baseline-default.json $(BUILD_DIR)/stack-baseline-rtt.json $(BUILD_DIR)/stack-baseline-fixture.json $(wildcard $(BUILD_DIR)/stack-baseline-*.json))
 stack-size-check:
-	python3 sdk/stack_analysis.py --irq-size-check $(BUILD_DIR)/stack-baseline-default.json $(BUILD_DIR)/stack-baseline-rtt.json $(BUILD_DIR)/stack-baseline-fixture.json
+	python3 sdk/stack_analysis.py --irq-size-check $(STACK_SIZE_BASELINES)
 
 # Every feature selection retains the 128 KiB (131072 B) application-slot ceiling.
 IMAGE_SIZE_LIMIT = 131072

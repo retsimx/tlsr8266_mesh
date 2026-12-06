@@ -24,7 +24,7 @@ use crate::ble::connection::{
 use crate::coex::{ConnectionPlan, RadioCoexistence};
 use crate::mesh_ll::packet_processing::{is_add_packet_buf_ready, rf_link_add_tx_packet};
 use crate::rf::drv_8266::*;
-use crate::rf::drv_8266::{CURRENT_RF_STATE, PKT_INIT};
+use crate::rf::drv_8266::{CURRENT_RF_STATE, PKT_INIT, RX_PENDING_ATT};
 use crate::types::{BlePeripheralLinkState, RfOperationState};
 use core::sync::atomic::AtomicU32;
 use tlsr8266_hal::common::sync::SimplifyLS;
@@ -394,6 +394,23 @@ fn schedule_next_connection_event() {
 /// - Maintains connection event timing for reliable communication
 /// - Handles connection parameter update procedures
 pub fn handle_ble_connected_state<C: RadioCoexistence>() {
+    // 0. Close the receive window: take in what the radio acknowledged and
+    // stop the transceiver, while the link state still says `Receiving`.
+    super::packet_handling::collect_connection_event::<C>();
+
+    // The PDUs received in this connection event are owed to the ATT server,
+    // and it must see them before the platform services the slot below (the
+    // OTA drain expects every chunk of the event). Nothing is acknowledged any
+    // more, so the server may take as long as it needs; but it runs from the RF
+    // interrupt level (`handle_rf_irq`), where the interrupt stack is
+    // shallowest. Mark the window closed and take this tick again in 100 µs:
+    // the dispatch runs on the way in.
+    if RX_PENDING_ATT.get() != 0 {
+        BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Connected);
+        write_reg_system_tick_irq(CLOCK_SYS_CLOCK_1US * 100 + read_reg_system_tick());
+        return;
+    }
+
     // 1. Initialize hardware and registers for active connection
     initialize_connection_hardware();
 
@@ -491,6 +508,7 @@ mod tests {
         fake_crypto::reset();
         FakeFlash::reset();
 
+        RX_PENDING_ATT.set(0);
         BLE_PERIPHERAL_CONNECTION_INSTANT.set(0);
         BLE_PERIPHERAL_TIMING_UPDATE_TIMESTAMP.set(0);
         BLE_PERIPHERAL_NEXT_UPDATE_INSTANT.set(0);
@@ -2267,6 +2285,97 @@ mod tests {
             "bridge operations must not run on the disconnect arm"
         );
 
+        crate::coex::TestRadioCoexistence::reset();
+    }
+
+    /// Regression (issue 126): the PDUs acknowledged in a connection event are
+    /// owed to the ATT server before the platform services the slot (the OTA
+    /// drain expects every chunk of the event), and the server runs from the RF
+    /// interrupt level, where the interrupt stack is shallowest. So with PDUs
+    /// held, the handler closes the window, marks it closed and asks for its
+    /// tick again; it services the slot only once nothing is held.
+    #[test]
+    fn test_handle_ble_connected_state_hands_held_pdus_over_before_the_slot() {
+        use crate::rf::drv_8266::{LIGHT_RX_BUFF, LIGHT_RX_BUFFER_WRITE_POINTER};
+
+        reset_global_state();
+
+        fake_clock::set_ticks(20_000);
+        BLE_PERIPHERAL_CONNECTION_TIMEOUT_US.set(1000);
+        SLAVE_CONNECTED_TICK.set(19_900);
+        SLAVE_NEXT_CONNECT_TICK.set(50_000);
+        SLAVE_LINK_INTERVAL.set(20_000);
+        BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Receiving);
+        BRIDGE_SEQUENCE_NUMBER.set(100);
+
+        // Two PDUs held in slots 1 and 2; DMA2 points at slot 3.
+        {
+            let mut ring = LIGHT_RX_BUFF.lock();
+            // The ATT value starts 21 bytes into a slot (`Packet` starts at
+            // `rx_time`, offset 8; its value field is 13 bytes further on).
+            ring[1].mac[1] = 0xE1;
+            ring[2].mac[1] = 0xE2;
+        }
+        LIGHT_RX_BUFFER_WRITE_POINTER.set(3);
+        RX_PENDING_ATT.set(0b0000_0110);
+        FakeMmio::clear_writes();
+
+        // First pass: close the window and come back.
+        handle_ble_connected_state::<crate::coex::TestRadioCoexistence>();
+
+        assert_eq!(
+            writes_to(REG_RF_MODE_CONTROL).first().map(|w| w.value),
+            Some(0x80),
+            "the transceiver is stopped first"
+        );
+        assert_eq!(
+            BLE_PERIPHERAL_LINK_STATE.get(),
+            BlePeripheralLinkState::Connected,
+            "the window is marked closed"
+        );
+        assert_eq!(
+            writes_to(REG_SYSTEM_TICK_IRQ),
+            vec![RegWrite {
+                addr: REG_SYSTEM_TICK_IRQ | REG_BASE_ADDR,
+                width: 4,
+                value: 20_000 + CLOCK_SYS_CLOCK_1US * 100,
+            }],
+            "the tick is taken again in 100 µs"
+        );
+        assert_eq!(
+            BRIDGE_SEQUENCE_NUMBER.get(),
+            100,
+            "the slot is not serviced while PDUs are held"
+        );
+        assert!(
+            crate::coex::TestRadioCoexistence::att_dispatches().is_empty(),
+            "the ATT server does not run underneath this handler"
+        );
+
+        // The RF interrupt level dispatches on the way back in.
+        crate::irq::handle_rf_irq::<crate::coex::TestRadioCoexistence>();
+        assert_eq!(
+            crate::coex::TestRadioCoexistence::att_dispatches(),
+            [0xE1, 0xE2],
+            "both PDUs reach the ATT server, oldest first"
+        );
+        assert_eq!(RX_PENDING_ATT.get(), 0);
+
+        // Second pass: nothing is held, so the slot is serviced.
+        handle_ble_connected_state::<crate::coex::TestRadioCoexistence>();
+        assert_eq!(BRIDGE_SEQUENCE_NUMBER.get(), 101);
+        assert_eq!(
+            *CURRENT_RF_STATE.lock(),
+            RfOperationState::Receiving,
+            "the next connection event is planned"
+        );
+
+        LIGHT_RX_BUFFER_WRITE_POINTER.set(0);
+        {
+            let mut ring = LIGHT_RX_BUFF.lock();
+            ring[1].mac[1] = 0;
+            ring[2].mac[1] = 0;
+        }
         crate::coex::TestRadioCoexistence::reset();
     }
 }

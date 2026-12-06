@@ -42,7 +42,9 @@
 use core::sync::atomic::{AtomicU32, AtomicU8};
 
 use tlsr8266_hal::common::sync::SimplifyLS;
-use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_read_page, flash_write_page};
+use tlsr8266_hal::drivers::flash::{flash_read_page, flash_write_page};
+
+use crate::flash::erase_sector;
 use tlsr8266_hal::mcu::clock::clock_time_exceed;
 use tlsr8266_hal::mcu::irq_i::irq_disable;
 use tlsr8266_hal::pm::mcu_sw_reboot;
@@ -140,7 +142,7 @@ fn advance_slot() {
     if FACTORY_RESET_STATE.flash_address_index.get() >= RESET_SECTOR_SLOTS {
         // A failed erase leaves the sector as it was; the boot scan then reads
         // the stale slots rather than the intended blank sequence.
-        let _ = flash_erase_sector(RESET_COUNT_SECTOR);
+        let _ = erase_sector(RESET_COUNT_SECTOR);
         FACTORY_RESET_STATE.flash_address_index.set(0);
     }
 }
@@ -275,7 +277,7 @@ fn init_reset_sequence() {
     if latest_idx >= RESET_SECTOR_SLOTS - 1 {
         // A failed erase is not fatal here: the scan already picked a slot from
         // whatever the sector holds, and the next boot re-runs the same decision.
-        let _ = flash_erase_sector(RESET_COUNT_SECTOR);
+        let _ = erase_sector(RESET_COUNT_SECTOR);
         latest_idx = 0;
         latest_value = 0xFF;
     }

@@ -13,14 +13,17 @@
 //! - BLE system timer state dispatch
 
 use crate::coex::RadioCoexistence;
-use crate::rf::drv_8266::CURRENT_RF_STATE;
+use crate::rf::drv_8266::{CURRENT_RF_STATE, RX_PENDING_ATT};
 use crate::types::RfOperationState;
+use tlsr8266_hal::common::sync::SimplifyLS;
 use tlsr8266_pac::*;
 
 use super::advertisement::handle_ble_advertisement_state;
 use super::connection::handle_ble_connected_state;
 use super::mesh::handle_mesh_listening_state;
-use super::packet_handling::{handle_rf_packet_reception, handle_rf_transmission_complete};
+use super::packet_handling::{
+    dispatch_pending_att, handle_rf_packet_reception, handle_rf_transmission_complete,
+};
 use super::timing::configure_ble_receive_state;
 
 /// Handles RF (Radio Frequency) interrupts.
@@ -49,6 +52,16 @@ pub fn handle_rf_irq<C: RadioCoexistence>() {
     // Handle RF reception complete interrupt
     if irq & FLD_RF_IRQ_MASK::IRQ_RX.bits() != 0 {
         handle_rf_packet_reception::<C>();
+    }
+
+    // Run the ATT server on the PDUs the ring holds, unless a receive window
+    // is open (`dispatch_pending_att` checks). Inside a connection event that
+    // is the first interrupt after the connected-state handler closed the
+    // window. The server runs from here, and not from that handler, because
+    // this is the shallowest point of the interrupt stack and the ATT server's
+    // call chain is the deepest one in the image.
+    if RX_PENDING_ATT.get() != 0 {
+        dispatch_pending_att::<C>();
     }
 }
 
@@ -132,6 +145,8 @@ mod tests {
         BLE_ADVERTISING_ENABLED.set(false);
         MESH_DEVICE_ONLINE_STATUS.set(false);
         LIGHT_RX_BUFFER_WRITE_POINTER.set(0);
+        RX_PENDING_ATT.set(0);
+        crate::coex::TestRadioCoexistence::reset();
         BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Disconnected);
         // Keep the supervision timeout from interrupting the connected-state
         // handler in tests that drive that arm.
@@ -208,6 +223,34 @@ mod tests {
             rf_irq_ack_writes().is_empty(),
             "no interrupt bit means neither handler may run"
         );
+    }
+
+    /// Regression (issue 126): the ATT server never runs while the receive
+    /// window is open, whatever interrupt brought the CPU here. It runs at the
+    /// first entry after the connected-state handler closed the window.
+    #[test]
+    fn test_handle_rf_irq_dispatches_held_pdus_only_after_the_window_closed() {
+        reset_rf_state();
+        FakeMmio::set_reg16(REG_RF_IRQ_STATUS, 0);
+        // One PDU held in ring slot 2; its first ATT value byte is 0xF1.
+        crate::rf::drv_8266::LIGHT_RX_BUFF.lock()[2].mac[1] = 0xF1;
+        RX_PENDING_ATT.set(1 << 2);
+
+        BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Receiving);
+        handle_rf_irq::<crate::coex::TestRadioCoexistence>();
+        assert!(
+            crate::coex::TestRadioCoexistence::att_dispatches().is_empty(),
+            "the receive window is still open"
+        );
+        assert_eq!(RX_PENDING_ATT.get(), 1 << 2, "the PDU stays held");
+
+        BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Connected);
+        handle_rf_irq::<crate::coex::TestRadioCoexistence>();
+        assert_eq!(crate::coex::TestRadioCoexistence::att_dispatches(), [0xF1]);
+        assert_eq!(RX_PENDING_ATT.get(), 0);
+
+        crate::rf::drv_8266::LIGHT_RX_BUFF.lock()[2].mac[1] = 0;
+        crate::coex::TestRadioCoexistence::reset();
     }
 
     // ================================================================================

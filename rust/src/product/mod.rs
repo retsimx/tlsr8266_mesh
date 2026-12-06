@@ -37,7 +37,13 @@ impl Product for LightProduct {
     }
 
     fn on_irq(sources: tlsr8266_platform::api::ProductIrqSources) {
-        if sources.is_tmr1() {
+        // A transition step takes up to 0.6 ms, and nothing else is served
+        // while an interrupt handler runs. With a BLE receive window open that
+        // is long enough for the radio to overwrite a packet it has already
+        // acknowledged, so the step is skipped until the next TMR1 tick, and
+        // the step works from the clock, so the fade loses nothing but one PWM
+        // update.
+        if sources.is_tmr1() && !tlsr8266_platform::runtime::ble_receive_window_open() {
             crate::light::transition_step();
         }
     }

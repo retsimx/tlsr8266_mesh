@@ -20,7 +20,9 @@
 use core::ptr::addr_of_mut;
 
 use crate::config::{PANIC_SECTOR, PANIC_VALID_FLAG};
-use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_read_page};
+use tlsr8266_hal::drivers::flash::flash_read_page;
+
+use crate::flash::erase_sector;
 use tlsr8266_hal::mcu::analog::{analog_read, analog_write};
 
 // Panic-record writes exist only on the target build and in unit tests (which
@@ -222,7 +224,7 @@ pub fn read_panic_report(out: &mut [u8; 256]) -> Result<Option<usize>, ()> {
     if length == 0 || length > out.len() {
         // The corrupt record is erased so it is not retried on every boot; a
         // failed erase still leaves the same reject path, so it is discarded.
-        let _ = flash_erase_sector(PANIC_SECTOR);
+        let _ = erase_sector(PANIC_SECTOR);
         return Ok(None);
     }
 
@@ -235,7 +237,7 @@ pub fn read_panic_report(out: &mut [u8; 256]) -> Result<Option<usize>, ()> {
 pub fn clear_panic_report() {
     // A failure here only means the report may be delivered again after the
     // next reset, which is the pre-existing behaviour on a bad bus.
-    let _ = flash_erase_sector(PANIC_SECTOR);
+    let _ = erase_sector(PANIC_SECTOR);
 }
 
 /// Persists the panic message for the next boot.
@@ -253,7 +255,7 @@ pub fn write_panic_bytes(bytes: &[u8]) {
     // Clear the panic info sector for writing just in case. This runs in the
     // panic handler: with `panic = "abort"` a hardware failure here is already
     // fatal, and the valid flag below is never written on a partial record.
-    let _ = flash_erase_sector(panic_addr);
+    let _ = erase_sector(panic_addr);
 
     // Panic section looks as follows
     // valid_flag: u8   + 0

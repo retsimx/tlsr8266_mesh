@@ -84,7 +84,17 @@ fn handle_ll_control_pdu(packet: &Packet) -> Option<Packet> {
     })
 }
 
-pub fn rf_link_slave_data<C: RadioCoexistence>(packet: &Packet, time: u32) {
+/// Link-layer handling of one new data PDU of a connection event.
+///
+/// Everything the link layer owns is done here, in the RF RX interrupt:
+/// connection-parameter and channel-map updates, the timing adjustment and the
+/// LL control PDUs. All of it is bounded and short.
+///
+/// Returns `true` when the PDU is an L2CAP PDU that is still owed to the ATT
+/// server. The caller hands it to [`dispatch_att`]; inside a connection event
+/// that happens only after the receive window has closed, because the ATT
+/// server runs platform and product code of unbounded length.
+pub fn rf_link_slave_data<C: RadioCoexistence>(packet: &Packet, time: u32) -> bool {
     // Extract key packet header fields for processing decisions
     let header = packet.head();
     let rf_len = header.rf_len;
@@ -93,7 +103,7 @@ pub fn rf_link_slave_data<C: RadioCoexistence>(packet: &Packet, time: u32) {
 
     // CHANNEL VALIDATION: Ensure channel ID is within valid range for data packets
     if (packet_type & 3) == 2 && chanid > 6 {
-        return; // Invalid channel for data packet
+        return false; // Invalid channel for data packet
     }
 
     // CONNECTION PARAMETER UPDATE HANDLING: Channel 5 is reserved for parameter updates
@@ -110,7 +120,7 @@ pub fn rf_link_slave_data<C: RadioCoexistence>(packet: &Packet, time: u32) {
     if rf_len < 6 {
         // Packets shorter than 6 bytes are generally invalid
         if rf_len == 0 {
-            return; // Zero-length packets are always invalid
+            return false; // Zero-length packets are always invalid
         }
         // Non-zero but short packets might be valid (e.g., empty data)
     } else {
@@ -130,7 +140,7 @@ pub fn rf_link_slave_data<C: RadioCoexistence>(packet: &Packet, time: u32) {
             let mut channel_map = SLAVE_CHN_MAP.lock();
             channel_map.copy_from_slice(&channel_map_data);
 
-            return; // Channel map update processed successfully
+            return false; // Channel map update processed successfully
         }
 
         // CONNECTION INTERVAL UPDATE ALGORITHM: 12-byte type 3 packets with l2cap_len[0] == 0
@@ -157,7 +167,7 @@ pub fn rf_link_slave_data<C: RadioCoexistence>(packet: &Packet, time: u32) {
             // Set connection timeout: nid * 10ms
             BLE_CONN_TIMEOUT.set(packet.ll_data().nid as u32 * 10000);
 
-            return; // Connection parameter update processed (no further handling)
+            return false; // Connection parameter update processed (no further handling)
         }
     }
 
@@ -169,10 +179,20 @@ pub fn rf_link_slave_data<C: RadioCoexistence>(packet: &Packet, time: u32) {
                 // Best-effort: the peer retries the request.
             }
         }
-        return;
+        return false;
     }
 
-    // L2CAP/ATT PROTOCOL PROCESSING: Route packet through protocol stack
+    // An L2CAP PDU: the ATT server is the caller's to schedule.
+    true
+}
+
+/// Route one L2CAP PDU through the platform's ATT server and queue the
+/// response.
+///
+/// The server runs platform and product code (pairing, the mesh command
+/// bridge, the OTA staging, product GATT callbacks), so this is never called
+/// while the receive window of a connection event is open.
+pub fn dispatch_att<C: RadioCoexistence>(packet: &Packet) {
     if let Some(res_pkt) = C::handle_att(packet) {
         // Queue the generated response for transmission. A full TX FIFO drops
         // it: this path is best-effort and the peer retries the ATT request, so
@@ -181,8 +201,6 @@ pub fn rf_link_slave_data<C: RadioCoexistence>(packet: &Packet, time: u32) {
             // Dropped: see above.
         }
     }
-
-    // Default: packet processed without special conditions
 }
 
 /// Implements transmission buffer capacity monitoring with DMA pointer arithmetic.

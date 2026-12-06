@@ -12,13 +12,27 @@
 //! `Err(())` without touching the flash, so neither a stray offset nor a chunk
 //! read can reach a neighbouring region's bytes. The product's write pointer
 //! still decides when the sector is full and calls [`erase`].
+//!
+//! # Contract
+//!
+//! - **Owner**: platform owns the sector (`RegionKind::Product`, `0x78000`, 4 KiB); the product
+//!   owns its bytes and their format.
+//! - **Context**: task or main task; not the product's interrupt callbacks (no flash there).
+//! - **Blocking**: busy-waits on the flash SPI with interrupts masked; `erase` takes ~100 ms
+//!   (the watchdog is cleared first).
+//! - **Allocation**: none; reads into and writes from the caller's buffer, nothing retained.
+//! - **Errors**: `Err(())` for an access past the sector (flash untouched) or a stalled bus (a
+//!   read may leave `buf` partly written).
+//! - **Mutates**: the product sector only; factory reset and kick-out erase it.
 
 // The project mandates `Result<_, ()>` for fallible hardware calls
 // (docs/checklists/firmware.md); the only runtime failure here is a bus timeout,
 // so a richer error type would invent information these call sites do not have.
 #![allow(clippy::result_unit_err)]
 
-use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_read_page, flash_write_page};
+use tlsr8266_hal::drivers::flash::{flash_read_page, flash_write_page};
+
+use super::erase_sector;
 
 use crate::config::{RegionKind, FLASH_MAP, SECTOR_SIZE};
 
@@ -80,7 +94,7 @@ pub fn write(offset: u32, data: &[u8]) -> Result<(), ()> {
 
 /// Erase the product sector.
 pub fn erase() -> Result<(), ()> {
-    flash_erase_sector(PRODUCT_SECTOR)
+    erase_sector(PRODUCT_SECTOR)
 }
 
 #[cfg(test)]

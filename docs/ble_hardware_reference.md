@@ -910,15 +910,70 @@ Each entry in `LIGHT_RX_BUFF` must be at least **64 bytes** in size.
 
 ### 5.3 RX Buffer Ring Management
 
-The RX subsystem uses a circular buffer array `LIGHT_RX_BUFF[0..LIGHT_RX_BUFF_COUNT]`:
+The RX subsystem uses a circular buffer array `LIGHT_RX_BUFF[0..LIGHT_RX_BUFF_COUNT]` (8 slots of 64 bytes):
 
-- **`LIGHT_RX_BUFFER_WRITE_POINTER`** — index of buffer currently being filled by DMA.
-- On IRQ_RX:
-  1. Save current write index as `rx_index`.
-  2. Advance: `WRITE_POINTER = (rx_index + 1) % LIGHT_RX_BUFF_COUNT`.
-  3. Point DMA2 to new buffer: `reg_dma2_addr = &LIGHT_RX_BUFF[WRITE_POINTER]`.
-  4. Process packet from `LIGHT_RX_BUFF[rx_index]`.
-  5. Mark processed: `LIGHT_RX_BUFF[rx_index].dma_len = 1`.
+- **`LIGHT_RX_BUFFER_WRITE_POINTER`** — the slot DMA2 points at: the slot the radio fills next.
+- **`RX_PENDING_ATT`** — one bit per slot. A set bit means the slot holds an L2CAP PDU that the radio has acknowledged and the ATT server has not seen yet.
+- On IRQ_RX (`handle_rf_packet_reception`, RAM code):
+  1. If `reg_rf_rx_status == 0x0B`, acknowledge the interrupt and return. The write pointer does not move (see "Late entry" below).
+  2. Save the write pointer as `rx_index`, advance it, point DMA2 at the new slot: `reg_dma2_addr = &LIGHT_RX_BUFF[WRITE_POINTER]`. Acknowledge the interrupt.
+  3. If PDUs are held and the slot after the new one is held too, the ring is full: stop the transceiver (`close_window_if_ring_full`).
+  4. Mark the slot processed (`LIGHT_RX_BUFF[rx_index].dma_len = 1`), validate the packet and do the link layer's own work: sequence check, timing adjustment, connection-parameter and channel-map updates, LL control PDUs.
+  5. A new L2CAP PDU is not dispatched here. Its `RX_PENDING_ATT` bit is set and the packet stays in its slot.
+- ATT dispatch (`dispatch_pending_att`): `handle_rf_irq` calls it on every interrupt that finds PDUs held. It does nothing while the link state is `Receiving`. Otherwise it runs the ATT server on the held slots, oldest first (ring order starting at the write pointer), and clears the bits.
+
+**Why the ATT server never runs while the receive window is open.** In a connection event the radio runs in `BRX` mode: it receives a packet, and 150 µs after the packet ends it sends the reply on its own, with the acknowledgement in it. Software is not asked. DMA2 has one address register, and the radio writes every packet to the slot that register points at, so the ring is exactly **one packet ahead** of the RX handler: the handler for packet N points DMA2 at the slot for packet N+1. If the handler has not been entered again when packet N+2 starts, N+2 is written over N+1. The central saw N+1 acknowledged and never sends it again.
+
+A central that has data queued sends back-to-back. BlueZ sends 27-byte writes 676 µs apart (296 µs of packet, 150 µs gap, 80 µs reply, 150 µs gap), and it sent four per connection event on the bench. The next packet's sync word therefore arrives about 420 µs after a packet ends, and the RX handler must have been entered within about **370 µs** of the end of every packet.
+
+The ATT server runs platform and product code: pairing with its AES operations, the mesh command bridge, the OTA staging, product GATT callbacks. Run from the RX handler, as it was until issue 126, it made that handler 0.4–1.1 ms long in ordinary traffic, and any longer handler lost acknowledged packets in three ways at once:
+
+| Loss | Mechanism |
+|------|-----------|
+| Overwrite | Packet N+1 is overwritten in its slot by N+2 while the handler for N is still running. |
+| Ring out of step | The late entry found `reg_rf_rx_status == 0x0B` and returned, but had already advanced the write pointer without moving DMA2. The packet then arriving was written to the old slot and looked for in the next one, so it was lost as well, and slots holding old packets were later handed on out of order. |
+| False duplicate | The sequence check (`LIGHT_CONN_SN_MASTER`) compares the 1-bit link-layer sequence number and the first payload byte with the last packet *processed*. After one lost packet the next one has the same sequence bit again and, for equal-length writes, the same first byte: it was dropped as a retransmission. |
+
+Measured on the bench (BlueZ central, 48.75 ms interval, bursts of 400 write commands, a busy-wait added to the ATT handler; "lost" = acknowledged by the radio and never dispatched):
+
+| Added handler time | Before (ATT server in the RX handler) | Now (held, dispatched after the window) |
+|---|---|---|
+| 0, 300 µs | 0 of 4 000 lost | 0 of 4 000 lost |
+| 600 µs | 1 000 of 2 000 lost (50%) | 0 of 2 000 lost |
+| 1 000 µs | 1 000 of 2 000 lost (50%) | 0 of 2 000 lost |
+| 2 000 µs | 1 098 of 2 000 lost (55%) | 0 of 2 000 lost |
+| 5 000 µs | 1 488 of 2 000 lost (74%) | 0 of 2 000 lost |
+
+With the ATT server out of the way the RX handler takes at most 363 µs (measured maximum, instrumentation included; it was 1.06 ms without any added time before) and was never entered more than 140 µs after a packet ended.
+
+**Late entry.** `reg_rf_rx_status == 0x0B` is the receiver's `ADJUST` state (§2.3): the next packet is already being written to the slot this entry was raised for, so nothing can be read from it. DMA2 still points at that slot, so the write pointer stays on it too, and the packet now arriving is read from there by the interrupt it raises. This path now needs interrupts to stay masked for more than ~370 µs while a central sends back-to-back; what is known to do that is listed under "Interrupt masking" below.
+
+**Ring full.** Seven PDUs can be held. When the seventh is taken in, the slot DMA2 was just pointed at is the last free one, and the transceiver is stopped: nothing more is acknowledged in that connection event and the central retransmits from the next. A packet that was already in the air lands in the free slot.
+
+**Window close.** The connected-state handler (§9.2) first calls `collect_connection_event`: it serves an RX interrupt that is still pending, stops the transceiver, and serves one more that completed in between. Before issue 126 such a packet stayed pending across that handler, was handled with the link state already `Connected`, and, outside a GATT OTA, was passed to the mesh path and dropped. If PDUs are held after the collection, the handler marks the window closed, re-arms its tick 100 µs ahead and returns; `handle_rf_irq` dispatches them on the way back in, and the handler then services the slot. The ATT server runs from `handle_rf_irq` and not from underneath the connected-state handler because its call chain is the deepest in the image: from there the worst-case interrupt stack is 1 436 B, from underneath the handler it would be 1 972 B against `IRQ_STK_SIZE` = 1 536 B.
+
+Outside a connection event (link state not `Receiving`) nothing is being acknowledged, and a PDU that reaches the connection-data path is dispatched by the same interrupt, right after the RX handler.
+
+**Interrupt masking.** The 370 µs limit also applies to every stretch of code that keeps interrupts masked while a receive window is open, whatever it is doing: a critical section in a task, or any other interrupt handler (there is no nesting). Measured on the bench, with what each one costs a burst and what is done about it:
+
+| Code | Interrupts masked | Loss before | Now |
+|---|---|---|---|
+| 16-byte flash program (`flash_write_page`) | ~140 µs | none | nothing needed: inside the ring's one packet of slack |
+| Start of a mesh transmission on one channel (`transmit_mesh_packet`: radio off, access code, channel change with two analog writes), from the mesh transmit task | up to 190 µs, four times per mesh frame | none lost: the masking is inside the budget. But the transmission takes the radio away from the connection event, and 7 of 3 200 writes were then delivered to the ATT server twice (§20.2) | waits until no window is open: BLE has priority over mesh transmit (§20.2) |
+| Credential switch after a re-pair (`mesh::repair::save_and_apply`: access code write, then RX interrupt clear), from the main loop | a few µs each | not measured (once per re-pair); the clear can discard a packet that completed just before it and is acknowledged 150 µs later | each write closes the window first, in the same critical section (§25.4) |
+| TMR0 service (Embassy timer queue, `service_tmr0`) | 160–270 µs | none | nothing needed; the longest handler that still runs inside a window |
+| 4 KiB sector erase (`flash_erase_sector`) | 19–28 ms (bench part; datasheet maximum 300–400 ms) | 20 of 4 000 writes, with one erase about every 230 ms | `tlsr8266_platform::flash::erase_sector` closes the window first |
+| Lamp transition step in the TMR1 handler (`LightProduct::on_irq`) | up to 0.68 ms at every step of a fade | most of the 38 of 800 below | skipped while a window is open |
+| Lamp command applied in its task (first transition step under the `LIGHT_HW` guard) | up to 0.75 ms | the rest of the 38 of 800 below | waits until no window is open |
+
+`tlsr8266_radio::receive_window_open()` (for products: `tlsr8266_platform::runtime::ble_receive_window_open()`) is the question such code asks. It is `true` while the link state is `Receiving`, and already during the last millisecond before the tick that opens a window, so that work started just before the window cannot delay its opening. The two ways to use it:
+
+- **Close the window** when the work cannot wait: `tlsr8266_radio::close_receive_window()` in the same critical section as the work. The transceiver is stopped, nothing is acknowledged while interrupts are masked, and the central retransmits from the next connection event. A sector erase does this; every platform erase goes through the crate-private `tlsr8266_platform::flash::erase_sector` (products reach only their own bounds-checked sector, `flash::product_store::erase`; only the boot copier, which runs before the radio exists, calls the HAL primitive directly). The credential switch after a re-pair does it too, for its two radio register writes: they are short, but they act on the radio itself.
+- **Stay out of the window** when the work can be a few milliseconds late. The lamp's TMR1 handler skips its step (the next TMR1 tick does it), and its command task sleeps until the window has closed. The mesh transmitter does the same before each channel of a frame. Both re-check every 5 ms, a fixed granularity whose behaviour at short connection intervals is unmeasured (§20.2). A wait must not poll with a fast timer: every expiry is a TMR0 interrupt, and it would land inside the window.
+
+Measured with all of it in place: a burst of 800 writes while the UART host toggled the lamp four times a second (continuous fades, mesh status traffic, the debounced state save) lost 38 writes before issue 126, between 16 and 55 with only the ATT server moved out of the RX handler, and 0 of 3 200 (four bursts) with the two lamp changes; no critical section and no product interrupt handler longer than 300 µs then started inside a receive window (before: 7–18 and 477 per burst).
+
+What remains is the hardware limit itself. New code that masks interrupts for more than about 300 µs, in a task or in an interrupt handler, must use one of the two ways above; a synthetic 1 ms mask in the main loop, which no shipped code path has, still loses between 0 and 50% of a burst depending on how the main loop lines up with the connection events. The radio cannot be made to stop acknowledging on its own. After such a loss the link layer's duplicate check (`LIGHT_CONN_SN_MASTER`, one sequence bit plus the first payload byte) also drops the following packet when it has the same first byte, because it then carries the same sequence bit as the last packet processed.
 
 ### 5.4 TX DMA
 
@@ -1062,10 +1117,11 @@ irq_handler()                                   ; .ram_code, entry!-generated
 │       └── Write 0x0002 to reg_rf_irq_status (clear TX bit 1)
 ├── If IRQ_RX set:
 │   └── handle_rf_packet_reception()
+│       ├── Check reg_rf_rx_status (0x443) — if 0x0B acknowledge and return, write pointer unchanged (§5.3)
 │       ├── Advance RX ring buffer write pointer
-│       ├── Check reg_rf_rx_status (0x443) — if 0x0B discard (FOOTER error)
 │       ├── Update DMA2 address to next buffer slot
 │       ├── Write 0x0001 to reg_rf_irq_status (clear RX bit 0)
+│       ├── If PDUs are held and the ring is full: stop the transceiver
 │       ├── Validate packet:
 │       │   ├── dma_len > 0x0E
 │       │   ├── dma_len == (rf_len & 0x3F) + 0x11  (length consistency)
@@ -1074,14 +1130,18 @@ irq_handler()                                   ; .ram_code, entry!-generated
 │       └── Dispatch based on BLE_PERIPHERAL_LINK_STATE:
 │           ├── Advertising: handle scan req (cmd=3) or connect req (cmd=5)
 │           ├── Mesh: handle_mesh_packet (decrypt, deduplicate, forward)
-│           └── Connected/Receiving: handle_ble_connection_data (SN check, timing adjust)
+│           └── Connected/Receiving: handle_ble_connection_data (SN check, timing adjust,
+│               LL control); an L2CAP PDU is held in its slot (RX_PENDING_ATT), not dispatched
+├── If RX_PENDING_ATT != 0:
+│   └── dispatch_pending_att()                   ; nothing while the link state is Receiving
+│       └── ATT server (C::handle_att) on each held slot, oldest first; responses queued
 └── tlsr8266_handle_system_interrupts()          ; entry!-generated fan-out
     ├── SYSTEM_TIMER IRQ (reg_irq_src bit 20):
     │   ├── Clear: write 0x00100000 to reg_irq_src (0x648)
     │   ├── handle_system_timer_irq() → handle_ble_system_timer_irq::<PlatformRadio<P>>()
     │   └── Dispatch based on CURRENT_RF_STATE:
     │       ├── Advertising → handle_ble_advertisement_state()
-    │       ├── Connected → handle_ble_connected_state()
+    │       ├── Connected → handle_ble_connected_state()   ; closes the receive window first (§5.3, §9.2)
     │       ├── Receiving → configure_ble_receive_state()
     │       ├── MeshListening → handle_mesh_listening_state()
     │       └── Idle → (no action)
@@ -1136,7 +1196,7 @@ if ((status & 0x51) != 0x40) { discard_packet(); }
 ```
 
 The two-stage packet validation is:
-1. `reg_rf_rx_status` (register 0x443) — check for `0x0B` (FOOTER state error in RX state machine) before looking at the DMA buffer.
+1. `reg_rf_rx_status` (register 0x443) — check for `0x0B` before looking at the DMA buffer. `0x0B` is the `ADJUST` state (§2.3): the receiver is already taking in the next packet, so the handler was entered late and the buffer is being overwritten (§5.3, "Late entry").
 2. DMA buffer status footer — check `(status & 0x51) == 0x40` after reading the packet.
 
 
@@ -1382,6 +1442,7 @@ If `CONNECT_IND` received (cmd=5):
 
 Called every `SYSTEM_TIMER` IRQ when `CURRENT_RF_STATE == Connected`. Sequential steps:
 
+0. `collect_connection_event()` — close the receive window: serve an RX interrupt that is still pending, stop the transceiver, serve one more that completed in between. If L2CAP PDUs are held (`RX_PENDING_ATT != 0`), set the link state to `Connected`, re-arm the tick 100 µs ahead and return. `handle_rf_irq` runs the ATT server on them at the next interrupt entry, and this handler then starts again with nothing held. The ATT server has therefore seen every PDU of the event before step 4 (§5.3).
 1. `initialize_connection_hardware()` — stop radio, clear RF, configure timing register.
 2. `check_connection_supervision_timeout()` — if `(current_tick − SLAVE_CONNECTED_TICK) > timeout × CLOCK_SYS_CLOCK_1US`: disconnect + cleanup. Also fires on the radio's local post-termination deadline — `TERMINATE_GRACE_US` after `BLE_TERMINATE_ARMED_TICK` was armed — which ends the link even when the central keeps sending connection events. Returns true on either condition.
 3. `handle_status_read_timeout()` — clear stale status reads.
@@ -1870,7 +1931,14 @@ the trait keeps only the seams where the radio genuinely owns the caller
 ### 12.4 GATT Request Handling (`RadioCoexistence::handle_att`)
 
 `rf_link_slave_data` routes in a fixed order: type-3/extended packet checks, then
-LL control, then ATT. `C::handle_att(packet)` is `PlatformRadio<P>`'s
+LL control, then ATT. It handles the first two itself, in the RF RX interrupt,
+and returns `true` for an L2CAP PDU. That PDU is held in its ring slot and
+reaches `dispatch_att` → `C::handle_att(packet)` only when no receive window is
+open: inside a connection event, after the window has closed and before the
+platform services the connection slot (§5.3). The ATT server and everything it
+calls (pairing, the mesh command bridge, the OTA staging, product GATT
+callbacks) therefore run in interrupt context with the transceiver stopped.
+`C::handle_att(packet)` is `PlatformRadio<P>`'s
 implementation; it builds
 `GattServer::<PlatformGatt<P>>::new(PlatformGatt::<P>::legacy_profile())` and
 calls `handle_packet`. `AttRequest::parse` rejects any frame whose L2CAP channel
@@ -2086,6 +2154,10 @@ When the last packet is received (`cur_idx == ota_pkt_total`):
 3. Verify that at least 3 packets were received.
 4. All checks passed → `OtaState::Ok` → device reboots and applies the staged firmware.
 
+**Finish handshake (GATT).** After the finish the device does not reboot at once (`ota::engine::poll_finish_handshake`, run from every connection slot). It queues `LL_TERMINATE_IND` when the central reads the OTA attribute after the finish, or by itself two seconds after the finish; six connection slots later, or four seconds after the finish at the latest, it arms the ready flag, runs the product's success indication and reboots. The upload tools read the attribute right behind the last frame, in the same connection event, so that read is handled before the last frames are drained: on the bench all 101 reads of an upload were handled with frames still staged, and none after the finish, with the firmware before and after issue 126. In practice the two-second rule ends every transfer.
+
+**Link lost after the finish.** `ota::engine::on_link_disconnected` fails a transfer that is still running (`OtaState::Continue` → `Error`: staging erased, failure indication, reboot into the old image). A transfer that had already finished keeps its result: `Ok` arms the ready flag and applies the image. Before issue 126 every link loss was a failure, so a central that disconnected before the handshake above had run made the device erase a complete, verified image while the tool had reported success. `flash_fw.py` leaves about two seconds after its last read, which is about as long as the device needs, so this hit a few uploads in a hundred (2 of about 80 on the bench).
+
 The firmware itself never compares versions and cannot reject a downgrade — the platform's OTA engine (§15.7; `rust/crates/tlsr8266-platform/src/ota/`) checks only the packet count and CRC. The boot copy's configuration is `tlsr8266_platform::ota::BOOT_CONFIG`, a platform `const`. The version check is entirely host-side and runs *before* the first packet is sent: the Python tools read the device version (Firmware Revision characteristic over BLE, `OTA_START_RESP` over UART) and the new version from image offset 2, then refuse to transfer when `dev_ver >= fw_ver` unless `--force` is given (`flash_fw.py`, `flash_fw_uart.py`).
 
 ### 15.6 Version Word
@@ -2102,6 +2174,8 @@ Bit 31 no longer encodes the crystal: one image serves both speeds, so the firmw
 ### 15.7 Write Retry, Session Start and Boot-Time Staging Cleanup
 
 **Device-side write retry.** The OTA characteristic is write-without-response, so the peer never learns that a chunk failed to store and cannot retransmit it. The device therefore retries a failed verified write itself: `MAX_WRITE_ATTEMPTS` = 3 attempts in total (the first plus two retries), always against the same staging address (`ota::engine::process_chunk`). The mesh and UART adapters share the same engine and so the same retry. The *engine accepted index* is published only after a write has verified, and the retries run inside one call, so they do not extend the 30 s supervision timeout. Exhausting all three attempts finishes the session as `OtaState::Error`: staging is erased and the device reboots. The retry cannot repair a write onto bytes that were not erased, or one that cleared a wrong bit, because NOR flash can only clear bits. It recovers only transient faults, such as a program that did not land or a read-back glitch. Two RTT counters, `ota verify fail:` (failed attempts) and `ota write retry:` (attempts after the first), report these events from the main loop.
+
+**Session start and the receive window.** The first OTA write starts the session (window claim and reset, cursor reset, product event), which takes about 1 ms: longer than one packet time. The central is already sending the next chunks behind it. While the ATT server still ran inside the RF RX interrupt, chunks 1 and 2 were acknowledged by the radio and then lost, the drain saw index 0 followed by index 3, and the transfer failed with `OtaState::Error` at its very start, in about one upload in three (33–40% of session starts on the bench). The radio now holds the chunks of a connection event in its receive ring and runs the ATT server on them after the receive window has closed (§5.3), so `ota::gatt::on_write` needs no special handling: all chunks of the first event are staged, in order, before the drain runs. Because deployed firmware still has the defect, the host tool reads the OTA characteristic once after the first chunk (`docs/ble.md`), which keeps other chunks out of that chunk's connection event.
 
 **Clean session start.** Starting a GATT OTA session puts the write cursor (`0`), the engine accepted index (`0xffff`) and the mesh monotonicity cursor (`u16::MAX`) back to their boot values before the first frame is processed. The diagnostic counters are run totals and are not cleared. The two indices are distinct: the engine accepted index decides which packet index is next, and the mesh monotonicity cursor is owned by the mesh adapter.
 
@@ -2366,17 +2440,35 @@ The channel index (`MESH_LISTEN_CYCLE_COUNT`) advances by 1 each listen cycle, c
 start_chan_idx = (read_reg_system_tick() ^ read_reg_rnd_number()) as usize
 
 for channel_index in start_chan_idx .. start_chan_idx + 4:
-    rf_set_tx_rx_off()
-    rf_set_ble_access_code(PAIR_AC.get())
-    rf_set_ble_crc_adv()
-    rf_set_ble_channel(SYS_CHN_LISTEN[channel_index % 4])
-    rf_start_srx2tx(packet_addr, now + 30 µs)   // simultaneous RX+TX mode
+    loop:                                       // start_mesh_tx(), one critical section
+        if !receive_window_open():
+            rf_set_tx_rx_off()
+            rf_set_ble_access_code(PAIR_AC.get())
+            rf_set_ble_crc_adv()
+            rf_set_ble_channel(SYS_CHN_LISTEN[channel_index % 4])
+            rf_start_srx2tx(packet_addr, now + 30 µs)   // simultaneous RX+TX mode
+            break
+        Timer::after(5 ms).await                // a BLE receive window is open: wait
     Timer::after(600 µs).await                  // wait for TX to complete
 
-rf_set_rxmode()   // return to receive after all channels transmitted
+if !receive_window_open():
+    rf_set_rxmode()   // return to receive after all channels transmitted
 ```
 
 The random start channel and 600 µs inter-channel gap ensure that each transmission completes before the next begins, and the random starting point reduces the probability that two nodes collide on the same channel sequence.
+
+**BLE has priority over mesh transmit** (`start_mesh_tx` in `rf/drv_8266.rs`, issue 126). In a connection event the radio belongs to the link: it receives and acknowledges the central's packets in hardware and holds them in the receive ring until the window closes (§5.3). A mesh transmission started there would end the event in the middle and leave the radio listening on a mesh channel while the link layer still treats what arrives as connection data. So the transmitter asks `receive_window_open()` before each channel, in the same critical section as the radio sequence, and sleeps 5 ms when a window is open or opens within a millisecond. The one-millisecond lead is what lets a transmission that starts just before a window finish before it opens. After the last channel the radio is put back into receive mode only when no window is open; a connection event returns it to mesh listening itself when it closes.
+
+What this costs: a mesh frame is late by up to 5 ms for every receive window it meets, per channel. The window flag is up for about 4 ms per connection interval (10 ms during a GATT OTA). At the bench's 48.75 ms interval that is under a tenth of the time, and small against the 0–8 ms random retransmit spacing. At the shortest connection intervals (7.5–10 ms) a window is open about half the time, so mesh frames of a connected node go out correspondingly later and its mesh throughput drops, most of all during a GATT OTA at such an interval. The re-check granularity is the fixed 5 ms sleep, so at intervals that are multiples of 5 ms (or 7.5 ms against the 10 ms OTA window) consecutive sleeps can line up with consecutive windows and defer a channel several times running; the lamp's command-task wait (§5.3) has the same granularity. None of this is measured: the bench central uses 48.75 ms, and 7.5–15 ms intervals are untested. Only the node holding the connection is affected, and only while it is connected. The cost was accepted by the maintainer.
+
+Measured on the bench (16 MHz board, 48.75 ms interval): the UART host made the node transmit mesh frames continuously (commands to a device address no node has, about 13 000 channel starts per run) while a central sent bursts of 800 numbered writes.
+
+| Image | Channel starts inside a receive window | Writes lost | Writes delivered twice |
+|---|---|---|---|
+| Guard neutralised (the transmit as it was) | 5 308 of 59 260 (9%) | 0 of 3 200 | 7 of 3 200 |
+| Guard | none; 3 209 of 77 484 starts deferred (4%) | 0 of 4 800 | 0 of 4 800 |
+
+So the unguarded transmit lost nothing that had been acknowledged, but writes got past the link layer's duplicate filter. The likely path, not traced packet by packet: the transmission ends the connection event before the acknowledgement of the last packet has gone out, so the central sends that packet again; meanwhile the radio listens on a mesh channel with the link still in its receive window, what it receives there goes through the connection-data path (about 100 rejected receptions per run against 40 with the guard), and the retransmission is then not recognised as one. Without forced mesh traffic none of this showed: in the ordinary bench runs a connected node makes few mesh transmissions or none, and none was ever deferred.
 
 ### 20.3 Retransmission
 
@@ -2817,6 +2909,8 @@ The state machine assembles the 16-byte name, password, and LTK from the two 8-b
 
 From this point the node is a member of the new mesh and is invisible to nodes on the old network.
 
+Step 3 and the stale-RX clear that follows it one millisecond later (`mesh::repair::save_and_apply`) run in the main loop, usually with the provisioning phone still connected, so they can fall into a connection event. Each of the two register writes therefore closes the receive window first, in its own critical section (`with_receive_window_closed`, the pattern of `flash::erase_sector`, §5.3). Without that, the RX interrupt clear could discard a connection packet that had completed a moment before and was acknowledged by the radio 150 µs later, and the access-code write took the radio off the connection in the middle of the event. With the transceiver stopped first, nothing more is acknowledged and the central retransmits from the next connection event; the switch costs the rest of one connection event when it falls into one.
+
 ### 25.5 Default Mesh Reversion
 
 `MeshPairDefaultMesh` causes the node to revert to the factory-default mesh credentials (stored separately as `PAIR_CONFIG_MESH_NAME` / `PAIR_CONFIG_MESH_PWD`). The delay (`params[1]` seconds) staggers the transition across the network to prevent all nodes from simultaneously losing contact with the app.
@@ -2879,6 +2973,7 @@ Per channel (×4 channels):
   Per channel total:          ~640 µs
 
 4 channels total:             ~2.56 ms
+  (+ up to 5 ms for each BLE receive window a channel start meets, §20.2)
 
 Retransmit delay (random):   0–8 ms
 

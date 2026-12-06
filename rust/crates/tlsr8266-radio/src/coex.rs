@@ -124,6 +124,12 @@ pub trait RadioCoexistence: 'static {
     /// profile itself belong to the platform. Implementations must mark this
     /// function `#[inline(never)]` so the ATT stack frame stays isolated from
     /// the non-ATT RF branch.
+    ///
+    /// The radio calls this in interrupt context and never while a receive
+    /// window is open: the PDUs of a connection event are held in the receive
+    /// ring and handed over, in arrival order, after the window has closed and
+    /// before [`RadioCoexistence::on_connection_slot`]. The implementation's
+    /// run time therefore never costs the central an acknowledged packet.
     fn handle_att(packet: &Packet) -> Option<Packet>;
 
     /// The radio reached a connected bridge transmit slot.
@@ -223,6 +229,9 @@ mod test_window {
     /// The packet `poll_deferred_att` hands out once.
     static TEST_DEFERRED_ATT: CriticalSectionMutex<Option<Packet>> =
         CriticalSectionMutex::new(None);
+    /// First ATT value byte of every PDU `handle_att` was given, in call order.
+    static TEST_ATT_LOG: std::sync::Mutex<std::vec::Vec<u8>> =
+        std::sync::Mutex::new(std::vec::Vec::new());
 
     /// The security-facing coexistence methods the stub counts.
     #[derive(Clone, Copy)]
@@ -282,6 +291,19 @@ mod test_window {
             STUB_SECURITY_ON.store(false, core::sync::atomic::Ordering::Relaxed);
             STUB_PAIRING_UNSETTLED.store(false, core::sync::atomic::Ordering::Relaxed);
             *TEST_DEFERRED_ATT.lock() = None;
+            TEST_ATT_LOG
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
+
+        /// First ATT value byte of every PDU the radio handed to `handle_att`,
+        /// in call order.
+        pub(crate) fn att_dispatches() -> std::vec::Vec<u8> {
+            TEST_ATT_LOG
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
         }
 
         /// How many link-layer disconnects the radio reported.
@@ -418,9 +440,15 @@ mod test_window {
             }
         }
 
-        fn handle_att(_packet: &Packet) -> Option<Packet> {
+        fn handle_att(packet: &Packet) -> Option<Packet> {
             // Radio unit tests exercise coexistence and codec mechanics, not
-            // the platform profile: the radio owns no profile to dispatch.
+            // the platform profile: the radio owns no profile to dispatch. The
+            // call itself is recorded, so a test can pin when and in which
+            // order the radio runs the ATT server.
+            TEST_ATT_LOG
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(packet.att_val().value[0]);
             None
         }
 

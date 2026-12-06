@@ -20,18 +20,22 @@ pub use crate::config::{set_radio_config, RadioConfig};
 
 use crate::ble::connection::{
     BLE_PERIPHERAL_CONNECTION_ACTIVE, BLE_PERIPHERAL_FIRST_CONNECTION_TIMESTAMP,
-    SLAVE_LINK_INTERVAL,
+    BLE_PERIPHERAL_LINK_STATE, SLAVE_LINK_INTERVAL,
 };
 pub use crate::ble::flash_config::access_code;
 use crate::coex::RadioCoexistence;
 use crate::irq::connection::BLE_TERMINATE_ARMED_TICK;
 use crate::mesh_ll::adv::{set_advertisement_manufacturer_data, set_advertisement_mesh_name};
 use crate::mesh_ll::packet_processing::{is_add_packet_buf_ready, rf_link_add_tx_packet};
-use crate::rf::drv_8266::{FLASH_CONFIGURATION_INDEX, PKT_TERMINATE};
+use crate::rf::drv_8266::{
+    rf_stop_trx, CURRENT_RF_STATE, FLASH_CONFIGURATION_INDEX, PKT_TERMINATE,
+};
+use crate::types::{BlePeripheralLinkState, RfOperationState};
 #[cfg(test)]
 use core::sync::atomic::AtomicU8;
 use tlsr8266_hal::common::sync::SimplifyLS;
 use tlsr8266_hal::mcu::clock::{clock_time, CLOCK_SYS_CLOCK_1US};
+use tlsr8266_pac::{read_reg_system_tick, read_reg_system_tick_irq, write_reg_dma3_mode};
 
 /// Types the facade signatures carry, re-exported so callers need no deeper
 /// import path.
@@ -117,6 +121,64 @@ pub fn mesh_listen_interval_us() -> u32 {
 #[cfg(not(target_os = "none"))]
 pub fn set_mesh_listen_interval_us(ticks: u32) {
     crate::irq::mesh::MESH_LISTEN_INTERVAL_US.set(ticks);
+}
+
+/// Close the receive window of the current connection event.
+///
+/// For work that is about to keep interrupts masked for longer than the
+/// receive ring can cover (a flash sector erase), or that acts on the radio
+/// itself (the credential switch after a re-pair). In a connection
+/// event the radio acknowledges every good packet in hardware, but DMA2 has
+/// one address register and it is moved to the next ring slot only when the RF
+/// RX interrupt runs. With interrupts masked, each further packet overwrites
+/// the one before it, although the central saw both acknowledged and will not
+/// retransmit either. With the window closed nothing more is acknowledged, so
+/// the central retransmits from the next connection event. A packet that had
+/// already completed stays intact in the ring and is handled normally.
+///
+/// Stops the transceiver exactly as the connected-state handler does when the
+/// window times out; that handler still runs at its scheduled tick, dispatches
+/// what the ring holds and plans the next event. Outside a receive window this
+/// does nothing, so the mesh listening between connection events is never
+/// interrupted. The caller takes its own critical section around this call and
+/// the masked work, so the window cannot open again in between.
+///
+/// The ATT server needs no such call: the radio runs it only after the window
+/// is closed (`irq::packet_handling`).
+pub fn close_receive_window() {
+    critical_section::with(|_| {
+        if BLE_PERIPHERAL_LINK_STATE.get() == BlePeripheralLinkState::Receiving {
+            write_reg_dma3_mode(0);
+            rf_stop_trx();
+        }
+    });
+}
+
+/// How long before a receive window opens it already counts as open.
+///
+/// Long interrupt-masked work that starts this close to the window would still
+/// be running when the window's system tick is due, and would delay it.
+const RECEIVE_WINDOW_GUARD_US: u32 = 1000;
+
+/// Whether the receive window of a BLE connection event is open, or opens
+/// within the next millisecond.
+///
+/// While it is open the radio is receiving and acknowledging the central's
+/// packets in hardware, and the receive ring only moves when the RF RX
+/// interrupt runs: anything that keeps interrupts masked for more than about
+/// 300 µs (a long critical section, a long interrupt handler) can cost the
+/// central a packet it saw acknowledged. Code with such work to do checks this
+/// first and waits; the window closes within a few milliseconds.
+pub fn receive_window_open() -> bool {
+    if BLE_PERIPHERAL_LINK_STATE.get() == BlePeripheralLinkState::Receiving {
+        return true;
+    }
+
+    // RF state `Receiving` means the next system tick opens the window. A tick
+    // that is already overdue gives a negative distance and counts as well.
+    let opens_next = *CURRENT_RF_STATE.lock() == RfOperationState::Receiving;
+    let until_tick = read_reg_system_tick_irq().wrapping_sub(read_reg_system_tick()) as i32;
+    opens_next && until_tick < (RECEIVE_WINDOW_GUARD_US * CLOCK_SYS_CLOCK_1US) as i32
 }
 
 /// The current BLE link interval in whole milliseconds.
@@ -242,6 +304,22 @@ pub fn set_ble_connected(connected: bool) {
     BLE_PERIPHERAL_CONNECTION_ACTIVE.set(connected);
 }
 
+/// Put the link in, or take it out of, its connection-event receive window.
+///
+/// Taking it out also leaves no window scheduled, so
+/// [`receive_window_open`] reports `false`.
+#[cfg(not(target_os = "none"))]
+pub fn set_receive_window_open(open: bool) {
+    BLE_PERIPHERAL_LINK_STATE.set(if open {
+        BlePeripheralLinkState::Receiving
+    } else {
+        BlePeripheralLinkState::Disconnected
+    });
+    if !open {
+        *CURRENT_RF_STATE.lock() = RfOperationState::Idle;
+    }
+}
+
 /// Inject the connect tick for host tests and the firmware's own test reset.
 #[cfg(not(target_os = "none"))]
 pub fn set_link_connect_tick(tick: u32) {
@@ -281,6 +359,114 @@ mod tests {
         BLE_TERMINATE_ARMED_TICK.set(0);
         TERMINATE_ENQUEUE_CS_DEPTH.set(0);
         TERMINATE_ARM_CS_DEPTH.set(0);
+    }
+
+    /// Datasheet offsets of the registers that stop the transceiver.
+    const REG_DMA3_MODE: u32 = 0x50f;
+    const REG_RF_MODE_CONTROL: u32 = 0xf00;
+
+    /// Values written to `offset` since the last reset, oldest first.
+    fn writes_to(offset: u32) -> Vec<u32> {
+        FakeMmio::writes()
+            .iter()
+            .filter(|w| w.addr == (offset | REG_BASE_ADDR))
+            .map(|w| w.value)
+            .collect()
+    }
+
+    /// Inside a receive window the transceiver is stopped the way the
+    /// connected-state handler stops it: DMA3 mode cleared, then the stop
+    /// command.
+    #[test]
+    fn close_receive_window_stops_the_transceiver_inside_a_window() {
+        FakeMmio::reset();
+        set_receive_window_open(true);
+
+        close_receive_window();
+
+        assert_eq!(writes_to(REG_DMA3_MODE), [0]);
+        assert_eq!(writes_to(REG_RF_MODE_CONTROL), [0x80]);
+
+        set_receive_window_open(false);
+    }
+
+    #[test]
+    fn receive_window_open_follows_the_link_state() {
+        reset_radio_state_for_test();
+        set_receive_window_open(false);
+        for state in [
+            BlePeripheralLinkState::Disconnected,
+            BlePeripheralLinkState::Advertising,
+            BlePeripheralLinkState::Mesh,
+            BlePeripheralLinkState::Connected,
+        ] {
+            BLE_PERIPHERAL_LINK_STATE.set(state);
+            assert!(!receive_window_open(), "{state:?}");
+        }
+        BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Receiving);
+        assert!(receive_window_open());
+        set_receive_window_open(false);
+    }
+
+    /// Long masked work that starts just before a window opens would delay the
+    /// tick that opens it, so the last millisecond before that tick counts as
+    /// open too. Other RF states never schedule a window.
+    #[test]
+    fn receive_window_counts_as_open_one_millisecond_before_its_tick() {
+        use tlsr8266_pac::fake_mmio::FakeMmio;
+
+        const REG_SYSTEM_TICK: u32 = 0x740;
+        const REG_SYSTEM_TICK_IRQ: u32 = 0x744;
+        let ms = CLOCK_SYS_CLOCK_1US * 1000;
+
+        reset_radio_state_for_test();
+        set_receive_window_open(false);
+        BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Connected);
+        *CURRENT_RF_STATE.lock() = RfOperationState::Receiving;
+        FakeMmio::set_reg32(REG_SYSTEM_TICK, 100 * ms);
+
+        FakeMmio::set_reg32(REG_SYSTEM_TICK_IRQ, 140 * ms);
+        assert!(!receive_window_open(), "the next window is 40 ms away");
+
+        FakeMmio::set_reg32(REG_SYSTEM_TICK_IRQ, 100 * ms + ms / 2);
+        assert!(receive_window_open(), "it opens in half a millisecond");
+
+        FakeMmio::set_reg32(REG_SYSTEM_TICK_IRQ, 100 * ms - ms / 4);
+        assert!(receive_window_open(), "its tick is already overdue");
+
+        for state in [
+            RfOperationState::Idle,
+            RfOperationState::Advertising,
+            RfOperationState::Connected,
+            RfOperationState::MeshListening,
+        ] {
+            *CURRENT_RF_STATE.lock() = state;
+            assert!(!receive_window_open(), "{state:?} schedules no window");
+        }
+
+        FakeMmio::reset();
+        set_receive_window_open(false);
+    }
+
+    /// Outside a receive window nothing is written: the radio is advertising,
+    /// listening for mesh frames or already stopped, and must stay that way.
+    #[test]
+    fn close_receive_window_touches_nothing_outside_a_window() {
+        for state in [
+            BlePeripheralLinkState::Disconnected,
+            BlePeripheralLinkState::Advertising,
+            BlePeripheralLinkState::Mesh,
+            BlePeripheralLinkState::Connected,
+        ] {
+            FakeMmio::reset();
+            BLE_PERIPHERAL_LINK_STATE.set(state);
+
+            close_receive_window();
+
+            assert!(FakeMmio::writes().is_empty(), "{state:?}");
+        }
+
+        set_receive_window_open(false);
     }
 
     /// The storage layer keeps "no pairing record" as `-1`; the facade owns the

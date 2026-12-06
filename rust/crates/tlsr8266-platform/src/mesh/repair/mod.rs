@@ -324,6 +324,27 @@ fn reload_saved_key<P: Product>() {
     safe_effect_new_mesh_finish();
 }
 
+/// Run one radio register write of the credential switch, with the receive
+/// window of a BLE connection event closed first.
+///
+/// The switch runs in the main loop, usually with the provisioning phone still
+/// connected, so it can fall into a connection event. There the radio is
+/// acknowledging the central's packets in hardware. Clearing the RX interrupt
+/// then would discard a packet that completed a moment earlier and is about to
+/// be acknowledged, and the central never sends it again; a new access code
+/// would take the radio off the connection in the middle of the event. With the
+/// window closed first, in the same critical section, the transceiver is
+/// stopped: nothing more is acknowledged, a packet whose interrupt is cleared
+/// has not been acknowledged either, and the central retransmits from the next
+/// connection event. Outside a receive window nothing is closed. The same
+/// pattern as [`crate::flash::erase_sector`].
+fn with_receive_window_closed(radio_write: impl FnOnce()) {
+    critical_section::with(|_| {
+        tlsr8266_radio::close_receive_window();
+        radio_write();
+    });
+}
+
 /// Persist the credentials collected by the pairing state machine and use them.
 ///
 /// Every value the flash path needs arrives in the action, so no pairing guard
@@ -336,9 +357,10 @@ fn reload_saved_key<P: Product>() {
 ///
 /// Locking contract: nothing here runs under a held lock. The blocking flash
 /// write, the product event and the 1 ms settle delay are all unlocked; only
-/// the two single-register RF writes take a critical section of their own. The
-/// statement order is load-bearing — the new access code is installed before
-/// the event, and the stale-RX clear still follows the 1 ms settle window.
+/// the two single-register RF writes take a critical section of their own
+/// ([`with_receive_window_closed`]). The statement order is load-bearing — the
+/// new access code is installed before the event, and the stale-RX clear still
+/// follows the 1 ms settle window.
 fn save_and_apply<P: Product>(name: [u8; 16], pwd: [u8; 16], ltk: [u8; 16], use_pair_ltk: bool) {
     apply_new_mesh_credentials(&name, &pwd, &ltk, use_pair_ltk);
 
@@ -347,7 +369,8 @@ fn save_and_apply<P: Product>(name: [u8; 16], pwd: [u8; 16], ltk: [u8; 16], use_
     // make sure not receive legacy mesh data from now on
     pair_save_key(); // flash write, unlocked
 
-    critical_section::with(|_| rf_set_ble_access_code(current_access_code())); // use new access code at once.
+    // use new access code at once.
+    with_receive_window_closed(|| rf_set_ble_access_code(current_access_code()));
 
     // The old network's nodes are gone: rebuild and republish the table, then
     // let the product indicate the switch. Everything here runs unlocked.
@@ -359,7 +382,7 @@ fn save_and_apply<P: Product>(name: [u8; 16], pwd: [u8; 16], ltk: [u8; 16], use_
 
     sleep_us(1000); // unlocked settle window for the new access code
 
-    critical_section::with(|_| rf_clear_rx_irq()); // clear current rx in buffer
+    with_receive_window_closed(rf_clear_rx_irq); // clear current rx in buffer
 
     safe_effect_new_mesh_finish();
 }

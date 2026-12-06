@@ -340,6 +340,9 @@ pub fn rf_link_slave_connect<C: RadioCoexistence>(packet: &Packet, time: u32) {
             // Stop any ongoing RF operations to prepare for connection setup
             rf_stop_trx();
 
+            // A new link starts with nothing held for the ATT server.
+            crate::rf::drv_8266::RX_PENDING_ATT.set(0);
+
             // Calculate window offset timing in system clock units
             // BLE uses 1.25ms units, so multiply by 1250 microseconds
             BLE_PERIPHERAL_WINDOW_OFFSET
@@ -1098,10 +1101,17 @@ mod tests {
         // Use valid parameters (create_test_packet already has valid params)
 
         crate::coex::TestRadioCoexistence::reset();
+        // A PDU left held by an earlier link must never reach the new central.
+        crate::rf::drv_8266::RX_PENDING_ATT.set(0b0000_0110);
         rf_link_slave_connect::<crate::coex::TestRadioCoexistence>(&packet, time);
         assert!(
             NEED_UPDATE_CONNECT_PARA.get(),
             "Connection should be established"
+        );
+        assert_eq!(
+            crate::rf::drv_8266::RX_PENDING_ATT.get(),
+            0,
+            "a new link starts with nothing held for the ATT server"
         );
 
         // The bring-up must ask the security owner to initialise the new

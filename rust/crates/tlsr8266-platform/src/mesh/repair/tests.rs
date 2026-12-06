@@ -338,6 +338,83 @@ fn test_mesh_pair_proc_effect_with_effect_new_mesh() {
     );
 }
 
+/// The radio register writes of a credential switch, in the order they were
+/// made: `S` a transceiver stop (`reg_rf_mode_control` = `0x80`), `A` the
+/// access code, `C` the RX interrupt clear.
+fn credential_switch_radio_writes() -> Vec<char, 16> {
+    let mut out = Vec::new();
+    for write in FakeMmio::writes() {
+        let kind = match write.addr & !REG_BASE_ADDR {
+            0xf00 if write.value == 0x80 => 'S',
+            0x408 => 'A',
+            0xf20 => 'C',
+            _ => continue,
+        };
+        let _ = out.push(kind);
+    }
+    out
+}
+
+/// Set up the immediate-effect command of a logged-in, connected node.
+fn arm_immediate_credential_switch() {
+    reset_for_test();
+    set_validation_pending(false);
+    set_mesh_pair_enabled(false);
+    set_current_access_code(0x12345678);
+    set_ble_connected(true);
+    set_paired_login(true);
+    set_device_address(0x0001);
+    pair().effect_new_mesh = 1;
+
+    reset_fakes();
+    seed_tx_ring(0);
+    FakeMmio::set_reg16(0xf20, 0);
+}
+
+/// Regression (issue 126): the credential switch runs in the main loop with
+/// the provisioning phone still connected. Inside a connection event its RX
+/// interrupt clear discarded a packet the radio was about to acknowledge, and
+/// its access-code write took the radio off the connection mid-event. Both
+/// writes must stop the transceiver first, so that nothing is acknowledged and
+/// the central retransmits.
+#[test]
+fn test_credential_switch_closes_an_open_receive_window_before_each_radio_write() {
+    arm_immediate_credential_switch();
+    tlsr8266_radio::set_receive_window_open(true);
+    FakeMmio::clear_writes();
+
+    mesh_pair_proc_effect::<TestProduct>();
+
+    assert_eq!(
+        credential_switch_radio_writes().as_slice(),
+        &['S', 'A', 'S', 'C'],
+        "stop, access code, stop, RX interrupt clear"
+    );
+    assert_eq!(pair().effect_new_mesh, 0, "the switch itself completed");
+
+    tlsr8266_radio::set_receive_window_open(false);
+    let _ = take_pairing_events();
+}
+
+/// Outside a receive window the switch leaves the transceiver alone: the mesh
+/// listening between connection events is not interrupted.
+#[test]
+fn test_credential_switch_leaves_the_transceiver_alone_outside_a_receive_window() {
+    arm_immediate_credential_switch();
+    tlsr8266_radio::set_receive_window_open(false);
+    FakeMmio::clear_writes();
+
+    mesh_pair_proc_effect::<TestProduct>();
+
+    assert_eq!(
+        credential_switch_radio_writes().as_slice(),
+        &['A', 'C'],
+        "access code, then the RX interrupt clear, and no stop"
+    );
+
+    let _ = take_pairing_events();
+}
+
 /// The delayed-effect window expired while the device is still inside a
 /// default-mesh window: the persisted key is re-read instead.
 #[test]

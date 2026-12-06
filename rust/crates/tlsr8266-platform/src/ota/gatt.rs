@@ -39,6 +39,10 @@ pub fn on_write<P: Product>(l2cap_len: u16, payload: &[u8]) {
             return;
         }
 
+        // The session setup below takes about 1 ms. That is safe here: the radio
+        // runs the ATT server only after it has closed the receive window of the
+        // connection event, so nothing is acknowledged while this runs and the
+        // chunks received behind this one are held in the radio's ring.
         if window::begin_ota(OtaClaimant::Gatt, || {
             crate::mesh::response::abort_read_status_if_busy();
             true
@@ -191,6 +195,45 @@ mod tests {
         assert_eq!(engine::finish_status(), OtaState::Continue);
         assert_eq!(engine::staged_slot_count(), 0);
 
+        reset();
+    }
+
+    /// How often the transceiver stop command was written since the last reset.
+    fn transceiver_stops() -> usize {
+        use tlsr8266_radio::host_mmio::{FakeMmio, REG_BASE_ADDR};
+
+        /// Datasheet offset of `reg_rf_mode_control`; `0x80` is "stop".
+        const REG_RF_MODE_CONTROL: u32 = 0xf00;
+
+        FakeMmio::writes()
+            .iter()
+            .filter(|w| w.addr == (REG_RF_MODE_CONTROL | REG_BASE_ADDR) && w.value == 0x80)
+            .count()
+    }
+
+    /// The OTA adapter never touches the transceiver. Keeping acknowledged
+    /// chunks is the radio's job: it runs this handler only after the receive
+    /// window of the connection event is closed (issue 126). An adapter that
+    /// stopped the radio itself would cut the transfer to one chunk per
+    /// connection event.
+    #[test]
+    fn on_write_never_stops_the_transceiver() {
+        use tlsr8266_radio::host_mmio::FakeMmio;
+
+        reset();
+        crate::mesh::security::set_paired_login(true);
+        tlsr8266_radio::set_receive_window_open(true);
+        FakeMmio::reset();
+
+        on_write::<TestProduct>(23, &bridge_frame(0, 0xA5));
+        assert!(engine::is_gatt_ota_in_progress());
+        on_write::<TestProduct>(23, &bridge_frame(1, 0x5A));
+        on_write::<TestProduct>(23, &bridge_frame(2, 0x5A));
+
+        assert_eq!(transceiver_stops(), 0);
+        assert_eq!(engine::staged_slot_count(), 3, "every chunk is staged");
+
+        tlsr8266_radio::set_receive_window_open(false);
         reset();
     }
 

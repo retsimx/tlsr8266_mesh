@@ -3,7 +3,8 @@
 //!
 //! The dependency direction is strictly downward. This directory owns every
 //! light-domain decision and may reach only `tlsr8266_hal`, `mesh_protocol`,
-//! `tlsr8266_platform` (the node-status publisher and nothing else),
+//! `tlsr8266_platform` (the node-status publisher, the product flash sector
+//! and the receive-window query, and nothing else),
 //! `crate::config` and the crates the lamp maths already needs (`fixed`,
 //! `embassy_sync`, `embassy_time`, `const_format`). It never names the SDK, the
 //! OTA subsystem, the UART bridge, a firmware-local mesh module, the reset
@@ -115,7 +116,26 @@ pub fn send_light_commands(batch: LightCommandBatch) {
 pub async fn light_manager_task() {
     loop {
         let batch = LIGHT_CMD_CHANNEL.receive().await;
+        wait_for_ble_receive_window().await;
         apply(batch);
+    }
+}
+
+/// Wait until no BLE receive window is open.
+///
+/// Applying a batch runs the first transition step under [`LIGHT_HW`], which
+/// keeps interrupts masked for up to 0.7 ms. With a receive window open that
+/// is long enough for the radio to overwrite a packet it has already
+/// acknowledged (see `tlsr8266_platform::runtime::ble_receive_window_open`),
+/// so the lamp waits until the window has closed. One 5 ms sleep outlasts a
+/// normal window, and its timer interrupt does not fall inside it.
+///
+/// A host build has no timer driver and no radio: it returns at once.
+#[coverage(off)]
+async fn wait_for_ble_receive_window() {
+    #[cfg(target_os = "none")]
+    while tlsr8266_platform::runtime::ble_receive_window_open() {
+        embassy_time::Timer::after(embassy_time::Duration::from_millis(5)).await;
     }
 }
 

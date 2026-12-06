@@ -24,7 +24,9 @@
 
 use core::cmp::min;
 
-use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_read_page, flash_write_page};
+use tlsr8266_hal::drivers::flash::{flash_read_page, flash_write_page};
+
+use crate::flash::erase_sector;
 use tlsr8266_hal::mcu::crypto::{decode_password, encode_password};
 use tlsr8266_radio::{
     access_code, flash_config_index, publish_advertised_identity, set_flash_config_index,
@@ -104,7 +106,7 @@ fn pair_flash_clean() {
         // Erase the sector and re-write the saved record at offset 0. A skipped
         // write after a landed erase leaves the sector blank, so discovery finds
         // no record and the device has to be re-paired.
-        let _ = flash_erase_sector(flash_adr_pairing);
+        let _ = erase_sector(flash_adr_pairing);
         let _ = flash_write_page(
             flash_adr_pairing,
             CONFIG_SIZE as u32,

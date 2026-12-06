@@ -107,6 +107,16 @@ pub fn boot(spawn_main: fn(&Spawner)) -> ! {
 ///
 /// Runs before any task exists, so the reset line is the first thing the host
 /// sees and the identity is in force before the radio starts.
+///
+/// # Contract
+///
+/// - **Owner**: platform; the product's main task calls it once, first.
+/// - **Context**: the main task, before `start`; global interrupts are still disabled.
+/// - **Blocking**: no await; peripheral init and the boot-record flash read busy-wait briefly.
+/// - **Allocation**: no heap; `identity` and `mesh` are copied into platform statics.
+/// - **Errors**: none returned; an unreadable panic record is logged as `<unreadable>`.
+/// - **Mutates**: clock, DMA, GPIO, IRQ mask, TMR0, USB DP pull-up, the UART transport and the
+///   identity/credential buffers — all platform-owned.
 pub fn platform_init(identity: FirmwareIdentity, mesh: MeshDefaults) {
     clock_init();
     dma_init();
@@ -186,7 +196,14 @@ fn log_boot_reset_reason(reason: BootResetReason) {
     }
 }
 
-/// The ordered radio and mesh boot steps (1-11) every product must run.
+/// The ordered radio and mesh boot steps every product must run.
+///
+/// Thirteen steps, in this order: `rf_drv_init`, `check_ota_area_startup`,
+/// `pairing_enable`, `power_level`, `mesh_pair_init`, `retrieve_dev_grp_address`,
+/// `init_table`, `publish_device_ident`, `rf_link_slave_init`,
+/// `factory_reset_boot_sequence`, `advertising_publish`, `update_local_status`
+/// and `set_security_enabled`; then the `CRUMB_INIT_DONE` breadcrumb is recorded
+/// (`record_init_done`, the fourteenth name in the host step log).
 ///
 /// Product-neutral by construction: everything here is platform code over the
 /// platform's own constants, and the product's identity was installed by
@@ -275,6 +292,25 @@ pub(crate) fn reset_step_log() {
 /// skip one (in particular the boot sequence and the security switch). `power`
 /// is the product's only radio choice; `status` is the two status bytes the
 /// product reports to the mesh.
+///
+/// It runs three phases in order: the thirteen ordered radio and mesh boot
+/// steps of `start_platform` (plus the init-done breadcrumb), then
+/// [`spawn_platform_tasks`] (`mesh_tx`, `mesh_rx`, `uart_rx`, `uart_tx`, then
+/// the one-shot panic report), then [`enable_and_report`] (enable interrupts,
+/// record the main-loop breadcrumb, send the power-on report to the mesh).
+///
+/// # Contract
+///
+/// - **Owner**: platform; the product's main task calls it once, after `platform_init` and its
+///   own hardware init and state restore.
+/// - **Context**: the main task; interrupts are globally enabled by its last step.
+/// - **Blocking**: no await; flash and radio init busy-wait, and a factory-reset boot erases,
+///   indicates and reboots inside it (never returns).
+/// - **Allocation**: no heap; spawns the four platform task wrappers and the panic report into
+///   their static Embassy pools; `status` is copied.
+/// - **Errors**: none returned; a failed spawn is logged and the device reboots.
+/// - **Mutates**: radio, mesh, advertising, security and the node table (`status` becomes the
+///   self record); the product must not repeat any of these steps.
 pub fn start<P: Product + PlatformTaskSet>(
     spawner: &Spawner,
     power: RfPower,
@@ -299,6 +335,17 @@ pub fn enable_and_report() {
 /// slot is already taken — a wiring bug in the composition root, not a runtime
 /// condition. Name the failed spawn on the log channel and reboot, rather than
 /// unwrapping into the panic handler.
+///
+/// # Contract
+///
+/// - **Owner**: platform; `entry!`, the platform runtime and a product's main task use it for
+///   boot-time spawns.
+/// - **Context**: the main task or the executor's start-up closure, during boot.
+/// - **Blocking**: never; the spawn only queues the task.
+/// - **Allocation**: no heap; the task lives in its wrapper's static Embassy pool.
+/// - **Errors**: an `Err` token (pool slot already taken: a wiring bug) logs
+///   `[BOOT] spawn failed: <name>; rebooting` and reboots; it does not return then.
+/// - **Mutates**: the executor's run queue.
 pub fn spawn_boot_task<S>(spawner: &Spawner, name: &str, task: Result<SpawnToken<S>, SpawnError>) {
     match task {
         Ok(token) => spawner.spawn(token),
@@ -432,6 +479,17 @@ fn enforce_login_window<P: Product>() {
 /// * the factory-reset sequence validates 3 s minimum power-on times.
 ///
 /// The product keeps the loop cadence and its own work.
+///
+/// # Contract
+///
+/// - **Owner**: platform; the product's main loop calls it.
+/// - **Context**: the product's main task only, at least every 10 ms.
+/// - **Blocking**: never awaits; a due credential switch or factory-reset step busy-waits on
+///   flash.
+/// - **Allocation**: none.
+/// - **Errors**: none returned; drop counters and UART errors are logged and cleared here.
+/// - **Mutates**: `HEARTBEAT`, the watchdog, UART error state, re-pair and factory-reset state,
+///   and the BLE link (an unauthenticated link past 60 s is terminated).
 pub fn main_loop_iteration<P: Product>() {
     let next = HEARTBEAT.load(Ordering::Relaxed).wrapping_add(1);
     HEARTBEAT.store(next, Ordering::Relaxed);
@@ -460,6 +518,27 @@ pub fn main_loop_iteration<P: Product>() {
 
     // Drop a BLE link that has not logged in inside the auth window.
     enforce_login_window::<P>();
+}
+
+/// Whether a BLE receive window is open, or opens within the next millisecond.
+///
+/// While the window is open the radio acknowledges the central's packets in
+/// hardware and its receive ring is one packet deep until the RF RX interrupt
+/// runs: interrupts masked for more than about 300 µs then cost the central
+/// packets it saw acknowledged. A product starts work that masks them for
+/// longer (a long critical section, a long [`Product::on_irq`]) only while this
+/// is `false`; the lamp's TMR1 handler skips a step, its command task waits.
+///
+/// # Contract
+///
+/// - **Owner**: platform; reads the radio's link state.
+/// - **Context**: any, task or interrupt.
+/// - **Blocking**: never.
+/// - **Allocation**: none.
+/// - **Errors**: none.
+/// - **Mutates**: nothing.
+pub fn ble_receive_window_open() -> bool {
+    tlsr8266_radio::receive_window_open()
 }
 
 /// Service one `TMR0` interrupt: acknowledge the tick, deliver the expired

@@ -476,10 +476,23 @@ pub fn finish_and_reboot<P: Product>(state: OtaState) {
     mcu_sw_reboot();
 }
 
-/// A lost link during a GATT transfer fails the transfer.
+/// A lost link during a GATT transfer fails the transfer; a lost link after
+/// the transfer finished leaves its result as it is.
+///
+/// Once the last frame has been stored and verified the transfer is finished
+/// (`Ok`), and only the terminate handshake is left: the device asks for it two
+/// seconds after the finish unless the central reads the OTA attribute first,
+/// and it needs six more connection slots. A central that disconnects in that
+/// time must not turn a complete image into a failed transfer. (It did: the
+/// upload tool reported success and the device erased the image, in a few
+/// uploads out of a hundred.)
 pub fn on_link_disconnected<P: Product>() {
     if IN_PROGRESS.get() {
-        finish_and_reboot::<P>(OtaState::Error);
+        let state = match finish_status() {
+            OtaState::Continue => OtaState::Error,
+            finished => finished,
+        };
+        finish_and_reboot::<P>(state);
     }
 }
 
@@ -1009,6 +1022,61 @@ mod tests {
             crate::test_product::take_reboots().as_slice(),
             &[RebootIndication::OtaFailure],
             "a lost link fails the product indication"
+        );
+
+        reset();
+    }
+
+    /// Regression (issue 126): the upload tool disconnects as soon as its last
+    /// read is answered, which can be before the terminate handshake has run.
+    /// The image is complete and verified by then, so the link loss must apply
+    /// it. It used to be reported as a failure and erased.
+    #[test]
+    fn link_disconnect_after_an_ok_finish_applies_the_image() {
+        reset();
+        let _ = crate::test_product::take_reboots();
+        seed_valid_staged_header();
+        set_in_progress_for_test(true);
+        set_finished_flag_for_test(OtaState::Ok);
+        let mut before = [0u8; 4];
+        FakeFlash::read_slice(STAGING, &mut before);
+
+        on_link_disconnected::<TestProduct>();
+
+        assert_eq!(
+            ready_flag(),
+            READY_FLAG,
+            "the finished image is armed for the boot copy"
+        );
+        let mut staged = [0u8; 4];
+        FakeFlash::read_slice(STAGING, &mut staged);
+        assert_eq!(staged, before, "and the staged image is kept");
+        assert_eq!(
+            crate::test_product::take_reboots().as_slice(),
+            &[RebootIndication::OtaSuccess],
+            "the product indicates success"
+        );
+
+        reset();
+    }
+
+    /// A transfer that already failed stays failed when the link goes.
+    #[test]
+    fn link_disconnect_after_an_error_finish_discards_the_image() {
+        reset();
+        let _ = crate::test_product::take_reboots();
+        set_in_progress_for_test(true);
+        set_finished_flag_for_test(OtaState::Error);
+        FakeFlash::write_slice(STAGING, &[0x33]);
+
+        on_link_disconnected::<TestProduct>();
+
+        let mut staged = [0u8; 1];
+        FakeFlash::read_slice(STAGING, &mut staged);
+        assert_eq!(staged, [0xff]);
+        assert_eq!(
+            crate::test_product::take_reboots().as_slice(),
+            &[RebootIndication::OtaFailure]
         );
 
         reset();

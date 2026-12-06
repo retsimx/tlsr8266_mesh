@@ -6,7 +6,9 @@
 
 use mesh_protocol::mesh_types::OtaState;
 use mesh_protocol::platform::START_UP_FLAG;
-use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_read_page, flash_write_page};
+use tlsr8266_hal::drivers::flash::{flash_read_page, flash_write_page};
+
+use crate::flash::erase_sector;
 
 use super::engine;
 use crate::config::{RegionKind, FLASH_MAP, SECTOR_SIZE};
@@ -109,7 +111,7 @@ pub fn erase_staging_area() {
     let config = OtaFlashConfig::compatibility();
     let sectors = config.sector_count();
     for i in 0..sectors {
-        let _ = flash_erase_sector(config.staging_addr + (sectors - 1 - i) * config.sector_size);
+        let _ = erase_sector(config.staging_addr + (sectors - 1 - i) * config.sector_size);
     }
 }
 
@@ -170,7 +172,7 @@ fn erase_dirty_sectors(
         if let Ok(true) = is_blank(addr) {
             continue;
         }
-        if flash_erase_sector(addr).is_ok() {
+        if erase_sector(addr).is_ok() {
             erased += 1;
         }
     }
@@ -272,7 +274,7 @@ pub fn arm_ready_flag() {
     //
     // A failed erase leaves the sentinel byte un-erased, so the flag write below
     // keeps the old value and the staged image is not armed this time.
-    let _ = flash_erase_sector(config.ready_flag_addr);
+    let _ = erase_sector(config.ready_flag_addr);
     let flag: u32 = config.ready_flag_value as u32;
     // A failed flag write leaves the sentinel unarmed rather than claiming a
     // copy that never starts; the transfer is retried by the peer.

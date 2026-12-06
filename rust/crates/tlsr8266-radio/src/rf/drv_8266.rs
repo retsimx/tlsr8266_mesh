@@ -15,7 +15,7 @@
 
 use core::mem::size_of;
 use core::ptr::addr_of;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, AtomicUsize};
 
 // Channel spacing is a real-time requirement: only the target waits between hops.
 #[cfg(target_os = "none")]
@@ -182,6 +182,18 @@ pub(crate) static PKT_ERR_RSP: Packet = Packet {
 /// Write pointer for the light receive buffer circular queue.
 /// Points to the next available slot for storing incoming light control packets.
 pub(crate) static LIGHT_RX_BUFFER_WRITE_POINTER: AtomicUsize = AtomicUsize::new(0);
+
+/// Ring slots that hold an L2CAP PDU of the current connection event which the
+/// radio has acknowledged and the ATT server has not seen yet (bit `i` = slot
+/// `i`).
+///
+/// The RF RX interrupt only takes a packet in and sets its bit; the held PDUs
+/// are dispatched, oldest first, once the connected-state handler has closed
+/// the receive window. See `irq::packet_handling`.
+pub(crate) static RX_PENDING_ATT: AtomicU8 = AtomicU8::new(0);
+
+// One bit per ring slot.
+const _: () = assert!(LIGHT_RX_BUFF_COUNT <= 8);
 
 /// RF transmit power base setting controlling signal strength.
 /// Hardware register value determining the baseline transmission power level.
@@ -357,6 +369,50 @@ pub fn rf_set_rxmode() {
     write_reg_rf_txrx_state(RF_TRX_OFF | BIT!(5)); // RX enable
 }
 
+/// How long the mesh transmitter sleeps before it looks again while a BLE
+/// receive window is open.
+///
+/// One sleep outlasts an ordinary window. It is deliberately not a short poll:
+/// every timer expiry is a TMR0 interrupt of 160 to 270 µs, and a poll would
+/// put one into the very window it is waiting for.
+#[cfg(target_os = "none")]
+const MESH_TX_WINDOW_SLEEP_MS: u64 = 5;
+
+/// Start one mesh transmission on `channel`, unless a BLE receive window is
+/// open.
+///
+/// Returns `false`, having touched nothing, while a receive window is open or
+/// about to open ([`crate::facade::receive_window_open`]). BLE has priority
+/// over mesh transmit (issue 126). In a connection event the radio belongs to
+/// the link: it receives and acknowledges the central's packets in hardware,
+/// and the PDUs it has taken in are held in the receive ring until the window
+/// closes. A mesh transmission started there would end the event in the
+/// middle, and leave the radio listening on a mesh channel while the link
+/// layer still treats what arrives as connection data.
+///
+/// The check and the radio sequence share one critical section, so the window
+/// cannot open between them. A transmission that starts just before a window
+/// is over before it opens: the window counts as open one millisecond early.
+fn start_mesh_tx(pkt: &Packet, access_code: u32, channel: u8) -> bool {
+    critical_section::with(|_| {
+        if crate::facade::receive_window_open() {
+            return false;
+        }
+
+        // Configure the BLE mode
+        rf_set_tx_rx_off();
+        rf_set_ble_access_code(access_code);
+        rf_set_ble_crc_adv();
+
+        rf_set_ble_channel(channel);
+        rf_start_srx2tx(
+            addr_of!(*pkt) as u32,
+            clock_time() + CLOCK_SYS_CLOCK_1US * 30,
+        );
+        true
+    })
+}
+
 /// Transmit one mesh packet on every listen channel.
 ///
 /// This is the whole transmit policy the radio owns: a random start channel,
@@ -364,6 +420,13 @@ pub fn rf_set_rxmode() {
 /// a return to receive mode afterwards. *When* a packet is sent, and how often,
 /// is platform policy; the platform supplies the pairing access code and the
 /// packet bytes.
+///
+/// A BLE connection event comes first: while its receive window is open the
+/// transmitter waits, before each channel (see `start_mesh_tx`). A mesh
+/// frame is late by up to one sleep of 5 ms per window it meets. That is small
+/// against the mesh retransmit spacing at ordinary connection intervals; at
+/// the shortest intervals, where a window is open about half the time, mesh
+/// frames go out correspondingly later.
 ///
 /// The 600 µs inter-channel spacing is a real-time RF requirement, so only the
 /// target waits: a host build has no timer driver and only exercises the
@@ -374,26 +437,29 @@ pub async fn transmit_mesh_packet(pkt: &mut Packet, access_code: u32) {
 
     // Send the packet on each channel
     for channel_index in start_chan_idx..start_chan_idx + SYS_CHN_LISTEN.len() {
-        // This block needs to operate in a critical section
-        critical_section::with(|_| {
-            // Configure the BLE mode
-            rf_set_tx_rx_off();
-            rf_set_ble_access_code(access_code);
-            rf_set_ble_crc_adv();
+        let channel = SYS_CHN_LISTEN[channel_index % SYS_CHN_LISTEN.len()];
 
-            rf_set_ble_channel(SYS_CHN_LISTEN[channel_index % SYS_CHN_LISTEN.len()]);
-            rf_start_srx2tx(
-                addr_of!(*pkt) as u32,
-                clock_time() + CLOCK_SYS_CLOCK_1US * 30,
-            );
-        });
+        #[cfg(target_os = "none")]
+        while !start_mesh_tx(pkt, access_code, channel) {
+            Timer::after(Duration::from_millis(MESH_TX_WINDOW_SLEEP_MS)).await;
+        }
+
+        // A host build cannot wait: a refused start skips the channel.
+        #[cfg(not(target_os = "none"))]
+        let _ = start_mesh_tx(pkt, access_code, channel);
 
         // Let the transmission on this channel finish before hopping.
         #[cfg(target_os = "none")]
         Timer::after(Duration::from_micros(600)).await;
     }
 
-    rf_set_rxmode();
+    // Back to mesh listening, unless a connection event has the radio or is
+    // about to take it: its close returns the radio to mesh listening itself.
+    critical_section::with(|_| {
+        if !crate::facade::receive_window_open() {
+            rf_set_rxmode();
+        }
+    });
 }
 
 /**
@@ -2046,5 +2112,82 @@ mod tests {
         }
 
         drop(pkt);
+    }
+
+    /// Datasheet offsets of the registers a mesh transmission drives.
+    const REG_RF_MODE_CONTROL: u32 = 0xf00;
+    const REG_RF_TXRX_STATE: u32 = 0xf02;
+
+    /// Poll a future that has no await point on the host to completion.
+    fn run_to_completion<F: core::future::Future>(future: F) -> F::Output {
+        let mut future = core::pin::pin!(future);
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            core::task::Poll::Ready(output) => output,
+            core::task::Poll::Pending => panic!("a host build has no timer to wait on"),
+        }
+    }
+
+    /// Regression (issue 126): a mesh frame that fell due inside a BLE
+    /// connection event reprogrammed the radio in the middle of the event: the
+    /// event ended there and the radio listened on a mesh channel with the
+    /// link still in its receive window. BLE has priority: while the receive
+    /// window is open the transmitter must not touch the radio at all.
+    #[test]
+    fn mesh_tx_does_not_touch_the_radio_while_a_receive_window_is_open() {
+        reset_host_fakes();
+        BLE_PERIPHERAL_LINK_STATE.set(crate::types::BlePeripheralLinkState::Receiving);
+        let mut pkt = PKT_EMPTY;
+
+        assert!(
+            !start_mesh_tx(&pkt, 0x1234_5678, 37),
+            "the transmission is refused, to be tried again"
+        );
+        assert!(
+            FakeMmio::writes().is_empty(),
+            "no radio register is written"
+        );
+
+        // The whole burst, as the mesh task runs it: nothing is written either,
+        // including the return to mesh listening at its end.
+        run_to_completion(transmit_mesh_packet(&mut pkt, 0x1234_5678));
+        assert!(FakeMmio::writes().is_empty());
+
+        BLE_PERIPHERAL_LINK_STATE.set(crate::types::BlePeripheralLinkState::Disconnected);
+    }
+
+    /// Outside a receive window the burst runs as before: one scheduled
+    /// RX-to-TX start per listen channel, then back to mesh listening.
+    #[test]
+    fn mesh_tx_runs_on_every_listen_channel_outside_a_receive_window() {
+        for state in [
+            crate::types::BlePeripheralLinkState::Disconnected,
+            crate::types::BlePeripheralLinkState::Advertising,
+            crate::types::BlePeripheralLinkState::Connected,
+        ] {
+            reset_host_fakes();
+            crate::facade::set_receive_window_open(false);
+            BLE_PERIPHERAL_LINK_STATE.set(state);
+            let mut pkt = PKT_EMPTY;
+
+            run_to_completion(transmit_mesh_packet(&mut pkt, 0x1234_5678));
+
+            let starts = register_writes(REG_RF_MODE_CONTROL)
+                .iter()
+                .filter(|&&value| value == 0x85)
+                .count();
+            assert_eq!(
+                starts,
+                SYS_CHN_LISTEN.len(),
+                "{state:?}: one transmission per listen channel"
+            );
+            assert_eq!(
+                register_writes(REG_RF_TXRX_STATE).last().copied(),
+                Some((RF_TRX_OFF | BIT!(5)) as u32),
+                "{state:?}: the radio ends in receive mode"
+            );
+        }
+
+        BLE_PERIPHERAL_LINK_STATE.set(crate::types::BlePeripheralLinkState::Disconnected);
     }
 }

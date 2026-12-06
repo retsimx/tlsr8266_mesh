@@ -44,7 +44,9 @@
 use heapless::Vec;
 use mesh_protocol::packet_types::PacketAttValue;
 use tlsr8266_hal::common::sync::CriticalSectionMutex;
-use tlsr8266_hal::drivers::flash::{flash_erase_sector, flash_write_page};
+use tlsr8266_hal::drivers::flash::flash_write_page;
+
+use crate::flash::erase_sector;
 use tlsr8266_hal::pm::mcu_sw_reboot;
 use tlsr8266_radio::radio_config;
 
@@ -174,7 +176,7 @@ pub fn execute<P: Product>(command: AdminCommand) {
             // The reboot below happens either way, so a failed program is not
             // observable in this path; the MAC is regenerated on the next boot
             // when flash still reads erased.
-            let _ = flash_erase_sector(mac_sector);
+            let _ = erase_sector(mac_sector);
             let _ = flash_write_page(mac_sector, mac.len() as u32, mac.as_ptr());
             // Publish the new identity to the platform tables before the reset,
             // so the next boot-time load and host tests observe the same MAC.

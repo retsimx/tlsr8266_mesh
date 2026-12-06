@@ -546,6 +546,7 @@ mod tests {
         // TMR1 pending and unmasked: one transition step, one duty write.
         reset_test_globals();
         reset_fakes();
+        tlsr8266_radio::set_receive_window_open(false);
         crate::light::reset_for_test();
         FakeMmio::set_reg32(REG_IRQ_SRC, FLD_IRQ::TMR1_EN.bits());
         FakeMmio::set_reg32(REG_IRQ_MASK, FLD_IRQ::TMR1_EN.bits());
@@ -576,6 +577,39 @@ mod tests {
             pwm_duty_writes(),
             0,
             "a source set without TMR1 must not step the light engine"
+        );
+    }
+
+    /// Regression (issue 126): a transition step takes up to 0.6 ms in the
+    /// interrupt handler, and TMR1 keeps firing for the whole fade. While a BLE
+    /// receive window is open that delayed the RF RX interrupt past the point
+    /// where the radio overwrites a packet it has acknowledged, so the lamp
+    /// must skip the step and step the fade at the next TMR1 tick after the
+    /// window has closed.
+    #[test]
+    fn test_on_irq_skips_the_step_while_a_ble_receive_window_is_open() {
+        reset_test_globals();
+        reset_fakes();
+        crate::light::reset_for_test();
+        FakeMmio::set_reg32(REG_IRQ_SRC, FLD_IRQ::TMR1_EN.bits());
+        FakeMmio::set_reg32(REG_IRQ_MASK, FLD_IRQ::TMR1_EN.bits());
+        let sources = read_irq_sources().product();
+        FakeMmio::clear_writes();
+
+        tlsr8266_radio::set_receive_window_open(true);
+        LightProduct::on_irq(sources);
+        assert_eq!(
+            pwm_duty_writes(),
+            0,
+            "no transition step while the receive window is open"
+        );
+
+        tlsr8266_radio::set_receive_window_open(false);
+        LightProduct::on_irq(sources);
+        assert_eq!(
+            pwm_duty_writes(),
+            1,
+            "the next TMR1 interrupt after the window steps the fade"
         );
     }
 

@@ -21,10 +21,11 @@ use crate::ble::connection::{
     SLAVE_WINDOW_SIZE,
 };
 use crate::coex::{FrameAuth, FrameIngressTag, RadioCoexistence, RadioFrame};
-use crate::mesh_ll::packet_processing::rf_link_slave_data;
+use crate::mesh_ll::packet_processing::{dispatch_att, rf_link_slave_data};
 use crate::rf::drv_8266::*;
 use crate::rf::drv_8266::{
     BLE_SCAN_RESPONSE_INTERVAL_US, LIGHT_RX_BUFF, LIGHT_RX_BUFFER_WRITE_POINTER, PKT_EMPTY,
+    RX_PENDING_ATT,
 };
 use crate::types::{LightRxBuff, LIGHT_RX_BUFF_COUNT};
 use mesh_protocol::packet_types::{AdvRspPrivate, Packet, PacketScanRsp, ScanRspData};
@@ -94,29 +95,58 @@ pub fn handle_rf_transmission_complete() {
 /// - Marked `#[inline(always)]` for maximum performance
 /// - Minimal processing in fast path
 /// - Delegates complex processing to separate function
+///
+/// ## Acknowledged packets must not be lost
+///
+/// In a connection event the radio acknowledges every good packet in hardware,
+/// on its own, 150 µs after the packet ends. DMA2 has one address register, so
+/// the radio writes every packet to the slot this handler last pointed it at:
+/// the ring is exactly one packet ahead of the handler. If this handler has not
+/// been entered again by the time the packet after next starts (about 370 µs
+/// after a packet ends when a central sends back-to-back), that packet
+/// overwrites one the central already saw acknowledged, and the central never
+/// retransmits it.
+///
+/// So this handler must stay short while a receive window is open. It takes the
+/// packet in, does the link layer's own bounded work, and leaves an L2CAP PDU
+/// in its ring slot with its `RX_PENDING_ATT` bit set. The ATT server runs
+/// from `dispatch_pending_att`, after the connected-state handler has
+/// stopped the transceiver (`collect_connection_event`).
 #[inline(always)]
 pub fn handle_rf_packet_reception<C: RadioCoexistence>() {
     // Static variable to track last received packet time (duplicate detection)
     static T_RX_LAST: AtomicU32 = AtomicU32::new(0);
 
-    // Get current receive buffer index and advance write pointer
     let rx_index = LIGHT_RX_BUFFER_WRITE_POINTER.get();
-    LIGHT_RX_BUFFER_WRITE_POINTER.set((rx_index + 1) % LIGHT_RX_BUFF_COUNT);
 
-    // Check RF receive status - 0x0b indicates reception error
+    // 0x0b is the receiver's ADJUST state: it is already taking in the next
+    // packet, so this handler was entered too late and the slot is being
+    // overwritten. Nothing can be read from it now. DMA2 still points at this
+    // slot, so the write pointer stays where it is: the packet now arriving is
+    // read from the same slot by the interrupt it raises.
     if read_reg_rf_rx_status() == 0x0b {
-        // Clear RF interrupt and return on error
+        // Clear RF interrupt and return
         write_reg_rf_irq_status(1);
         return;
     }
 
+    // Advance the write pointer and point DMA2 at the next slot.
+    let next_index = (rx_index + 1) % LIGHT_RX_BUFF_COUNT;
+    LIGHT_RX_BUFFER_WRITE_POINTER.set(next_index);
+
     let mut light_rx_buff = LIGHT_RX_BUFF.lock();
 
     // Configure DMA for next reception using the new write pointer
-    write_reg_dma2_addr(addr_of!(light_rx_buff[LIGHT_RX_BUFFER_WRITE_POINTER.get()]) as u16);
+    write_reg_dma2_addr(addr_of!(light_rx_buff[next_index]) as u16);
 
     // Clear RF interrupt status to acknowledge reception
     write_reg_rf_irq_status(1);
+
+    // With PDUs held, the ring can fill up. (Out of line: this handler is
+    // RAM code, and RAM is scarce.)
+    if RX_PENDING_ATT.get() != 0 {
+        close_window_if_ring_full(next_index);
+    }
 
     // Extract timing and length information from received packet
     let rx_time = light_rx_buff[rx_index].rx_time;
@@ -151,6 +181,29 @@ pub fn handle_rf_packet_reception<C: RadioCoexistence>() {
     process_received_packet_slow_path::<C>(rx_index, dma_len, &mut light_rx_buff);
 }
 
+/// The packet the radio wrote into one ring slot.
+fn slot_packet(entry: &LightRxBuff) -> &Packet {
+    // SAFETY: (4) audited `Packet`-union view. `entry.rx_time` is the start of the
+    // DMA payload the radio filled with a full `Packet`; the view is packed and
+    // all-integer, so every bit pattern is valid, it lies inside the 64-byte slot,
+    // and it borrows the slot for as long as the returned reference lives.
+    unsafe { &*(addr_of!(entry.rx_time) as *const Packet) }
+}
+
+/// Stop the transceiver when the ring cannot take another packet.
+///
+/// `armed` is the slot DMA2 was just pointed at; it is free. If the slot after
+/// it still holds an undispatched PDU, the next packet is the last one the ring
+/// can take, so the transceiver is stopped: nothing more is acknowledged in
+/// this connection event and the central retransmits from the next one.
+#[inline(never)]
+fn close_window_if_ring_full(armed: usize) {
+    if RX_PENDING_ATT.get() & (1 << ((armed + 1) % LIGHT_RX_BUFF_COUNT)) != 0 {
+        write_reg_dma3_mode(0);
+        rf_stop_trx();
+    }
+}
+
 /// Complex packet processing function (marked inline(never) for code size optimization).
 ///
 /// This function handles the detailed processing of received packets including:
@@ -167,6 +220,12 @@ fn process_received_packet_slow_path<C: RadioCoexistence>(
 ) {
     let entry = &light_rx_buff[rx_index];
     let rx_time = entry.rx_time;
+
+    // The radio has just written this slot. Whatever it held before is gone,
+    // so it must not be dispatched as the earlier PDU. (Unreachable while the
+    // ring-full stop works; it keeps the mask true to the ring if something
+    // else took the radio and went on receiving.)
+    RX_PENDING_ATT.set(RX_PENDING_ATT.get() & !(1 << rx_index));
 
     // Comprehensive packet validation with multiple integrity checks:
     // 1. dma_len > 0xe (14): Minimum packet size for valid BLE/mesh packets
@@ -186,11 +245,7 @@ fn process_received_packet_slow_path<C: RadioCoexistence>(
         && unsafe { *addr_of!(*entry).cast::<u8>().add(dma_len as usize + 3) } & 0x51 == 0x40
     {
         // Cast receive buffer to packet structure for processing
-        // SAFETY: (4) audited `Packet`-union view. `entry.rx_time` is the start of the
-        // DMA payload the radio filled with a full `Packet` (validated above); the view
-        // is packed and all-integer, so every bit pattern is valid, and it borrows the
-        // caller's `light_rx_buff` slot for as long as `packet` lives.
-        let packet = unsafe { &*(addr_of!(entry.rx_time) as *const Packet) };
+        let packet = slot_packet(entry);
 
         // Extract command type from packet header (lower 4 bits of first sequence byte)
         // Command types: 3 = scan request, 5 = connection request, others = data/control
@@ -225,7 +280,13 @@ fn process_received_packet_slow_path<C: RadioCoexistence>(
         }
 
         // Process BLE connection data packets
-        handle_ble_connection_data::<C>(entry, packet, rx_time);
+        if handle_ble_connection_data::<C>(entry, packet, rx_time) {
+            // An L2CAP PDU: hold it in its ring slot for the ATT server.
+            // `handle_rf_irq` dispatches it as soon as no receive window is
+            // open: right after this handler outside a connection event, and
+            // after the window has been closed inside one.
+            RX_PENDING_ATT.set(RX_PENDING_ATT.get() | (1 << rx_index));
+        }
         return;
     }
 
@@ -352,11 +413,16 @@ fn handle_mesh_packet<C: RadioCoexistence>(packet: &Packet, _rx_time: u32) {
 ///
 /// This function processes data packets received during an active BLE connection,
 /// including timing adjustment and connection state management.
+///
+/// Returns `true` when the packet is a new L2CAP PDU that is still owed to the
+/// ATT server (see [`rf_link_slave_data`]).
 fn handle_ble_connection_data<C: RadioCoexistence>(
     entry: &LightRxBuff,
     packet: &Packet,
     rx_time: u32,
-) {
+) -> bool {
+    let mut owes_att = false;
+
     // Extract master sequence number from packet header for connection tracking
     let master_sn = ((entry.sno[2] as u16) * 0x100) | ((entry.sno[0] >> 3) & 1) as u16;
 
@@ -380,7 +446,7 @@ fn handle_ble_connection_data<C: RadioCoexistence>(
 
         // Process the connection data packet (may contain connection parameters,
         // L2CAP data, or other BLE protocol information)
-        rf_link_slave_data::<C>(packet, rx_time);
+        owes_att = rf_link_slave_data::<C>(packet, rx_time);
     }
 
     // Handle connection window size management for timing synchronization
@@ -392,7 +458,7 @@ fn handle_ble_connection_data<C: RadioCoexistence>(
             if 0x40000001
                 > BLE_PERIPHERAL_TIMING_UPDATE_TIMESTAMP2_OK_TIME.get() - read_reg_system_tick()
             {
-                return;
+                return owes_att;
             }
 
             // Clear the timing update flag as the window has completed
@@ -408,6 +474,75 @@ fn handle_ble_connection_data<C: RadioCoexistence>(
         // This maintains precise timing for the next connection event
         SLAVE_NEXT_CONNECT_TICK
             .set(rx_time + SLAVE_LINK_INTERVAL.get() - CLOCK_SYS_CLOCK_1US * 1250);
+    }
+
+    owes_att
+}
+
+/// Take in every packet the radio acknowledged in this connection event and
+/// stop the transceiver.
+///
+/// Called first by the connected-state handler, while the link state is still
+/// `Receiving`. A packet can complete after this interrupt read the RF status
+/// and before the transceiver is stopped; the radio has acknowledged it, so it
+/// is taken in here as a connection packet. Left pending, it would be handled
+/// after the link state changed and be mistaken for a mesh frame.
+///
+/// The first pass is an ordinary late entry of the RX handler, with the radio
+/// still running and the same `0x0b` check. The second pass can only see a
+/// packet that completed between the first pass and the stop, so it is whole
+/// and nothing follows it.
+#[inline(never)]
+pub(crate) fn collect_connection_event<C: RadioCoexistence>() {
+    if read_reg_rf_irq_status() & FLD_RF_IRQ_MASK::IRQ_RX.bits() != 0 {
+        take_in_reception::<C>();
+    }
+
+    // Clear DMA3 (RF TX) mode byte before stopping TRX
+    write_reg_dma3_mode(0);
+    rf_stop_trx();
+
+    if read_reg_rf_irq_status() & FLD_RF_IRQ_MASK::IRQ_RX.bits() != 0 {
+        take_in_reception::<C>();
+    }
+}
+
+/// One out-of-line copy of the RX handler for [`collect_connection_event`].
+#[inline(never)]
+fn take_in_reception<C: RadioCoexistence>() {
+    handle_rf_packet_reception::<C>();
+}
+
+/// Dispatch the L2CAP PDUs held in the ring to the ATT server, oldest first.
+///
+/// Called from [`super::handle_rf_irq`] on every interrupt that finds PDUs
+/// held; it does nothing while the receive window is open. Once the
+/// connected-state handler has closed the window ([`collect_connection_event`])
+/// the transceiver is stopped, so nothing is acknowledged while the ATT server
+/// runs, however long it takes.
+#[inline(never)]
+pub(crate) fn dispatch_pending_att<C: RadioCoexistence>() {
+    let pending = RX_PENDING_ATT.get();
+    // Never with the receive window open: the radio is still acknowledging.
+    if pending == 0
+        || BLE_PERIPHERAL_LINK_STATE.get() == crate::types::BlePeripheralLinkState::Receiving
+    {
+        return;
+    }
+    RX_PENDING_ATT.set(0);
+
+    // The ring is filled in index order and fewer than one lap is ever held,
+    // so walking it from the write pointer visits the held slots oldest first.
+    let first = LIGHT_RX_BUFFER_WRITE_POINTER.get();
+    let light_rx_buff = LIGHT_RX_BUFF.lock();
+    for offset in 0..LIGHT_RX_BUFF_COUNT {
+        let index = (first + offset) % LIGHT_RX_BUFF_COUNT;
+        if pending & (1 << index) != 0 {
+            // The RX handler validated this slot when it set its bit. DMA2 does
+            // not point at a held slot and the transceiver is stopped, so the
+            // slot has not changed since.
+            dispatch_att::<C>(slot_packet(&light_rx_buff[index]));
+        }
     }
 }
 
@@ -460,6 +595,7 @@ mod tests {
         tlsr8266_hal::mcu::crypto::fake_crypto::reset();
 
         LIGHT_RX_BUFFER_WRITE_POINTER.set(0);
+        RX_PENDING_ATT.set(0);
         BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Disconnected);
         BLE_PERIPHERAL_CONNECTION_ACTIVE.set(false);
         crate::ble::connection::rf_link_slave_pairing_enable(false);
@@ -626,39 +762,315 @@ mod tests {
     // Tests for handle_rf_packet_reception function - Error Handling
     // ================================================================================
 
-    /// Tests RF packet reception with RF error status.
+    /// Regression (issue 126): a late entry must keep the ring in step with
+    /// DMA2.
     ///
-    /// When RF receive status is 0x0b (error), the function should:
-    /// - Clear RF interrupt status (bit 1)
-    /// - Return early without processing packet
-    /// - Not advance write pointer or set up DMA
+    /// `reg_rf_rx_status == 0x0b` means the next packet is already being
+    /// written to the slot this entry was raised for. DMA2 is not re-pointed
+    /// on this path, so the write pointer must not move either: the old code
+    /// advanced it, and the packet then arriving was looked for in the next
+    /// slot and lost as well (and stale slots were handed on out of order).
     #[test]
-    fn test_handle_rf_packet_reception_rf_error() {
+    fn late_entry_keeps_the_write_pointer_in_step_with_dma2() {
         reset_global_state();
+        BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Receiving);
+        *LIGHT_RX_BUFF.lock() = [att_pdu_slot(1000, true, 0xA1); LIGHT_RX_BUFF_COUNT];
 
-        // RF error status in the receive status register
+        // The receiver is already taking in the next packet.
         FakeMmio::set_reg8(REG_RF_RX_STATUS, 0x0b);
+        LIGHT_RX_BUFFER_WRITE_POINTER.set(1);
 
-        // Setup initial state
-        let initial_write_ptr = 1;
-        LIGHT_RX_BUFFER_WRITE_POINTER.set(initial_write_ptr);
-
-        // Execute function
         handle_rf_packet_reception::<crate::coex::TestRadioCoexistence>();
 
-        // Verify error handling
         assert_eq!(
             FakeMmio::reg16(REG_RF_IRQ_STATUS),
             1,
-            "bit 1 of reg_rf_irq_status must be acknowledged"
+            "the RX interrupt must be acknowledged"
         );
-
-        // Verify write pointer was advanced (this happens before error check)
         assert_eq!(
             LIGHT_RX_BUFFER_WRITE_POINTER.get(),
-            (initial_write_ptr + 1) % LIGHT_RX_BUFF_COUNT,
-            "Write pointer should be advanced even on error"
+            1,
+            "the write pointer must stay on the slot DMA2 still points at"
         );
+        assert_eq!(dma2_addr_writes(), 0, "DMA2 must not be re-pointed");
+        assert_eq!(RX_PENDING_ATT.get(), 0, "nothing can be read from the slot");
+
+        // The packet that was arriving completes in the same slot: its
+        // interrupt reads it from there.
+        FakeMmio::set_reg8(REG_RF_RX_STATUS, 0x00);
+        handle_rf_packet_reception::<crate::coex::TestRadioCoexistence>();
+
+        assert_eq!(LIGHT_RX_BUFFER_WRITE_POINTER.get(), 2);
+        assert_eq!(
+            RX_PENDING_ATT.get(),
+            1 << 1,
+            "the packet that overwrote the slot is taken in from that slot"
+        );
+    }
+
+    // ================================================================================
+    // Regression tests (issue 126): acknowledged packets are never lost
+    // ================================================================================
+
+    /// A ring slot holding one valid connection-event L2CAP PDU: an ATT write
+    /// command whose first value byte is `marker`, with link-layer sequence
+    /// bit `sn`.
+    fn att_pdu_slot(rx_time: u32, sn: bool, marker: u8) -> LightRxBuff {
+        // L2CAP header (4) + ATT opcode (1) + handle (2) + 5 value bytes.
+        const RF_LEN: u8 = 12;
+        let mut bytes = [0u8; 64];
+        bytes[0] = RF_LEN + 0x11; // dma_len
+        bytes[8..12].copy_from_slice(&rx_time.to_le_bytes());
+        bytes[12] = 0x02 | if sn { 0x08 } else { 0 }; // LLID 2, SN
+        bytes[13] = RF_LEN;
+        bytes[14] = 8; // L2CAP length
+        bytes[16] = 4; // ATT channel
+        bytes[18] = 0x52; // ATT write command
+        bytes[19] = 0x15; // handle
+        bytes[21] = marker; // first value byte
+        bytes[(RF_LEN + 0x11) as usize + 3] = 0x40; // RF status: good packet
+                                                    // SAFETY: test-only construction of a plain-old-data ring slot: `LightRxBuff`
+                                                    // is `repr(C)`, 64 bytes of integers, valid for every bit pattern.
+        unsafe { core::mem::transmute::<[u8; 64], LightRxBuff>(bytes) }
+    }
+
+    /// Put `slot` where DMA2 points and raise the RX interrupt for it.
+    fn receive(slot: LightRxBuff) {
+        LIGHT_RX_BUFF.lock()[LIGHT_RX_BUFFER_WRITE_POINTER.get()] = slot;
+        handle_rf_packet_reception::<crate::coex::TestRadioCoexistence>();
+    }
+
+    /// Start of a connection event: the receive window is open.
+    fn open_receive_window() {
+        reset_global_state();
+        BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Receiving);
+        FakeMmio::set_reg8(REG_RF_RX_STATUS, 0x00);
+    }
+
+    /// What the connected-state handler does to the link state when the
+    /// receive window closes.
+    fn close_receive_window_for_test() {
+        BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Connected);
+    }
+
+    /// The root cause of the acknowledged-then-lost packets: the ATT server
+    /// (platform and product code of any length) ran inside the RF RX
+    /// interrupt while the radio went on acknowledging packets into a ring
+    /// that is only one packet ahead of the handler. The interrupt must only
+    /// take the PDU in and hold it.
+    #[test]
+    fn a_pdu_is_held_and_not_dispatched_while_the_receive_window_is_open() {
+        open_receive_window();
+        LIGHT_RX_BUFFER_WRITE_POINTER.set(3);
+
+        receive(att_pdu_slot(1000, true, 0xA1));
+
+        assert!(
+            crate::coex::TestRadioCoexistence::att_dispatches().is_empty(),
+            "the ATT server must not run with the receive window open"
+        );
+        assert_eq!(RX_PENDING_ATT.get(), 1 << 3, "the PDU is held in its slot");
+        assert_eq!(
+            LIGHT_CONN_SN_MASTER.get(),
+            0x0801,
+            "the link layer's own work is still done at once"
+        );
+        assert_eq!(
+            rf_mode_control_writes(0x80),
+            0,
+            "one held PDU must not close the window"
+        );
+    }
+
+    /// Every PDU acknowledged in a connection event reaches the ATT server,
+    /// exactly once and in arrival order, across the ring wrap.
+    #[test]
+    fn held_pdus_are_dispatched_once_in_arrival_order() {
+        open_receive_window();
+        LIGHT_RX_BUFFER_WRITE_POINTER.set(6);
+
+        // Four back-to-back writes: slots 6, 7, 0, 1.
+        for (i, marker) in [0xA1u8, 0xA2, 0xA3, 0xA4].into_iter().enumerate() {
+            receive(att_pdu_slot(1000 + i as u32 * 21_632, i % 2 == 0, marker));
+        }
+        assert_eq!(RX_PENDING_ATT.get(), 0b1100_0011);
+
+        // An interrupt while the window is still open dispatches nothing.
+        dispatch_pending_att::<crate::coex::TestRadioCoexistence>();
+        assert!(crate::coex::TestRadioCoexistence::att_dispatches().is_empty());
+        assert_eq!(RX_PENDING_ATT.get(), 0b1100_0011);
+
+        close_receive_window_for_test();
+        dispatch_pending_att::<crate::coex::TestRadioCoexistence>();
+
+        assert_eq!(
+            crate::coex::TestRadioCoexistence::att_dispatches(),
+            [0xA1, 0xA2, 0xA3, 0xA4],
+            "oldest first, each exactly once"
+        );
+        assert_eq!(RX_PENDING_ATT.get(), 0);
+
+        dispatch_pending_att::<crate::coex::TestRadioCoexistence>();
+        assert_eq!(
+            crate::coex::TestRadioCoexistence::att_dispatches().len(),
+            4,
+            "a dispatched PDU is never replayed"
+        );
+    }
+
+    /// A retransmission (same sequence bit) and an empty PDU take a ring slot
+    /// but are not held: only new L2CAP PDUs are owed to the ATT server.
+    #[test]
+    fn retransmissions_and_empty_pdus_are_not_held() {
+        open_receive_window();
+
+        receive(att_pdu_slot(1000, true, 0xA1));
+        // The central did not see the acknowledgement and sent it again.
+        receive(att_pdu_slot(50_000, true, 0xA1));
+        // An empty PDU (LLID 1, no payload).
+        let mut empty = att_pdu_slot(60_000, false, 0);
+        empty.dma_len = 0x11;
+        empty.sno = [0x01, 0x00, 0x00];
+        empty.unk3[2] = 0x40; // RF status byte of a zero-length packet
+        receive(empty);
+
+        assert_eq!(RX_PENDING_ATT.get(), 1 << 0, "only the first copy is held");
+        close_receive_window_for_test();
+        dispatch_pending_att::<crate::coex::TestRadioCoexistence>();
+        assert_eq!(crate::coex::TestRadioCoexistence::att_dispatches(), [0xA1]);
+    }
+
+    /// When every slot but the one DMA2 points at holds a PDU, the transceiver
+    /// is stopped: nothing more may be acknowledged that the ring cannot hold.
+    #[test]
+    fn a_full_ring_closes_the_receive_window() {
+        open_receive_window();
+
+        for i in 0..LIGHT_RX_BUFF_COUNT - 2 {
+            receive(att_pdu_slot(
+                1000 + i as u32 * 21_632,
+                i % 2 == 0,
+                0xB0 + i as u8,
+            ));
+            assert_eq!(
+                rf_mode_control_writes(0x80),
+                0,
+                "{} held PDUs still leave a free slot behind the armed one",
+                i + 1
+            );
+        }
+
+        // The seventh PDU: the armed slot is the last free one.
+        receive(att_pdu_slot(900_000, true, 0xB6));
+        assert_eq!(
+            rf_mode_control_writes(0x80),
+            1,
+            "the transceiver is stopped before a held PDU could be overwritten"
+        );
+
+        close_receive_window_for_test();
+        dispatch_pending_att::<crate::coex::TestRadioCoexistence>();
+        assert_eq!(
+            crate::coex::TestRadioCoexistence::att_dispatches(),
+            [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6],
+            "all seven are dispatched, in order"
+        );
+    }
+
+    /// A slot the radio writes again no longer holds the earlier PDU: the new
+    /// contents are judged on their own. Here an empty PDU lands in a held
+    /// slot, so nothing is left to dispatch from it.
+    #[test]
+    fn a_held_slot_that_is_written_again_is_no_longer_held() {
+        open_receive_window();
+        receive(att_pdu_slot(1000, true, 0xA1));
+        assert_eq!(RX_PENDING_ATT.get(), 1 << 0);
+
+        // The radio writes slot 0 again.
+        LIGHT_RX_BUFFER_WRITE_POINTER.set(0);
+        let mut empty = att_pdu_slot(60_000, false, 0);
+        empty.dma_len = 0x11;
+        empty.sno = [0x01, 0x00, 0x00];
+        empty.unk3[2] = 0x40; // RF status byte of a zero-length packet
+        receive(empty);
+
+        assert_eq!(RX_PENDING_ATT.get(), 0);
+        close_receive_window_for_test();
+        dispatch_pending_att::<crate::coex::TestRadioCoexistence>();
+        assert!(crate::coex::TestRadioCoexistence::att_dispatches().is_empty());
+    }
+
+    /// Outside a connection event nothing is being acknowledged, so a PDU that
+    /// reaches the connection-data path there is dispatched by the same
+    /// interrupt, right after the RX handler.
+    #[test]
+    fn a_pdu_outside_a_receive_window_is_dispatched_by_the_same_interrupt() {
+        open_receive_window();
+        BLE_PERIPHERAL_LINK_STATE.set(BlePeripheralLinkState::Connected);
+        crate::coex::TestRadioCoexistence::set_allow_aux_rx_for_test(false);
+        LIGHT_RX_BUFF.lock()[0] = att_pdu_slot(1000, true, 0xC1);
+        FakeMmio::set_reg16(REG_RF_IRQ_STATUS, 1);
+
+        crate::irq::handle_rf_irq::<crate::coex::TestRadioCoexistence>();
+
+        assert_eq!(crate::coex::TestRadioCoexistence::att_dispatches(), [0xC1]);
+        assert_eq!(RX_PENDING_ATT.get(), 0);
+    }
+
+    /// Regression (issue 126): a packet that completed after the interrupt
+    /// read the RF status was acknowledged by the radio. It used to stay
+    /// pending across the connected-state handler, be handled with the link
+    /// state already `Connected`, and be dropped as a mesh frame. The window
+    /// close must take it in as a connection packet first.
+    #[test]
+    fn closing_the_window_takes_in_a_reception_that_is_still_pending() {
+        open_receive_window();
+        LIGHT_RX_BUFF.lock()[0] = att_pdu_slot(1000, true, 0xD1);
+        // The RX interrupt is pending when the window closes, and clear after
+        // it has been served.
+        FakeMmio::on_read16(REG_RF_IRQ_STATUS, |call| if call == 0 { 1 } else { 0 });
+
+        collect_connection_event::<crate::coex::TestRadioCoexistence>();
+
+        assert_eq!(RX_PENDING_ATT.get(), 1 << 0, "taken in as a connection PDU");
+        assert_eq!(
+            crate::coex::TestRadioCoexistence::submitted_count(),
+            0,
+            "and not handed to the mesh path"
+        );
+        assert_eq!(read_reg_dma3_mode(), 0);
+        assert_eq!(
+            rf_mode_control_writes(0x80),
+            1,
+            "the transceiver is stopped"
+        );
+    }
+
+    /// A packet that completes between the first pass and the stop is taken in
+    /// by the second pass.
+    #[test]
+    fn closing_the_window_takes_in_a_reception_that_completes_during_the_stop() {
+        open_receive_window();
+        LIGHT_RX_BUFF.lock()[0] = att_pdu_slot(1000, true, 0xD2);
+        FakeMmio::on_read16(REG_RF_IRQ_STATUS, |call| if call == 1 { 1 } else { 0 });
+
+        collect_connection_event::<crate::coex::TestRadioCoexistence>();
+
+        assert_eq!(RX_PENDING_ATT.get(), 1 << 0);
+        assert_eq!(LIGHT_RX_BUFFER_WRITE_POINTER.get(), 1);
+    }
+
+    /// With nothing pending the window close only stops the transceiver.
+    #[test]
+    fn closing_the_window_with_nothing_pending_only_stops_the_transceiver() {
+        open_receive_window();
+        FakeMmio::on_read16(REG_RF_IRQ_STATUS, |_| 0);
+
+        collect_connection_event::<crate::coex::TestRadioCoexistence>();
+
+        assert_eq!(LIGHT_RX_BUFFER_WRITE_POINTER.get(), 0);
+        assert_eq!(RX_PENDING_ATT.get(), 0);
+        assert_eq!(rf_mode_control_writes(0x80), 1);
     }
 
     /// Tests RF packet reception with invalid packet (dma_len == 1).

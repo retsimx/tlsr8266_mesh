@@ -33,6 +33,15 @@ const _: () = assert!(PANIC_VALID_FLAG == 0xDE);
 /// strings (clamped to 16 and 12 bytes when served); `vendor_id` is the
 /// manufacturer id in the advertisement and mesh frames, and `product_id` is the
 /// scan-response product UUID.
+///
+/// # Contract
+///
+/// - **Owner**: the product composes it (usually a `const`); the platform installs and serves it.
+/// - **Context**: compile time; passed once to `runtime::platform_init` in the main task.
+/// - **Blocking**: n/a — a value.
+/// - **Allocation**: no heap; a `Copy` value of `'static` strings, copied into platform statics.
+/// - **Errors**: n/a — over-long strings are clamped when served, not refused.
+/// - **Mutates**: n/a — there is no run-time setter; a new identity needs a new image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FirmwareIdentity {
     pub vendor_id: u16,
@@ -74,6 +83,16 @@ impl Default for FirmwareIdentity {
 /// seeds its 16-byte buffers from them and the out-of-mesh record is rebuilt
 /// from them. Every string is clamped to the 16-byte block on seeding; the LTK
 /// is copied verbatim.
+///
+/// # Contract
+///
+/// - **Owner**: the product declares it; the platform owns the credential buffers seeded from it.
+/// - **Context**: compile time; passed once to `runtime::platform_init` in the main task.
+/// - **Blocking**: n/a — a value.
+/// - **Allocation**: no heap; a `Copy` value, copied into platform statics (strings clamped to
+///   16 bytes, the LTK verbatim).
+/// - **Errors**: n/a — over-long strings are clamped silently.
+/// - **Mutates**: n/a — later credential changes come from the pairing flow, not the product.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeshDefaults {
     /// Mesh network name seeded into the pairing config; clamped to 16 bytes.

@@ -49,6 +49,18 @@ where
     });
 }
 
+/// Format one line and queue it to the UART host (and RTT with `rtt`).
+///
+/// # Contract
+///
+/// - **Owner**: platform log sink; any crate may call it.
+/// - **Context**: task or main task; product interrupt callbacks must not log.
+/// - **Blocking**: never waits for the UART; formats and queues with interrupts masked.
+/// - **Allocation**: a 128-byte stack buffer, copied into 39-byte frames on the shared 12-slot
+///   UART TX channel (and the RTT ring with `rtt`).
+/// - **Errors**: none returned: text past 128 bytes is lost and a full channel drops frames
+///   (counted).
+/// - **Mutates**: the UART TX channel only.
 #[macro_export]
 macro_rules! uprintln {
     ( $($arg:tt)* ) => {

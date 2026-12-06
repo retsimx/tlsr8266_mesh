@@ -111,8 +111,9 @@ the fork lives somewhere else.
 
 All three produce `_build/fixture_switch` and `_build/fixture_switch.bin`. A new
 product follows the same pattern with its own package, stem and version file.
-[products.md](products.md) documents the contract a product implements and the
-gates it has to pass.
+[products.md](products.md) is the product-author guide: the contract a product
+implements, the checklist for adding one, and the build and gate commands it
+has to pass.
 
 The fixture exists to prove the product boundary links; it is not a supported
 appliance and is never a release artifact. `sdk/check_layering.py` enforces that
@@ -122,30 +123,15 @@ default/`check` surface or a CI artifact upload.
 A product's composition root is correspondingly small. The crate root is one
 `tlsr8266_platform::entry!(product = P, main = app::main_task)` call — that is
 the whole ABI surface (`main_entrypoint`, `irq_handler`, the internal fan-out,
-the panic handler and the platform task wrappers). `main_task` then calls
+the panic handler and the platform task wrappers). `main_task` calls
 `runtime::platform_init(identity, mesh)`, does the product's own hardware init,
-calls `runtime::start::<P>(&spawner, power, status)`, and loops on one platform
-slice per tick:
-
-```rust
-tlsr8266_platform::runtime::platform_init(FIRMWARE_IDENTITY, MESH_DEFAULTS);
-let mut flash_store = light_hw_init();            // the product's hardware
-tlsr8266_platform::runtime::start::<LightProduct>(
-    &spawner,
-    RfPower::Power8dBm,
-    crate::light::status_par(),
-);
-loop {
-    Timer::after(Duration::from_micros(LOOP_INTERVAL_US)).await;
-    tlsr8266_platform::runtime::main_loop_iteration::<LightProduct>();
-    // the product's own work
-}
-```
-
-Two platform calls around the product's own hardware init, one platform loop
-call. Everything order-sensitive — the identity install, the OTA staging check,
-the radio driver, pairing, the address table, security, the task set and the
-interrupt enable — runs inside `start`, so no product can reorder or skip it.
+calls `runtime::start::<P>(&spawner, power, status)`, and then loops on
+`runtime::main_loop_iteration::<P>()` at least every 10 ms. Everything
+order-sensitive — the identity install, the OTA staging check, the radio driver,
+pairing, the address table, security, the task set and the interrupt enable —
+runs inside `start`, so no product can reorder or skip it.
+[products.md §3](products.md#3-crate-root-and-boot) lists `start`'s steps in
+order and quotes the fixture's main task.
 
 ### Protocol module ownership
 
@@ -413,8 +399,16 @@ sudo apt-get install -y cmake ninja-build clang lld
    outside the `__start`/`__reset`/`__irq` stubs, an IRQ soundness violation, a
    main stack that does not fit free SRAM, or an IRQ maximum above
    `IRQ_STK_SIZE`. `make stack-size-check` (not part of `make check`) then fails
-   unless all three gated baselines carry the same `IRQ_STK_SIZE` and it equals
-   the rounded worst case, `round_up(max irq_max, 0x100)`.
+   unless every baseline it reads carries the same `IRQ_STK_SIZE` and it equals
+   the rounded worst case, `round_up(max irq_max, 0x100)`. It always reads the
+   three required baselines (default, RTT, fixture) and also every other
+   `_build/stack-baseline-*.json` present; a stale baseline from an earlier
+   build is checked too, and `make clean` (or deleting the file) removes it.
+
+   The lamp's baselines are `_build/stack-baseline-default.json` and
+   `-rtt.json`; `make check TARGET=<stem>` for any other image writes
+   `_build/stack-baseline-<stem>-<profile>.json` instead, so it never overwrites
+   the lamp's, and `make fixture` writes `_build/stack-baseline-fixture.json`.
 
    The driver also **probes `llc`** at startup: an older or stock `llc` accepts
    `-mattr=+tc32` with a warning and would emit an unscrambled, unbootable

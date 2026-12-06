@@ -471,7 +471,7 @@ pub fn sleep_us(us: u32) {
 /// the register lives in `tlsr8266_pac::FakeMmio` and the accumulator words are
 /// the same module-scope statics [`clock_time64`] uses.
 ///
-/// [`advance_ticks`] deliberately leaves `LAST_CLOCK_TIME` alone so
+/// [`advance_ticks`](fake_clock::advance_ticks) deliberately leaves `LAST_CLOCK_TIME` alone so
 /// [`clock_time64`] observes a single 32-bit wraparound and bumps
 /// `CLOCK_TIME_UPPER` exactly once, like silicon.
 #[cfg(not(target_os = "none"))]

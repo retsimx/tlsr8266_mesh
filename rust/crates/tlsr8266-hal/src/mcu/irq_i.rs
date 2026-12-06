@@ -79,6 +79,15 @@ pub const IRQ_INIT_VALUE: u32 = FLD_IRQ::ZB_RT_EN.bits();
 /// * A product registers a handler through its product trait; the platform
 ///   acknowledges these sources before the handler runs, so the handler must
 ///   not write `reg_irq_src` itself.
+///
+/// # Contract
+///
+/// - **Owner**: HAL; the platform masks the pending set with it before `Product::on_irq`.
+/// - **Context**: compile time; any context may read it.
+/// - **Blocking**: n/a — a constant.
+/// - **Allocation**: n/a — a constant.
+/// - **Errors**: n/a — a constant (TMR1 bit 1, GPIO bit 18).
+/// - **Mutates**: n/a — changing the product sources is a HAL/platform change.
 pub const PRODUCT_IRQ_SOURCES: u32 = FLD_IRQ::TMR1_EN.bits() | FLD_IRQ::GPIO_EN.bits();
 
 /// The product-owned subset of the pending interrupt sources.
@@ -95,6 +104,16 @@ pub const PRODUCT_IRQ_SOURCES: u32 = FLD_IRQ::TMR1_EN.bits() | FLD_IRQ::GPIO_EN.
 ///   branch on state it does not own.
 /// * The wrapped `u32` is private so the raw bits cannot be read out by hand,
 ///   which is what keeps the product view closed.
+///
+/// # Contract
+///
+/// - **Owner**: HAL; built only by the platform's IRQ fan-out; re-exported as
+///   `tlsr8266_platform::api::ProductIrqSources`.
+/// - **Context**: the shared IRQ fan-out (IRQ stack), as the argument of `Product::on_irq`.
+/// - **Blocking**: n/a — a value.
+/// - **Allocation**: none; a `Copy` `u32` wrapper.
+/// - **Errors**: n/a — it can only be non-empty when TMR1 or GPIO is pending and unmasked.
+/// - **Mutates**: nothing; the sources are already acknowledged — never write `reg_irq_src`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProductIrqSources(u32);
 
@@ -309,6 +328,16 @@ pub fn irq_enable_tmr0() {
 ///
 /// * Read-modify-write of `reg_irq_mask`, so already enabled sources stay
 ///   enabled
+///
+/// # Contract
+///
+/// - **Owner**: HAL; the product unmasks its own TMR1 (the platform never does).
+/// - **Context**: the main task during product hardware init, before `runtime::start`; the
+///   read-modify-write is not atomic.
+/// - **Blocking**: never.
+/// - **Allocation**: none.
+/// - **Errors**: n/a — infallible.
+/// - **Mutates**: sets `TMR1_EN` (bit 1) in `reg_irq_mask`; TMR1 itself is configured separately.
 pub fn irq_enable_tmr1() {
     write_reg_irq_mask(read_reg_irq_mask() | FLD_IRQ::TMR1_EN.bits());
 }
@@ -333,6 +362,17 @@ pub fn irq_ack_gpio() {
 /// * Read-modify-write of `reg_irq_mask`, so already enabled sources stay
 ///   enabled. This is the only global GPIO mask; the individual pins are
 ///   enabled with `gpio_set_interrupt_en`.
+///
+/// # Contract
+///
+/// - **Owner**: HAL; the product unmasks the shared GPIO source (the platform never does).
+/// - **Context**: the main task during product hardware init, before `runtime::start`; the
+///   read-modify-write is not atomic.
+/// - **Blocking**: never.
+/// - **Allocation**: none.
+/// - **Errors**: n/a — infallible.
+/// - **Mutates**: sets `GPIO_EN` (bit 18) in `reg_irq_mask`; pins are armed with
+///   `gpio_set_interrupt_en`.
 pub fn irq_enable_gpio() {
     write_reg_irq_mask(read_reg_irq_mask() | FLD_IRQ::GPIO_EN.bits());
 }

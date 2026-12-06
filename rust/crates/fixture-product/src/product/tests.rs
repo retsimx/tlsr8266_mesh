@@ -474,7 +474,7 @@ fn gatt_cccd_write_is_stored_and_read_back() {
     );
 }
 
-/// A GATT write runs in the RF RX interrupt and only latches: no UART frame, no
+/// A GATT write runs in the RF interrupt and only latches: no UART frame, no
 /// mesh frame and no notification is queued until the main loop reports.
 #[test]
 fn gatt_write_queues_nothing_until_the_report_runs() {

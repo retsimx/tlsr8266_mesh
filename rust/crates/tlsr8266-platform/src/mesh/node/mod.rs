@@ -613,6 +613,19 @@ pub fn republish_self() {
 /// (`UartMsg::NodeStatus`). The local record is marked online, its change bit is
 /// set, and — when host observations are enabled — one UART observation is
 /// emitted so the host sees the device's own state change.
+///
+/// # Contract
+///
+/// - **Owner**: platform port; the product publishes its two status bytes through it.
+/// - **Context**: task, main task or interrupt (critical-section locks only); `runtime::start`
+///   also calls it with the initial status.
+/// - **Blocking**: never.
+/// - **Allocation**: no heap; `par` is copied into the node table's self record; at most one
+///   UART observation frame is queued.
+/// - **Errors**: none returned: the UART observation is skipped while host observations are off
+///   and dropped (counted) when the 12-slot UART TX channel is full.
+/// - **Mutates**: the self record (`par`, online) and its report-mask bit; the RF status
+///   advertisement carries the bytes from the next status broadcast.
 pub fn update_local_status(par: [u8; MESH_NODE_ST_PAR_LEN]) {
     let val;
     {

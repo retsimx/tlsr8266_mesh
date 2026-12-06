@@ -75,6 +75,17 @@ use crate::api::ProductAttribute;
 ///     let _ = PlatformGatt::<BadProduct>::legacy_profile();
 /// }
 /// ```
+///
+/// # Contract
+///
+/// - **Owner**: platform; asserted by the platform for every served product, and a product may
+///   call it in its own `const` assert.
+/// - **Context**: compile time (`const fn`); also callable at run time.
+/// - **Blocking**: n/a — a bounded loop over the slice.
+/// - **Allocation**: none.
+/// - **Errors**: returns `false` for a rule violation; the platform's assert then fails
+///   `cargo build`/`cargo test`, not `cargo check`/clippy.
+/// - **Mutates**: nothing.
 pub const fn product_profile_is_valid<Id: Copy>(attrs: &[ProductAttribute<Id>]) -> bool {
     let count = attrs.len();
     let mut i = 0;

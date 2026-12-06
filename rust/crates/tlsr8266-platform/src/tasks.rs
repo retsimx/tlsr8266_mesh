@@ -16,6 +16,15 @@
 /// There is no `heartbeat` wrapper: the heartbeat is the main-loop counter
 /// (`crate::runtime::HEARTBEAT`), not a task, and the pending task that used to
 /// stand in for one was never spawned.
+///
+/// # Contract
+///
+/// - **Owner**: platform; expanded by `entry!` — a product does not invoke it directly.
+/// - **Context**: compile time; the wrappers run as Embassy tasks.
+/// - **Blocking**: n/a — a macro; the task bodies await only platform queues.
+/// - **Allocation**: no heap; one static Embassy task pool per wrapper (four).
+/// - **Errors**: a second expansion for the same product is a duplicate-impl compile error.
+/// - **Mutates**: defines `pub mod $mod_name` and `impl PlatformTaskSet for $product`.
 #[macro_export]
 macro_rules! define_platform_tasks {
     ($mod_name:ident, $product:ty) => {

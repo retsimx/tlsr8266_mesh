@@ -24,6 +24,16 @@ pub enum ResetPolicy {
 ///
 /// Every kind is declared once except [`RegionKind::Reserved`], which the map
 /// repeats so each reserved span carries its own reset policy.
+///
+/// # Contract
+///
+/// - **Owner**: platform.
+/// - **Context**: compile time or any context; a plain value.
+/// - **Blocking**: n/a — a value.
+/// - **Allocation**: n/a — a value.
+/// - **Errors**: n/a — every kind is declared in `FLASH_MAP`.
+/// - **Mutates**: n/a — `Product` is the only region a product owns, through
+///   `flash::product_store`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionKind {
     Firmware,
@@ -148,6 +158,15 @@ const REGIONS: &[Region] = &[
 ];
 
 /// The one flash map.
+///
+/// # Contract
+///
+/// - **Owner**: platform; products only read it.
+/// - **Context**: compile time; any context may read it.
+/// - **Blocking**: n/a — const data.
+/// - **Allocation**: none; a `'static` const table.
+/// - **Errors**: n/a — fixed; one product sector at `0x78000`, 4 KiB, erased on factory reset.
+/// - **Mutates**: n/a — more product flash is a platform map change.
 pub const FLASH_MAP: FlashMap = FlashMap::new();
 
 impl FlashMap {

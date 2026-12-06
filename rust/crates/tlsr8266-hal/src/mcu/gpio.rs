@@ -1001,6 +1001,16 @@ pub fn gpio_write(pin: u32, value: u32) {
 ///   `0x587` for port A, `0x58F` for port B, `0x597` for port C, and so on.
 /// * Read-modify-write, so the other pins of the same port keep their setting
 /// * Host-tested only: no in-tree user drives a real pin interrupt yet
+///
+/// # Contract
+///
+/// - **Owner**: HAL; the product, for pins it claimed as `PeripheralId::Gpio`.
+/// - **Context**: the main task during hardware init; the per-port read-modify-write is not
+///   atomic.
+/// - **Blocking**: never.
+/// - **Allocation**: none.
+/// - **Errors**: n/a — no pin validation; a reserved pin is not refused here.
+/// - **Mutates**: one bit of the port's interrupt-enable register; takes the `0xPBB` pin word.
 pub fn gpio_set_interrupt_en(pin: u32, enable: bool) {
     // Extract the bit position from the pin identifier
     let bit = (pin & 0xff) as u8;
@@ -1042,6 +1052,16 @@ pub fn gpio_set_interrupt_en(pin: u32, enable: bool) {
 /// * 1 in `reg_gpio_pol` selects falling edge / low level per the PAC comment,
 ///   which follows the vendor SDK; this is unverified on silicon
 /// * Read-modify-write, so the other pins of the same port keep their polarity
+///
+/// # Contract
+///
+/// - **Owner**: HAL; the product, for pins it claimed as `PeripheralId::Gpio`.
+/// - **Context**: the main task during hardware init; the per-port read-modify-write is not
+///   atomic.
+/// - **Blocking**: never.
+/// - **Allocation**: none.
+/// - **Errors**: n/a — no pin validation; the polarity meaning is unverified on silicon.
+/// - **Mutates**: one bit of the port's polarity register; takes the `0xPBB` pin word.
 pub fn gpio_set_interrupt_pol(pin: u32, falling: bool) {
     // Extract the bit position from the pin identifier
     let bit = (pin & 0xff) as u8;
@@ -1084,6 +1104,15 @@ pub fn gpio_set_interrupt_pol(pin: u32, falling: bool) {
 /// * This read is the only non-setter on this surface, and it is required: the
 ///   GPIO interrupt is one shared source (`FLD_IRQ::GPIO_EN`), so a handler
 ///   cannot tell which pin fired without reading the pin state
+///
+/// # Contract
+///
+/// - **Owner**: HAL; the product reads its own pins.
+/// - **Context**: any, including `Product::on_irq`.
+/// - **Blocking**: never; one register read.
+/// - **Allocation**: none.
+/// - **Errors**: n/a — infallible.
+/// - **Mutates**: nothing.
 pub fn gpio_read(pin: u32) -> bool {
     // Extract the bit position from the pin identifier
     let bit = (pin & 0xff) as u8;

@@ -8,11 +8,12 @@
 //! `tlsr8266-platform` and without depending on `tlsr8266-radio` at all.
 //!
 //! It is deliberately *not* an appliance. There is no PWM, no lamp transition,
-//! no vendor advertisement payload and no release wiring. It does serve one real
-//! product surface: a four-row GATT service at handles 29–32 (a switch-state
-//! characteristic and its client-configuration descriptor), validated and gated
-//! by the platform like any other product slice. Its only commands are a
-//! presence query and a toggle.
+//! no hand-written advertisement payload (the platform builds the vendor
+//! advertisement from the fixture's firmware identity) and no release wiring.
+//! It does serve one real product surface: a four-row GATT service at handles
+//! 29–32 (a switch-state characteristic and its client-configuration
+//! descriptor), validated and gated by the platform like any other product
+//! slice. Its only commands are a presence query and a toggle.
 //!
 //! Build it explicitly — it is not a default target:
 //!

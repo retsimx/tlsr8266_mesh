@@ -639,7 +639,7 @@ pub(crate) fn pair_write_payload(payload: &[u8]) {
 /// Unknown opcodes are ignored. Every key block is read from the fixed value
 /// buffer, so no opcode can read past it.
 ///
-/// Runs in the RF RX interrupt. Both LTK `Provisioned` arms therefore rebuild
+/// Runs in the RF interrupt. Both LTK `Provisioned` arms therefore rebuild
 /// the node table and republish self here: a few short critical sections plus
 /// one UART `try_send`; no lock is held across another and nothing blocks.
 #[inline(never)]
@@ -2182,7 +2182,7 @@ mod tests {
     /// A regular (no mesh flag) LTK write with security enabled rebuilds the node
     /// table and republishes self before the `Provisioned` event is delivered.
     ///
-    /// This runs on the RF RX interrupt path, so the snapshot is taken before
+    /// This runs on the RF interrupt path, so the snapshot is taken before
     /// `deliver` to pin the order: the platform work is done, the event is still
     /// queued.
     #[test]

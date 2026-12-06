@@ -1,6 +1,6 @@
 //! The product entry-point macro.
 //!
-//! A product's crate root is one [`entry!`] invocation: the panic handler, the
+//! A product's crate root is one [`entry!`](crate::entry!) invocation: the panic handler, the
 //! reset-vector entry, the interrupt fan-out, the out-of-line system-timer shim
 //! and the concrete Embassy task wrappers are all platform code, expanded where
 //! the product's concrete type is known. The product supplies only its type and
@@ -32,6 +32,18 @@
 /// `product` is the product ZST implementing [`crate::api::Product`]; `main` is
 /// the product's `#[embassy_executor::task]` root task, which takes a
 /// [`crate::runtime::Spawner`].
+///
+/// # Contract
+///
+/// - **Owner**: platform; a product crate root invokes it exactly once.
+/// - **Context**: compile time; the expansion runs at reset, in every interrupt and as the
+///   platform Embassy tasks.
+/// - **Blocking**: n/a — a macro; the emitted ISR bodies never await.
+/// - **Allocation**: no heap; four platform task wrappers with static Embassy pools.
+/// - **Errors**: compile errors for a second invocation or a non-`Product` type; a failed
+///   `main` spawn logs and reboots.
+/// - **Mutates**: defines `main_entrypoint`, `irq_handler`, the IRQ fan-out, the panic handler
+///   and the task module in the product crate.
 #[macro_export]
 macro_rules! entry {
     (product = $product:ty, main = $main:path) => {
@@ -98,7 +110,7 @@ macro_rules! entry {
     };
 }
 
-/// The flat re-export surface [`entry!`] expands through.
+/// The flat re-export surface [`entry!`](crate::entry!) expands through.
 ///
 /// A product names nothing but the platform crate, so every item the expansion
 /// reaches is re-exported here. Nothing else belongs in this module: it exists

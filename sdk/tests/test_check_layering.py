@@ -36,10 +36,13 @@ RADIO_ROOT = REPO_ROOT / "rust" / "crates" / "tlsr8266-radio" / "src"
 PLATFORM_ROOT = REPO_ROOT / "rust" / "crates" / "tlsr8266-platform" / "src"
 FIXTURE_ROOT = REPO_ROOT / "rust" / "crates" / "fixture-product" / "src"
 
-# The shipping roots and the Cargo package each one belongs to.  The
-# non-shipping fixture product is deliberately *not* here: it is audited by
-# every universal and purity rule, but it is never charged to the shipping
-# `unsafe` ratchet, so it has its own table below.
+# The *known* shipping roots and the Cargo package each one belongs to.  These
+# are a floor, not the whole set: the live-workspace tests derive the full root
+# set from `check_layering`'s own discovery (`_discovered_roots`) and assert
+# these are part of it, so a correctly registered new product crate needs no
+# edit here.  The non-shipping fixture product is deliberately *not* here: it is
+# audited by every universal and purity rule, but it is never charged to the
+# shipping `unsafe` ratchet, so it has its own table below.
 SHIPPING_ROOTS = {
     SRC_ROOT: "tlsr8266_mesh",
     CRATE_ROOT: "mesh-protocol",
@@ -51,6 +54,39 @@ SHIPPING_ROOTS = {
 # F-14 (#125): the second product that proves `Platform` composes more than the
 # lamp.  Audited like every other root, never budgeted like a shipping one.
 NON_SHIPPING_ROOTS = {FIXTURE_ROOT: "fixture-product"}
+# The two known product trees (crate roots that invoke `entry!`).
+KNOWN_PRODUCTS = frozenset({"tlsr8266_mesh", "fixture-product"})
+
+
+def _discovered_roots() -> dict[str, Path]:
+    """Package name -> resolved source root, from the gate's own discovery.
+
+    This is the live workspace as `check_layering.main([])` sees it.  Asserts
+    the known roots are all present (with the expected paths), so a discovery
+    that finds nothing, or drops a known crate, fails instead of passing
+    vacuously.
+    """
+    metadata = check_layering.load_cargo_metadata(str(REPO_ROOT))
+    roots = {
+        name: Path(path).resolve()
+        for name, path in check_layering.workspace_crate_roots(metadata)
+    }
+    for path, name in {**SHIPPING_ROOTS, **NON_SHIPPING_ROOTS}.items():
+        if roots.get(name) != path.resolve():
+            raise AssertionError(
+                f"discovery lost the known root `{name}` at {path}: {roots}"
+            )
+    return roots
+
+
+def _discovered_products(roots: dict[str, Path]) -> set[str]:
+    return {
+        name
+        for name, src_dir in roots.items()
+        if check_layering.is_product_tree(
+            check_layering.rust_files(str(src_dir)), str(src_dir)
+        )
+    }
 
 
 def _write(path: Path, content: str) -> Path:
@@ -230,6 +266,30 @@ def _shipping_metadata() -> dict:
     }
 
 
+def _synthetic_dag() -> dict:
+    """The live `CARGO_DAG` rows for the crates `_shipping_metadata` models.
+
+    The synthetic metadata models the known crates, not the whole live
+    workspace, so the hermetic tests check it against exactly their rows: a new
+    product row in the live table needs no edit here (the live metadata is
+    checked against the full table by `test_the_live_metadata_matches_the_table`).
+    A known row that disappears from the live table still fails, as "not in
+    CARGO_DAG".
+    """
+    names = {package["name"] for package in _shipping_metadata()["packages"]}
+    return {
+        name: row
+        for name, row in check_layering.CARGO_DAG.items()
+        if name in names
+    }
+
+
+def _audit_dag(metadata: dict, **kwargs) -> list:
+    """`audit_cargo_dag` against [`_synthetic_dag`] instead of the live table."""
+    with mock.patch.object(check_layering, "CARGO_DAG", _synthetic_dag()):
+        return check_layering.audit_cargo_dag(metadata, **kwargs)
+
+
 def _metadata_with(package: str, *dependencies: dict) -> dict:
     """The shipping metadata with ``dependencies`` added to ``package``."""
     metadata = _shipping_metadata()
@@ -259,6 +319,11 @@ class TestRealTrees(unittest.TestCase):
             cls.exit_code = check_layering.main([])
         cls.stdout = out.getvalue()
         cls.stderr = err.getvalue()
+        cls.roots = _discovered_roots()
+        # One `0 violations` line each for the cargo DAG and the non-shipping
+        # pass, plus one per discovered root: `rust/src` reports as the
+        # `rust src audit` line and every other root as `<crate> audit`.
+        cls.expected_lines = 2 + len(cls.roots)
 
     def test_default_src_root_is_the_repo_src(self) -> None:
         self.assertEqual(
@@ -268,33 +333,31 @@ class TestRealTrees(unittest.TestCase):
     def test_default_audit_roots_are_derived_from_cargo_metadata(self) -> None:
         # The audited roots are no longer a hand-maintained tuple: every
         # workspace member contributes the parent of its `lib`/`bin` source
-        # path, so a new crate is audited by existing.
-        metadata = check_layering.load_cargo_metadata(str(REPO_ROOT))
-        roots = check_layering.workspace_crate_roots(metadata)
-        expected = {
+        # path, so a new crate is audited by existing.  The known roots are a
+        # subset (checked by `_discovered_roots`); the full set is whatever the
+        # workspace registers in CARGO_DAG, so a new product needs no edit here.
+        known = {
             name: path.resolve()
             for path, name in {**SHIPPING_ROOTS, **NON_SHIPPING_ROOTS}.items()
         }
-        self.assertEqual(
-            {name: Path(path).resolve() for name, path in roots}, expected
-        )
-        self.assertEqual({name for name, _path in roots}, set(check_layering.CARGO_DAG))
+        self.assertLessEqual(known.items(), self.roots.items())
+        self.assertEqual(set(self.roots), set(check_layering.CARGO_DAG))
 
     def test_real_trees_are_clean(self) -> None:
         # The no-argument run is what CI executes: the Cargo DAG, the
-        # non-shipping classification, the composition root and all six
-        # workspace crates, zero violations.
+        # non-shipping classification, the composition root and every
+        # discovered workspace crate, zero violations.
         self.assertEqual(self.exit_code, 0, self.stdout + self.stderr)
-        self.assertEqual(self.stdout.count("0 violations"), 9)
+        self.assertEqual(self.stdout.count("0 violations"), self.expected_lines)
         self.assertEqual(self.stderr, "")
         # Every tree is named in the summary, relative to the repo, so a root
         # silently dropped from the derived list fails here.
-        for root in list(SHIPPING_ROOTS) + list(NON_SHIPPING_ROOTS):
+        for root in self.roots.values():
             self.assertIn(str(root.relative_to(REPO_ROOT)), self.stdout)
 
     def test_real_tree_reports_every_pass(self) -> None:
         lines = self.stdout.splitlines()
-        self.assertEqual(len(lines), 9)
+        self.assertEqual(len(lines), self.expected_lines)
         self.assertTrue(lines[0].startswith("cargo dag OK"), lines[0])
         self.assertTrue(
             lines[1].startswith("non-shipping fixtures OK"), lines[1]
@@ -306,6 +369,12 @@ class TestRealTrees(unittest.TestCase):
         self.assertIn("tlsr8266-radio audit OK", self.stdout)
         self.assertIn("tlsr8266-platform audit OK", self.stdout)
         self.assertIn("fixture-product audit OK", self.stdout)
+        # Every other discovered crate reports its own pass line too.
+        for name, root in self.roots.items():
+            if root == SRC_ROOT.resolve():
+                continue
+            with self.subTest(crate=name):
+                self.assertIn(f"{name} audit OK", self.stdout)
 
     def test_every_real_tree_passes_the_universal_rules(self) -> None:
         # Direct audit of each tree, independent of the CLI summary.
@@ -346,15 +415,23 @@ class TestRealTrees(unittest.TestCase):
         # because strict equality with the measured count is asserted here.  The
         # tool itself only fails on an excess, so an improvement mid-refactor
         # does not block the developer — this assertion is what makes the
-        # ceiling follow the code down.
+        # ceiling follow the code down.  The shipping set is every discovered
+        # crate that is not `NON_SHIPPING_CRATES`; the known shipping crates
+        # must be in it, and a new shipping crate is ratcheted without an edit.
+        shipping = {
+            name: root
+            for name, root in self.roots.items()
+            if name not in check_layering.NON_SHIPPING_CRATES
+        }
+        self.assertLessEqual(set(SHIPPING_ROOTS.values()), set(shipping))
         self.assertEqual(
-            set(check_layering.MAX_PRODUCTION_UNSAFE_BY_CRATE), set(SHIPPING_ROOTS.values())
+            set(check_layering.MAX_PRODUCTION_UNSAFE_BY_CRATE), set(shipping)
         )
-        for root, name in SHIPPING_ROOTS.items():
+        for name, root in shipping.items():
             with self.subTest(crate=name):
                 paths = check_layering.rust_files(str(root))
                 violations, total = check_layering.audit_universal(
-                    paths, str(root), enforce_budget=False
+                    paths, str(root), crate_name=name, enforce_budget=False
                 )
                 self.assertEqual(violations, [])
                 self.assertEqual(
@@ -1151,13 +1228,13 @@ class TestCargoDag(unittest.TestCase):
     """`audit_cargo_dag` is a pure function over `cargo metadata` JSON."""
 
     def test_real_shaped_metadata_passes(self) -> None:
-        self.assertEqual(check_layering.audit_cargo_dag(_shipping_metadata()), [])
+        self.assertEqual(_audit_dag(_shipping_metadata()), [])
 
     def test_every_dag_violation_uses_the_cargo_dag_rule(self) -> None:
         metadata = _metadata_with(
             "tlsr8266-pac", _cargo_dependency("tlsr8266-hal")
         )
-        violations = check_layering.audit_cargo_dag(metadata)
+        violations = _audit_dag(metadata)
         self.assertTrue(violations)
         self.assertEqual({item.rule for item in violations}, {"cargo-dag"})
         self.assertEqual(
@@ -1177,20 +1254,20 @@ class TestCargoDag(unittest.TestCase):
 
     def test_illegal_workspace_edge_fails(self) -> None:
         # The PAC is the register leaf: it may not depend on the HAL above it.
-        violations = check_layering.audit_cargo_dag(
+        violations = _audit_dag(
             _metadata_with("tlsr8266-pac", _cargo_dependency("tlsr8266-hal"))
         )
         self.assertIn("tlsr8266-hal", " ".join(item.violation for item in violations))
 
     def test_platform_crate_may_not_reach_the_pac_or_a_product(self) -> None:
-        pac_violations = check_layering.audit_cargo_dag(
+        pac_violations = _audit_dag(
             _metadata_with("tlsr8266-platform", _cargo_dependency("tlsr8266-pac"))
         )
         self.assertTrue(
             any("tlsr8266-pac" in item.violation for item in pac_violations),
             [item.violation for item in pac_violations],
         )
-        firmware_violations = check_layering.audit_cargo_dag(
+        firmware_violations = _audit_dag(
             _metadata_with("tlsr8266-platform", _cargo_dependency("tlsr8266_mesh")),
             product_crates={"tlsr8266_mesh"},
         )
@@ -1203,7 +1280,7 @@ class TestCargoDag(unittest.TestCase):
         # F-13 (#124) closed the platform's external ceiling when the runtime
         # started using `static_cell`: an unlisted external crate is a violation
         # exactly as it is for the leaf crates.
-        allowed = check_layering.audit_cargo_dag(
+        allowed = _audit_dag(
             _metadata_with("tlsr8266-platform", _cargo_dependency("static_cell"))
         )
         self.assertEqual(allowed, [])
@@ -1212,14 +1289,14 @@ class TestCargoDag(unittest.TestCase):
         # `cargo check -p tlsr8266-platform --target thumbv6m-none-eabi` gets the
         # `critical-section` CAS backend without feature unification from the
         # root package (the crate fails with E0277 without it).
-        atomic = check_layering.audit_cargo_dag(
+        atomic = _audit_dag(
             _metadata_with(
                 "tlsr8266-platform", _cargo_dependency("portable-atomic")
             )
         )
         self.assertEqual(atomic, [])
 
-        violations = check_layering.audit_cargo_dag(
+        violations = _audit_dag(
             _metadata_with("tlsr8266-platform", _cargo_dependency("serde"))
         )
         self.assertTrue(
@@ -1233,7 +1310,7 @@ class TestCargoDag(unittest.TestCase):
         # rule exists for; the fixture is caught by the non-shipping rule too.
         for kind in (None, "dev", "build"):
             with self.subTest(kind=kind):
-                violations = check_layering.audit_cargo_dag(
+                violations = _audit_dag(
                     _metadata_with(
                         "tlsr8266-pac", _cargo_dependency("tlsr8266_mesh", kind)
                     ),
@@ -1252,7 +1329,7 @@ class TestCargoDag(unittest.TestCase):
         # not the product set (derived by `main`) names it.
         for product_crates in (frozenset(), frozenset({"fixture-product"})):
             with self.subTest(product_crates=product_crates):
-                violations = check_layering.audit_cargo_dag(
+                violations = _audit_dag(
                     _metadata_with(
                         "tlsr8266-hal", _cargo_dependency("fixture-product")
                     ),
@@ -1266,7 +1343,7 @@ class TestCargoDag(unittest.TestCase):
     def test_mry_fails_in_every_dependency_kind(self) -> None:
         for kind in (None, "dev", "build"):
             with self.subTest(kind=kind):
-                violations = check_layering.audit_cargo_dag(
+                violations = _audit_dag(
                     _metadata_with("tlsr8266-hal", _cargo_dependency("mry", kind))
                 )
                 self.assertTrue(
@@ -1275,7 +1352,7 @@ class TestCargoDag(unittest.TestCase):
                 )
 
     def test_unlisted_external_dependency_fails(self) -> None:
-        violations = check_layering.audit_cargo_dag(
+        violations = _audit_dag(
             _metadata_with("tlsr8266-pac", _cargo_dependency("serde"))
         )
         self.assertTrue(
@@ -1284,7 +1361,7 @@ class TestCargoDag(unittest.TestCase):
         )
 
     def test_unlisted_dev_dependency_fails(self) -> None:
-        violations = check_layering.audit_cargo_dag(
+        violations = _audit_dag(
             _metadata_with("mesh-protocol", _cargo_dependency("criterion", "dev"))
         )
         self.assertTrue(
@@ -1295,14 +1372,14 @@ class TestCargoDag(unittest.TestCase):
     def test_unlisted_build_dependency_fails_as_non_dev(self) -> None:
         # Build-dependencies are external non-dev deps: a row with a non-dev
         # ceiling must list them, and a row with `None` has no external ceiling.
-        violations = check_layering.audit_cargo_dag(
+        violations = _audit_dag(
             _metadata_with("mesh-protocol", _cargo_dependency("cc", "build"))
         )
         self.assertEqual(len(violations), 1)
         self.assertIn("as a dependency", violations[0].violation)
 
     def test_missing_workspace_member_fails(self) -> None:
-        violations = check_layering.audit_cargo_dag(_without_package("tlsr8266-hal"))
+        violations = _audit_dag(_without_package("tlsr8266-hal"))
         self.assertTrue(
             any("is missing from the workspace" in item.violation for item in violations),
             [item.violation for item in violations],
@@ -1311,7 +1388,7 @@ class TestCargoDag(unittest.TestCase):
     def test_a_member_missing_from_cargo_dag_fails(self) -> None:
         metadata = _shipping_metadata()
         metadata["packages"].append(_cargo_package("tlsr8266-extra", []))
-        violations = check_layering.audit_cargo_dag(metadata)
+        violations = _audit_dag(metadata)
         self.assertTrue(
             any("is not in CARGO_DAG" in item.violation for item in violations),
             [item.violation for item in violations],
@@ -1321,7 +1398,7 @@ class TestCargoDag(unittest.TestCase):
         metadata = _metadata_with(
             "mesh-protocol", _cargo_dependency("tlsr8266-hal")
         )
-        violations = check_layering.audit_cargo_dag(metadata)
+        violations = _audit_dag(metadata)
         self.assertTrue(
             any("cycle" in item.violation for item in violations),
             [item.violation for item in violations],
@@ -1351,6 +1428,12 @@ class TestCargoDag(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(
             check_layering, "load_cargo_metadata", return_value=metadata
+        ), mock.patch.object(
+            # Only the rows the synthetic metadata models (see `_synthetic_dag`),
+            # so a new live product row is not reported missing here.
+            check_layering,
+            "CARGO_DAG",
+            _synthetic_dag(),
         ):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = check_layering.main([])
@@ -1361,20 +1444,15 @@ class TestCargoDag(unittest.TestCase):
     def test_the_live_metadata_matches_the_table(self) -> None:
         # Integration with the real tool: the shipping workspace validates, and
         # its members are exactly CARGO_DAG's keys.  The product set is derived
-        # from the real crate roots, and the two real products are leaves.
+        # from the real crate roots; the two known products are part of it, and
+        # every product (known or new) is a leaf.
         metadata = check_layering.load_cargo_metadata(str(REPO_ROOT))
         self.assertEqual(
             {package["name"] for package in metadata["packages"]},
             set(check_layering.CARGO_DAG),
         )
-        product_crates = {
-            name
-            for name, src_dir in check_layering.workspace_crate_roots(metadata)
-            if check_layering.is_product_tree(
-                check_layering.rust_files(src_dir), src_dir
-            )
-        }
-        self.assertEqual(product_crates, {"tlsr8266_mesh", "fixture-product"})
+        product_crates = _discovered_products(_discovered_roots())
+        self.assertLessEqual(KNOWN_PRODUCTS, product_crates)
         self.assertEqual(
             check_layering.audit_cargo_dag(
                 metadata, product_crates=product_crates
@@ -1409,18 +1487,25 @@ class TestNonShippingFixture(unittest.TestCase):
     def test_the_live_surface_is_clean(self) -> None:
         self.assertEqual(check_layering.audit_non_shipping_fixture(str(REPO_ROOT)), [])
 
-    def test_the_fixture_is_the_only_non_shipping_crate(self) -> None:
-        self.assertEqual(set(check_layering.NON_SHIPPING_CRATES), {"fixture-product"})
+    def test_the_fixture_is_registered_non_shipping(self) -> None:
+        # The fixture is one non-shipping crate; a second one is a table edit in
+        # check_layering, not a test edit.  Every entry, known or new, must be a
+        # workspace crate that is never charged to the shipping ratchet.
+        self.assertIn("fixture-product", check_layering.NON_SHIPPING_CRATES)
         self.assertEqual(
             check_layering.NON_SHIPPING_CRATES["fixture-product"], "fixture_switch"
         )
-        self.assertIn("fixture-product", check_layering.CARGO_DAG)
-        self.assertNotIn("fixture-product", check_layering.MAX_PRODUCTION_UNSAFE_BY_CRATE)
+        for package in check_layering.NON_SHIPPING_CRATES:
+            with self.subTest(crate=package):
+                self.assertIn(package, check_layering.CARGO_DAG)
+                self.assertNotIn(
+                    package, check_layering.MAX_PRODUCTION_UNSAFE_BY_CRATE
+                )
 
     def test_a_shipping_crate_depending_on_the_fixture_fails(self) -> None:
         for package in ("tlsr8266_mesh", "tlsr8266-platform", "tlsr8266-pac"):
             with self.subTest(package=package):
-                violations = check_layering.audit_cargo_dag(
+                violations = _audit_dag(
                     _metadata_with(
                         package, _cargo_dependency("fixture-product")
                     )
@@ -1434,7 +1519,7 @@ class TestNonShippingFixture(unittest.TestCase):
                 )
 
     def test_a_dev_dependency_on_the_fixture_also_fails(self) -> None:
-        violations = check_layering.audit_cargo_dag(
+        violations = _audit_dag(
             _metadata_with(
                 "tlsr8266-hal", _cargo_dependency("fixture-product", "dev")
             )
@@ -1452,7 +1537,7 @@ class TestNonShippingFixture(unittest.TestCase):
                 metadata = _metadata_with(
                     "fixture-product", _cargo_dependency(dependency)
                 )
-                violations = check_layering.audit_cargo_dag(metadata)
+                violations = _audit_dag(metadata)
                 self.assertTrue(
                     any("workspace edge" in item.violation for item in violations),
                     [item.violation for item in violations],
@@ -2076,16 +2161,14 @@ class TestProductTreeDetection(unittest.TestCase):
         self.assertFalse(check_layering.is_product_tree(paths, str(root)))
 
     def test_the_real_trees_are_classified_correctly(self) -> None:
-        products = {
-            name
-            for name, src_dir in check_layering.workspace_crate_roots(
-                check_layering.load_cargo_metadata(str(REPO_ROOT))
-            )
-            if check_layering.is_product_tree(
-                check_layering.rust_files(src_dir), src_dir
-            )
-        }
-        self.assertEqual(products, {"tlsr8266_mesh", "fixture-product"})
+        # The known products are product trees and the known library crates
+        # are not; a new product crate is classified without a test edit.
+        roots = _discovered_roots()
+        products = _discovered_products(roots)
+        self.assertLessEqual(KNOWN_PRODUCTS, products)
+        libraries = set(SHIPPING_ROOTS.values()) - KNOWN_PRODUCTS
+        self.assertTrue(libraries)
+        self.assertEqual(products & libraries, set())
 
 
 class TestHookFieldRule(unittest.TestCase):
@@ -3437,9 +3520,18 @@ class TestUnsafeRatchet(unittest.TestCase):
         ]
         return "\n".join(blocks) + "\n"
 
-    def test_the_map_covers_the_whole_workspace(self) -> None:
+    def test_the_known_ceilings_are_pinned(self) -> None:
+        # The known crates' ceilings are pinned here so a change to one is a
+        # visible, deliberate edit.  Whole-workspace coverage (every discovered
+        # shipping crate has a ceiling, and nothing else does) is asserted by
+        # `test_ratchet_matches_shipping_tree`, so a new shipping crate's row
+        # needs no edit here.
+        known = {
+            name: check_layering.MAX_PRODUCTION_UNSAFE_BY_CRATE.get(name)
+            for name in SHIPPING_ROOTS.values()
+        }
         self.assertEqual(
-            check_layering.MAX_PRODUCTION_UNSAFE_BY_CRATE,
+            known,
             {
                 "tlsr8266_mesh": 0,
                 "tlsr8266-pac": 6,

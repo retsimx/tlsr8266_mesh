@@ -335,6 +335,60 @@ class DowngradeGuardTests(unittest.TestCase):
         self.assertEqual(self._run_main(0x00000005, 0x00000004, force=True), 0)
 
 
+class OtaSessionStartTests(unittest.TestCase):
+    """The upload must not send packets straight behind the first one."""
+
+    class _RecordingClient:
+        def __init__(self, ops):
+            self.ops = ops
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def read_gatt_char(self, uuid):
+            self.ops.append(("read", uuid, None))
+            return struct.pack("I", 4)
+
+        async def write_gatt_char(self, uuid, data):
+            self.ops.append(("write", uuid, bytes(data)))
+
+    def test_first_packet_is_followed_by_a_read_before_the_second(self):
+        # Regression: deployed firmware loses the packets that arrive while
+        # its radio interrupt is still starting the OTA session, and then
+        # aborts the upload on the index gap. The read is the round trip that
+        # keeps packet 1 out of packet 0's connection event.
+        blob = bytearray(range(64))
+        struct.pack_into("I", blob, 2, 5)
+        ops = []
+        with tempfile.NamedTemporaryFile(suffix=".bin") as firmware:
+            firmware.write(blob)
+            firmware.flush()
+            argv = [
+                "flash_fw.py", "--fw_file", firmware.name,
+                "--mac", "11:22:33:44:55:66",
+                "--mesh_name", "test", "--mesh_password", "test",
+            ]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(flash_fw, "BleakClient", lambda mac: self._RecordingClient(ops)), \
+                 mock.patch.object(flash_fw, "authenticate", new_callable=mock.AsyncMock, return_value=b"key"):
+                self.assertEqual(asyncio.run(flash_fw.main()), 0)
+
+        ota = flash_fw.ota_characteristic_uuid
+        ota_ops = [(kind, data) for kind, uuid, data in ops if uuid == ota]
+        writes = [data for kind, data in ota_ops if kind == "write"]
+
+        # Every packet is still sent exactly once and in order: four data
+        # packets and the final header.
+        self.assertEqual([int.from_bytes(data[:2], "little") for data in writes], [0, 1, 2, 3, 4])
+
+        self.assertEqual(ota_ops[0], ("write", writes[0]))
+        self.assertEqual(ota_ops[1], ("read", None), "packet 0 must be followed by a read")
+        self.assertEqual(ota_ops[2], ("write", writes[1]))
+
+
 class ZzCompatFixtureOrphanTests(unittest.TestCase):
     def test_no_orphan_domain_fixture_keys(self):
         for fixture in (GATT, MESH_UART, OTA_FLASH_ADV):

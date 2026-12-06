@@ -84,10 +84,21 @@ pub const LGT_PANIC_MSG: u8 = 0x34;
 
 /// Mesh operations the platform owns. `Product::on_mesh` never receives one,
 /// and `mesh::send` (#148) refuses one.
+///
+/// # Contract
+///
+/// - **Owner**: platform (a wire contract published by `mesh-protocol`); products read it.
+/// - **Context**: compile time; any context may read it.
+/// - **Blocking**: n/a — const data.
+/// - **Allocation**: none; a const array.
+/// - **Errors**: n/a — `mesh::send` refuses these ops and a `MeshResponse` using one sends
+///   nothing.
+/// - **Mutates**: n/a — changing it moves the product/platform opcode boundary.
 pub const RESERVED_MESH_OPS: [u8; 24] = [
     0x00, // malformed bridge command area (the bridge maps a non-3-byte form to op 0)
     // and the re-pair confirm broadcast (`repair/fsm.rs` `PairSetMeshTxDone`
-    // sends op 0, self-delivered; it reaches `on_mesh` today)
+    // sends op 0, self-delivered; the router's reserved-op gate stops it, so
+    // `on_mesh` never sees it)
     0x02, // mesh notify
     0x09, // mesh re-pair
     0x0a, // mesh command notify
@@ -109,6 +120,16 @@ pub const RESERVED_MESH_OPS: [u8; 24] = [
 ///
 /// `slice::contains` is not `const`-callable, so the scan is a plain loop over
 /// [`RESERVED_MESH_OPS`].
+///
+/// # Contract
+///
+/// - **Owner**: platform (`mesh-protocol`); the router, `mesh::send` and the reply builder use
+///   it, and a product may.
+/// - **Context**: compile time (`const fn`) or any run-time context.
+/// - **Blocking**: never; a bounded scan of 24 entries.
+/// - **Allocation**: none.
+/// - **Errors**: n/a — returns a `bool`.
+/// - **Mutates**: nothing.
 pub const fn is_reserved_mesh_op(op: u8) -> bool {
     let mut index = 0;
     while index < RESERVED_MESH_OPS.len() {

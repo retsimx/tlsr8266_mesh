@@ -14,11 +14,14 @@
 //!
 //! # Public surface
 //!
-//! Products name only [`BOOT_CONFIG`], [`OtaBootConfig`] (to hand the boot
-//! copier its flash layout) and [`flash_layout`]. Every other item here is
-//! crate-internal: the platform drives the transports, the engine and the
-//! completion funnel itself, and nothing lets a product start, finish or
-//! reboot an OTA transfer.
+//! Products name nothing here. The OTA boot configuration is not a product
+//! input: [`crate::runtime::boot`] hands [`BOOT_CONFIG`] to the boot copier
+//! itself. [`BOOT_CONFIG`] and its type [`OtaBootConfig`] are public items, but
+//! nothing outside the platform names them; [`flash_layout`] stays public so the
+//! host wire-contract tests can pin the ready-flag address and value against
+//! the Python tools. Every other item here is crate-internal: the platform
+//! drives the transports, the engine and the completion funnel itself, and
+//! nothing lets a product start, finish or reboot an OTA transfer.
 //!
 //! # Transport neutrality
 //!

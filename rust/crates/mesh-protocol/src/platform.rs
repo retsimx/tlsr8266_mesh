@@ -6,8 +6,10 @@
 //! [`crate::legacy`]. [`crate::mesh_types`] keeps the packed structs and the
 //! pure layout functions that derive from these values.
 
+/// Length of one node status record on the wire (address, sequence, `par`).
+///
+/// Wire contract: changing it needs a new wire version.
 pub const MESH_NODE_ST_VAL_LEN: usize = 4;
-// MIN: 4,   MAX: 10
 pub const MESH_NODE_ST_PAR_LEN: usize = MESH_NODE_ST_VAL_LEN - 2;
 
 /// Size of the status value region in one status advertisement packet.

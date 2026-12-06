@@ -2,7 +2,7 @@
 //!
 //! [`FixtureProduct`] is the whole product: one [`Product`] implementation and
 //! nothing else. It owns a four-row product service at handles 29–32, no lamp
-//! surface (no PWM, no transition, no vendor advertisement payload) and no
+//! surface (no PWM, no transition, no hand-written advertisement payload) and no
 //! command outside the tables below. Platform lifecycle events and the
 //! pre-reboot hook keep their default empty bodies: a switch has no
 //! acknowledgement to indicate, no lamp to restore and no indication LED to
@@ -23,7 +23,7 @@
 //!
 //! ## Latch, then report
 //!
-//! A GATT write runs in the RF RX interrupt and [`on_mesh`] runs in the mesh
+//! A GATT write runs in the RF interrupt and [`on_mesh`] runs in the mesh
 //! task, so neither may publish a node record. Both share one write path:
 //! [`set_state`] stores the new state and sets a report flag, and nothing else.
 //! The fixture main loop calls [`report_if_due`] after the platform's iteration,
@@ -226,7 +226,7 @@ pub fn is_on() -> bool {
 
 /// Latch a new switch state and mark the node record stale.
 ///
-/// Two plain stores and no publication: this runs in the RF RX interrupt (GATT
+/// Two plain stores and no publication: this runs in the RF interrupt (GATT
 /// write) and in the mesh task (the `0x3d` toggle), and the main loop owns
 /// reporting.
 fn set_state(on: bool) {

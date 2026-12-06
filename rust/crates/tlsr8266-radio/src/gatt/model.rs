@@ -6,6 +6,17 @@
 
 pub(crate) type ValueLength = u8;
 
+/// An ATT error code; the discriminant is the byte sent to the central.
+///
+/// # Contract
+///
+/// - **Owner**: radio crate; re-exported by `tlsr8266-platform` for products; a product
+///   returns it from `on_gatt_*`.
+/// - **Context**: any; a plain value (product use: the RF interrupt, receive window closed).
+/// - **Blocking**: n/a — a value.
+/// - **Allocation**: n/a — a one-byte value.
+/// - **Errors**: it is the error: the discriminant is the ATT error code on the wire.
+/// - **Mutates**: n/a — a value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum AttError {
@@ -20,18 +31,53 @@ pub enum AttError {
     InvalidAttributeValueLength = 0x0d,
 }
 
+/// Which ATT request is reading the attribute.
+///
+/// # Contract
+///
+/// - **Owner**: radio crate; re-exported by `tlsr8266-platform` (`gatt::GattReadKind`); set by
+///   the ATT server.
+/// - **Context**: the RF interrupt (receive window closed), inside `GattReadRequest`.
+/// - **Blocking**: n/a — a value.
+/// - **Allocation**: n/a — a value.
+/// - **Errors**: n/a — a tag.
+/// - **Mutates**: n/a — `ReadByType` covers Read By Type and Find By Type Value lookups.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GattReadKind {
     Read,
     ReadByType,
 }
 
+/// One read of an attribute value, handed to the attribute's backend.
+///
+/// # Contract
+///
+/// - **Owner**: radio crate; re-exported by `tlsr8266-platform`; the ATT server builds it and
+///   the platform hands it to `Product::on_gatt_read` after the access check.
+/// - **Context**: the RF interrupt (receive window closed).
+/// - **Blocking**: n/a — a value; the callback must not block.
+/// - **Allocation**: none; `out` borrows the server's stack buffer for the call (22 bytes for
+///   Read and Find By Type Value, 19 for Read By Type).
+/// - **Errors**: n/a — see `GattReadOutcome`.
+/// - **Mutates**: the product writes the value into `out[..n]` and returns `Value(n)`.
 pub struct GattReadRequest<'a> {
     pub handle: u16,
     pub kind: GattReadKind,
     pub out: &'a mut [u8],
 }
 
+/// What a backend did with a read.
+///
+/// # Contract
+///
+/// - **Owner**: radio crate; re-exported by `tlsr8266-platform`; a product returns it from
+///   `on_gatt_read`.
+/// - **Context**: the RF interrupt (receive window closed).
+/// - **Blocking**: n/a — a value.
+/// - **Allocation**: n/a — a value.
+/// - **Errors**: `Error(e)` answers a Read with `e` and skips the row in a by-type lookup;
+///   `Value(n)` past `out.len()` likewise; a product's `Deferred` becomes `ReadNotPermitted`.
+/// - **Mutates**: n/a — a value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GattReadOutcome {
     Value(ValueLength),
@@ -39,12 +85,35 @@ pub enum GattReadOutcome {
     Error(AttError),
 }
 
+/// Write Request (`0x12`, answered) or Write Command (`0x52`, unanswered).
+///
+/// # Contract
+///
+/// - **Owner**: radio crate; re-exported by `tlsr8266-platform` (`gatt::GattWriteKind`); set by
+///   the ATT server.
+/// - **Context**: the RF interrupt (receive window closed), inside `GattWriteRequest`.
+/// - **Blocking**: n/a — a value.
+/// - **Allocation**: n/a — a value.
+/// - **Errors**: n/a — a tag; a `Command` never gets a response, error or not.
+/// - **Mutates**: n/a — a value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GattWriteKind {
     Request,
     Command,
 }
 
+/// One write to an attribute value, handed to the attribute's backend.
+///
+/// # Contract
+///
+/// - **Owner**: radio crate; re-exported by `tlsr8266-platform`; the ATT server builds it and
+///   the platform hands it to `Product::on_gatt_write` after the access check.
+/// - **Context**: the RF interrupt (receive window closed).
+/// - **Blocking**: n/a — a value; the callback must not block.
+/// - **Allocation**: none; `payload` borrows the received packet for the call only — copy what
+///   must outlive it.
+/// - **Errors**: n/a — see `GattWriteOutcome`.
+/// - **Mutates**: nothing; the request is read-only.
 pub struct GattWriteRequest<'a> {
     pub handle: u16,
     pub kind: GattWriteKind,
@@ -52,6 +121,18 @@ pub struct GattWriteRequest<'a> {
     pub payload: &'a [u8],
 }
 
+/// What a backend did with a write.
+///
+/// # Contract
+///
+/// - **Owner**: radio crate; re-exported by `tlsr8266-platform`; a product returns it from
+///   `on_gatt_write`.
+/// - **Context**: the RF interrupt (receive window closed).
+/// - **Blocking**: n/a — a value.
+/// - **Allocation**: n/a — a value.
+/// - **Errors**: `Error(e)` answers a Write Request with `e`; a Write Command gets no response
+///   either way.
+/// - **Mutates**: n/a — a value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GattWriteOutcome {
     Accepted,
@@ -65,12 +146,36 @@ pub trait GattBackend {
     fn write(binding: Self::Binding, request: GattWriteRequest<'_>) -> GattWriteOutcome;
 }
 
+/// An attribute type: a 16-bit or a 128-bit UUID.
+///
+/// # Contract
+///
+/// - **Owner**: radio crate; re-exported by `tlsr8266-platform` (`gatt::AttrUuid`); a product
+///   uses it in `Product::PROFILE`.
+/// - **Context**: compile time (const profile data).
+/// - **Blocking**: n/a — a value.
+/// - **Allocation**: none; `Uuid128` borrows `'static` bytes.
+/// - **Errors**: n/a — Find By Type Value matches 16-bit UUIDs only.
+/// - **Mutates**: n/a — const data.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AttrUuid {
     Uuid16(u16),
     Uuid128(&'static [u8; 16]),
 }
 
+/// Which ATT accesses a value or descriptor row accepts.
+///
+/// # Contract
+///
+/// - **Owner**: radio crate; re-exported by `tlsr8266-platform` (`gatt::AttrPermissions`); a
+///   product sets it on its value and descriptor rows.
+/// - **Context**: compile time; checked by the ATT server in the RF interrupt (receive window
+///   closed).
+/// - **Blocking**: n/a — a value.
+/// - **Allocation**: n/a — a value.
+/// - **Errors**: a refused read is `ReadNotPermitted`; a refused Write Request is still
+///   acknowledged (legacy) and a refused Command dropped — the product is not called.
+/// - **Mutates**: n/a — const data; must agree with the declaration's properties (rule 4).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AttrPermissions {
     pub read: bool,
@@ -94,6 +199,17 @@ impl AttrPermissions {
     }
 }
 
+/// What one attribute row is: service, characteristic declaration, value or descriptor.
+///
+/// # Contract
+///
+/// - **Owner**: radio crate; re-exported by `tlsr8266-platform` (`gatt::AttrRole`); a product
+///   uses it in `Product::PROFILE`.
+/// - **Context**: compile time (const profile data).
+/// - **Blocking**: n/a — a value.
+/// - **Allocation**: n/a — a value.
+/// - **Errors**: a malformed role sequence fails the build (validator rules 1-5).
+/// - **Mutates**: n/a — const data.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AttrRole {
     PrimaryService { end_handle: u16 },

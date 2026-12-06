@@ -559,12 +559,14 @@ pub fn flash_erase_sector(addr: u32) -> Result<(), ()> {
 }
 
 /// In-process 512 KiB NOR flash model that the public `flash_*` entry points
-/// drive directly when [`FakeFlashMode::InMemory`] is selected.
+/// drive directly when
+/// [`FakeFlashMode::InMemory`](fake_flash::FakeFlashMode::InMemory) is selected.
 ///
 /// This is a **host-only device**: it is gated on `not(target_os = "none")`, so
 /// it is absent from the firmware image and reachable from any host test binary
 /// as `tlsr8266_hal::drivers::flash::fake_flash::FakeFlash`. The default mode is
-/// [`FakeFlashMode::InMemory`]; [`FakeFlashMode::SpiRegisters`] is opt-in for
+/// [`FakeFlashMode::InMemory`](fake_flash::FakeFlashMode::InMemory);
+/// [`FakeFlashMode::SpiRegisters`](fake_flash::FakeFlashMode::SpiRegisters) is opt-in for
 /// tests that need to observe the real `mspi_*` protocol transactions.
 /// The device is process-global (one 512 KiB array per test binary): all state
 /// lives behind one `Mutex`, and every lock recovers from poisoning, so a single

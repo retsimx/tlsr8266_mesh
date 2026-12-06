@@ -59,6 +59,17 @@ pub use transport::{
 ///
 /// Callable from task and interrupt context: it validates, builds one frame and
 /// performs one `try_` push, so it never blocks and never allocates.
+///
+/// # Contract
+///
+/// - **Owner**: platform port; the product sends its own device-to-host frames through it.
+/// - **Context**: task, main task or interrupt.
+/// - **Blocking**: never; one `try_send` into the channel.
+/// - **Allocation**: no heap; `payload` is copied into one 44-byte frame in the shared 12-slot
+///   UART TX channel; nothing is borrowed afterwards.
+/// - **Errors**: `ReservedOpcode` (op outside `0x80..=0xFE`), `TooLong` (> 39 bytes), `QueueFull`
+///   (channel full; counted by `queues::dropped_tx`).
+/// - **Mutates**: the UART TX channel only; frames wait there until the host's first frame.
 pub fn send_product(op: u8, payload: &[u8]) -> Result<(), PlatformError> {
     if !is_product_opcode(op) {
         return Err(PlatformError::ReservedOpcode);

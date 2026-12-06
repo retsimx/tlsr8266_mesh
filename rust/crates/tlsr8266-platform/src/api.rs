@@ -12,9 +12,25 @@ pub use tlsr8266_hal::mcu::irq_i::ProductIrqSources;
 /// One product-facing send failure.
 ///
 /// A port either accepts the send or returns one of these; no port blocks.
+///
+/// # Contract
+///
+/// - **Owner**: platform; returned by the product ports, never raised by the product.
+/// - **Context**: any; a plain `Copy` value.
+/// - **Blocking**: n/a — a value; no port that returns it blocks.
+/// - **Allocation**: none; a one-byte enum, nothing retained.
+/// - **Errors**: `mesh::send` and `uart::send_product` return `ReservedOpcode`, `TooLong` or
+///   `QueueFull`; `gatt::notify` returns `TooLong`, `NotConnected`, `UnknownAttribute` or
+///   `QueueFull`. `mesh::node::update_local_status` returns nothing.
+/// - **Mutates**: nothing; on an error nothing was queued, transmitted or delivered
+///   locally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlatformError {
     /// The queue or mailbox the send needed was full; nothing was sent.
+    ///
+    /// For `mesh::send` this means nothing was transmitted and nothing was
+    /// delivered locally: a group or broadcast frame this node matches gets its
+    /// local copy only after the frame is queued for transmission.
     QueueFull,
     /// The payload is longer than the port carries.
     TooLong,
@@ -41,8 +57,21 @@ pub enum PlatformError {
 /// `len` and `max_len` are not enforced by the server; the validator only
 /// checks their relationship (`len <= max_len <= 20`).
 ///
-/// A product callback runs in the RF RX interrupt: no flash, no blocking, no
-/// logging.
+/// A product callback runs in the RF interrupt, after the receive window of
+/// the connection event has closed: no flash, no blocking, no logging.
+///
+/// # Contract
+///
+/// - **Owner**: the product declares the rows (`Product::PROFILE`); the platform validates
+///   them and the radio's ATT server serves them.
+/// - **Context**: compile time (const data); read by the ATT server in the RF interrupt
+///   (receive window closed).
+/// - **Blocking**: n/a — const data.
+/// - **Allocation**: none; a `'static` const slice, and `ConstValue` bytes are `&'static`.
+/// - **Errors**: an invalid profile fails the build (`gatt::product_profile_is_valid`); no
+///   run-time error.
+/// - **Mutates**: nothing at run time; mutable values live behind `AttrBinding::Product`
+///   callbacks in product-owned statics.
 pub type ProductAttribute<Id> = tlsr8266_radio::CompiledAttr<AttrBinding<Id>>;
 
 /// One locally addressed mesh command handed to the product.
@@ -51,6 +80,16 @@ pub type ProductAttribute<Id> = tlsr8266_radio::CompiledAttr<AttrBinding<Id>>;
 /// `params` is its zero-padded parameter block. The product never sees a
 /// decoded legacy administration command and never builds the RF envelope;
 /// reserved opcodes never reach it.
+///
+/// # Contract
+///
+/// - **Owner**: platform builds it; the product receives it in `Product::on_mesh`.
+/// - **Context**: the `mesh_rx` Embassy task.
+/// - **Blocking**: n/a — a plain value.
+/// - **Allocation**: none; passed by value (a copy of the frame's op and parameters).
+/// - **Errors**: n/a — reserved opcodes and decoded administration commands never
+///   produce one.
+/// - **Mutates**: the product owns its copy; changing it affects nothing else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeshRequest {
     /// Vendor opcode, already masked to `0..=0x3f`.
@@ -76,6 +115,18 @@ pub struct MeshRequest {
 /// The product never stamps the envelope: source, destination, vendor id,
 /// sequence, ACK and retry are platform policy, applied when the platform
 /// envelopes the reply for transmission.
+///
+/// # Contract
+///
+/// - **Owner**: platform creates a zeroed one per request; the product fills it in
+///   `Product::on_mesh`.
+/// - **Context**: the `mesh_rx` task; read by the platform after `on_mesh` returns.
+/// - **Blocking**: n/a — a plain value.
+/// - **Allocation**: none; on the `mesh_rx` stack; the platform copies `payload[..len]` into
+///   its reply packet.
+/// - **Errors**: refused silently (no reply, nothing reported): `len > 8`, `op > 0x3f` or a
+///   reserved `op`; an RF reply is dropped when the 8-slot mesh TX queue is full.
+/// - **Mutates**: the product may set `op`, `payload` and `len`; nothing else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeshResponse {
     /// Reply operation; the platform stamps the vendor frame around it.
@@ -106,6 +157,17 @@ impl Default for MeshResponse {
 ///
 /// The platform only routes opcodes in `0x80..=0xFE` here; `payload` is the
 /// frame's payload region.
+///
+/// # Contract
+///
+/// - **Owner**: platform builds it; the product receives it in `Product::on_uart`.
+/// - **Context**: the `uart_rx` Embassy task, for CRC-checked frames with op `0x80..=0xFE`.
+/// - **Blocking**: n/a — a plain value.
+/// - **Allocation**: none; `payload` borrows the received frame's whole 39-byte payload
+///   region for the call only — copy what must outlive it.
+/// - **Errors**: n/a — a frame that fails its CRC or carries a platform opcode never reaches
+///   the product.
+/// - **Mutates**: nothing; the borrow is read-only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UartRequest<'a> {
     /// Product opcode the host sent.
@@ -115,6 +177,18 @@ pub struct UartRequest<'a> {
 }
 
 /// Fixed-size UART dispatch response.
+///
+/// # Contract
+///
+/// - **Owner**: platform creates a zeroed one per frame; the product fills it in
+///   `Product::on_uart`.
+/// - **Context**: the `uart_rx` task; read by the platform after `on_uart` returns.
+/// - **Blocking**: n/a — a plain value.
+/// - **Allocation**: none; on the `uart_rx` stack; `payload[..len]` is copied into one frame
+///   carrying the request's op.
+/// - **Errors**: `len` is clamped to 39; the reply joins the shared 12-slot UART TX channel
+///   and is dropped (counted) when it is full — nothing is reported to the product.
+/// - **Mutates**: the product may set `payload` and `len`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UartResponse {
     pub payload: [u8; UART_PAYLOAD_MAX_SIZE],
@@ -137,6 +211,15 @@ impl Default for UartResponse {
 }
 
 /// Where the re-pair protocol stands, as far as a product indication cares.
+///
+/// # Contract
+///
+/// - **Owner**: platform raises it inside `PairingEvent::StateChanged`; the product only reacts.
+/// - **Context**: the main task: the re-pair state machine runs from `runtime::main_loop_iteration`.
+/// - **Blocking**: n/a — a plain value.
+/// - **Allocation**: none; passed by value.
+/// - **Errors**: n/a — an indication, not a request.
+/// - **Mutates**: nothing; the platform already restored the stored credentials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairingPhase {
     /// A re-pair window opened and expired before the new network was
@@ -145,6 +228,17 @@ pub enum PairingPhase {
 }
 
 /// Why the mesh credentials in force changed.
+///
+/// # Contract
+///
+/// - **Owner**: platform raises it inside `PairingEvent::CredentialsChanged`; the product
+///   only indicates it.
+/// - **Context**: the main task (re-pair switch or reload from the main loop), or the RF
+///   interrupt, receive window closed (GATT pair write) for a phone-provisioned network.
+/// - **Blocking**: n/a — a plain value.
+/// - **Allocation**: none; passed by value.
+/// - **Errors**: n/a — an indication, not a request.
+/// - **Mutates**: nothing; credentials, node table and self record are already updated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CredentialChange {
     /// A new network was provisioned or switched to and persisted. The node
@@ -158,6 +252,16 @@ pub enum CredentialChange {
 }
 
 /// An administrative pairing action the device should indicate to the user.
+///
+/// # Contract
+///
+/// - **Owner**: platform raises it inside `PairingEvent::AdminAction`; the product only
+///   indicates it.
+/// - **Context**: `PairingDeleted` is raised by the GATT pair protocol (SYSTEM_TIMER interrupt).
+/// - **Blocking**: n/a — a plain value.
+/// - **Allocation**: none; passed by value.
+/// - **Errors**: n/a — an indication, not a request.
+/// - **Mutates**: nothing; the pairing data is already deleted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdminAction {
     /// A peer deleted the stored pairing.
@@ -167,6 +271,19 @@ pub enum AdminAction {
 /// How a factory reset or a kick-out finished.
 ///
 /// Delivered with interrupts masked immediately before the platform reboots.
+///
+/// # Contract
+///
+/// - **Owner**: platform raises it inside `PairingEvent::FactoryResult`; the product only
+///   indicates it.
+/// - **Context**: interrupts masked: `KickedOut` from the `mesh_rx` task, `FactoryReset`
+///   from the boot sequence inside `runtime::start`; the device reboots after `on_event`.
+/// - **Blocking**: n/a — a plain value; the handler may only busy-wait (no interrupts run).
+/// - **Allocation**: none; passed by value.
+/// - **Errors**: `KickedOut { out_of_mesh_written: false }` when the credential write was
+///   not requested or failed.
+/// - **Mutates**: nothing; the configuration sectors (including the product sector) are
+///   already erased.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FactoryResult {
     /// The configuration sectors were erased by a factory-reset sequence.
@@ -181,6 +298,17 @@ pub enum FactoryResult {
 ///
 /// The product never reads pairing state or calls pairing flash functions: it
 /// reacts to these and nothing else.
+///
+/// # Contract
+///
+/// - **Owner**: platform; delivered as `PlatformEvent::Pairing` to `Product::on_event`.
+/// - **Context**: the context of the raising platform path; see each payload type and
+///   `Product::on_event`.
+/// - **Blocking**: n/a — a plain value.
+/// - **Allocation**: none; queued by value (at most four pending) and delivered synchronously
+///   when the raising pairing call returns.
+/// - **Errors**: n/a — an indication, not a request.
+/// - **Mutates**: nothing; the product only indicates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairingEvent {
     StateChanged(PairingPhase),
@@ -190,6 +318,16 @@ pub enum PairingEvent {
 }
 
 /// Product-visible platform lifecycle events.
+///
+/// # Contract
+///
+/// - **Owner**: platform; delivered to `Product::on_event`, never constructed by the product.
+/// - **Context**: `mesh_rx` task (`GroupChanged`, `AddressAssigned`, mesh `OtaStarted`), RF
+///   interrupt, receive window closed (GATT `OtaStarted`), or the `Pairing` payload's context.
+/// - **Blocking**: n/a — a plain value; the handler must be bounded and non-blocking.
+/// - **Allocation**: none; passed by value.
+/// - **Errors**: n/a — an indication; a rejected OTA start emits nothing.
+/// - **Mutates**: nothing; the platform state change has already happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlatformEvent {
     /// A mesh OTA session was claimed. Emitted once, after the window claim
@@ -211,6 +349,16 @@ pub enum PlatformEvent {
 }
 
 /// Completion indication immediately before reboot.
+///
+/// # Contract
+///
+/// - **Owner**: platform; delivered to `Product::on_pre_reboot` only.
+/// - **Context**: the TMR0 or SYSTEM_TIMER interrupt, immediately before the reset is latched.
+/// - **Blocking**: n/a — a plain value; the handler may busy-wait (bounded, feed the watchdog).
+/// - **Allocation**: none; passed by value.
+/// - **Errors**: n/a — only OTA success or failure; a mesh OTA that times out in `Continue`
+///   reboots with no indication.
+/// - **Mutates**: nothing; the device reboots when the handler returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RebootIndication {
     OtaSuccess,
@@ -218,6 +366,21 @@ pub enum RebootIndication {
 }
 
 /// A product implemented as a static zero-sized type.
+///
+/// # Contract
+///
+/// - **Owner**: the product implements it on one zero-sized type; only the platform calls it.
+/// - **Context**: per item: `PROFILE` compile time, `on_mesh` `mesh_rx` task, `on_uart` `uart_rx`
+///   task, `on_gatt_*` RF IRQ (receive window closed), `on_irq`/`on_pre_reboot`/`on_event`
+///   as documented.
+/// - **Blocking**: no method may block or await; `on_pre_reboot` (and `on_event` with
+///   interrupts masked) may only busy-wait, bounded.
+/// - **Allocation**: no heap; a ZST, so state lives in product statics behind interior
+///   mutability — the callbacks preempt one another.
+/// - **Errors**: methods return no error: replies use `len == 0` for none, GATT callbacks return
+///   an outcome, and refused accesses never reach the product.
+/// - **Mutates**: its own statics and the response it is handed; it may call the outbound ports
+///   (`mesh::send`, `uart::send_product`, `gatt::notify`, `update_local_status`).
 pub trait Product: 'static {
     type GattId: Copy + PartialEq + 'static;
 
@@ -259,7 +422,10 @@ pub trait Product: 'static {
 
     /// Read one product GATT attribute.
     ///
-    /// Runs in the RF RX interrupt. No flash work, no blocking and no logging:
+    /// Runs in the RF interrupt, after the radio has closed the receive window
+    /// of the connection event the request arrived in (the transceiver is
+    /// stopped, so the callback delays no acknowledgement). No flash work, no
+    /// blocking and no logging:
     /// this executes on the IRQ stack, which the stack gate measures. The read
     /// has already been refused with [`AttError::InsufficientAuthorization`] if
     /// the row declares [`crate::gatt::Access::LoginRequired`] and no session is
@@ -272,7 +438,10 @@ pub trait Product: 'static {
 
     /// Write one product GATT attribute.
     ///
-    /// Runs in the RF RX interrupt. No flash work, no blocking and no logging:
+    /// Runs in the RF interrupt, after the radio has closed the receive window
+    /// of the connection event the write arrived in: every write of that
+    /// event is delivered, in arrival order, before the platform services the
+    /// connection slot. No flash work, no blocking and no logging:
     /// this executes on the IRQ stack, which the stack gate measures. The write
     /// has already been refused with [`AttError::InsufficientAuthorization`] if
     /// the row declares [`crate::gatt::Access::LoginRequired`] and no session is
@@ -285,12 +454,15 @@ pub trait Product: 'static {
     /// React to a product-visible platform event.
     ///
     /// Runs in the context of the platform code that raised the event: the
-    /// `mesh_rx` task (`GroupChanged`, `AddressAssigned`, mesh `OtaStarted` and
-    /// admin pairing events), the RF RX interrupt (GATT `OtaStarted` and GATT
-    /// pair writes), the SYSTEM_TIMER interrupt (deferred pairing replies), the
-    /// main task (the re-pair switch from the main loop), or with interrupts
-    /// masked immediately before a reboot (`FactoryResult` from a kick-out or
-    /// factory reset). Must be bounded and non-blocking; under masked interrupts
+    /// `mesh_rx` task (`GroupChanged`, `AddressAssigned`, mesh `OtaStarted`),
+    /// the RF interrupt with the receive window closed, as for `on_gatt_*`
+    /// (GATT `OtaStarted`, `CredentialsChanged` from a GATT pair write), the
+    /// SYSTEM_TIMER interrupt (`AdminAction::PairingDeleted`,
+    /// raised by the deferred GATT pair reply), the main task (`StateChanged`
+    /// and `CredentialsChanged` from the re-pair switch in the main loop), or
+    /// with interrupts masked immediately before a reboot (`FactoryResult`:
+    /// `KickedOut` from the `mesh_rx` task, `FactoryReset` from the boot
+    /// sequence). Must be bounded and non-blocking; under masked interrupts
     /// only a busy-wait indication works. The default does nothing.
     fn on_event(_event: PlatformEvent) {}
 

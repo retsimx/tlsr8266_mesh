@@ -57,6 +57,15 @@ pub struct OtaBootConfig {
 /// Deliberately a `const`, never a `static`: a static would land in `.rodata`,
 /// which the copy itself erases, so the config must reach
 /// `handle_ota_update` by value before sector zero is gone.
+///
+/// # Contract
+///
+/// - **Owner**: platform; `runtime::boot` (reached from `entry!`) passes it; not a product input.
+/// - **Context**: compile time; read at reset, before the executor exists.
+/// - **Blocking**: n/a — a constant.
+/// - **Allocation**: none; a `const`, inlined by value.
+/// - **Errors**: n/a — const asserts pin it to the published flash layout.
+/// - **Mutates**: n/a — products must not build or pass their own.
 pub const BOOT_CONFIG: OtaBootConfig = OtaBootConfig {
     ready_flag_addr: super::storage::flash_layout::FLASH_ADR_OTA_READY_FLAG,
     ready_flag_value: super::storage::flash_layout::FLASH_OTA_READY_FLAG,

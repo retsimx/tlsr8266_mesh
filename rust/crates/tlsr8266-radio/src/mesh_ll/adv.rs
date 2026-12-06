@@ -9,6 +9,16 @@ use tlsr8266_hal::common::sync::SimplifyLS;
 
 /// Radio frequency power levels available for the BLE radio
 /// Values are in dBm (decibels relative to 1 milliwatt)
+///
+/// # Contract
+///
+/// - **Owner**: radio crate; re-exported as `tlsr8266_platform::runtime::RfPower`; the product
+///   picks one level.
+/// - **Context**: the main task: passed to `runtime::start`, which applies it once at boot.
+/// - **Blocking**: n/a — a value.
+/// - **Allocation**: n/a — a value.
+/// - **Errors**: n/a — every variant is a valid level index.
+/// - **Mutates**: n/a — `start` writes the RF power level from it.
 pub enum RfPower {
     /// 8 dBm power level (highest power)
     Power8dBm = 0,
@@ -200,7 +210,7 @@ pub fn set_advertisement_mesh_name(name: &[u8]) {
 /// - Updates packet length fields automatically
 ///
 /// # BLE Format
-/// The data is formatted as: [Length][Type=0xFF][Data...]
+/// The data is formatted as: `[Length][Type=0xFF][Data...]`
 pub fn set_advertisement_manufacturer_data(data: &[u8]) {
     let mut pkt_adv = PKT_ADV.lock();
 

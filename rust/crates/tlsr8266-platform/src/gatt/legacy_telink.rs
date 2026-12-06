@@ -17,12 +17,35 @@ use mesh_protocol::service::{
 };
 
 // Characteristic properties (the deployed table declares only these).
+/// Characteristic property: readable (`0x02`). First of the `CHAR_PROP_*` group.
+///
+/// # Contract
+///
+/// - **Owner**: platform; the `CHAR_PROP_*` group is every property bit the validator accepts.
+/// - **Context**: compile time; any context may read them.
+/// - **Blocking**: n/a — constants.
+/// - **Allocation**: n/a — constants.
+/// - **Errors**: n/a — a bit outside the group in a product declaration fails the build
+///   (validator rule 4).
+/// - **Mutates**: n/a — constants.
 pub const CHAR_PROP_READ: u8 = 0x02;
 pub const CHAR_PROP_WRITE_WITHOUT_RSP: u8 = 0x04;
 pub const CHAR_PROP_WRITE: u8 = 0x08;
 pub const CHAR_PROP_NOTIFY: u8 = 0x10;
 
 // Attribute UUIDs used by the deployed table.
+/// Primary Service declaration type (`0x2800`). First of the `GATT_UUID_*` group.
+///
+/// # Contract
+///
+/// - **Owner**: platform; the `GATT_UUID_*` group is the 16-bit attribute types a product row
+///   uses (service, declaration, CCCD).
+/// - **Context**: compile time; any context may read them.
+/// - **Blocking**: n/a — constants.
+/// - **Allocation**: n/a — constants.
+/// - **Errors**: n/a — a product row with the wrong type UUID fails the build (validator
+///   rules 5 and 6).
+/// - **Mutates**: n/a — constants.
 pub const GATT_UUID_PRIMARY_SERVICE: u16 = 0x2800;
 pub const GATT_UUID_CHARACTER: u16 = 0x2803;
 pub(super) const GATT_UUID_CHAR_USER_DESC: u16 = 0x2901;

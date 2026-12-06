@@ -55,8 +55,8 @@ jobs:
         run: cargo test -p mesh-protocol
 
       - name: Test per-crate suites (32-bit host)
-        # --target i686 is mandatory: the suites are gated on a 32-bit host, so a
-        # plain x86_64 `cargo test` compiles zero tests for these crates.
+        # The suites run on --target i686, the 32-bit target that matches the
+        # MCU's pointer width (as rust/run_tests.sh does); they also run on x86_64.
         working-directory: rust
         run: |
           set -euo pipefail
@@ -356,8 +356,9 @@ jobs:
           GITHUB_WORKSPACE: ${{ github.workspace }}
 
       - name: Check IRQ stack size across the three images
-        # Reads only the three baseline JSON files written by the default, RTT
-        # and fixture gates: no LLVM tools and no rebuild.
+        # Reads only baseline JSON files: the three written by the default, RTT
+        # and fixture gates (plus any other _build/stack-baseline-*.json, none
+        # in CI). No LLVM tools and no rebuild.
         run: make stack-size-check
 
       - name: Rebuild default firmware

@@ -43,6 +43,15 @@ pub enum PeripheralClass {
 ///
 /// GPIO is a single variant carrying the pin, so a product can claim exactly one
 /// pin; [`gpio_pin`] builds that payload. Every other variant names one block.
+///
+/// # Contract
+///
+/// - **Owner**: platform classifies each unit (`class_of`); the product names units in its claims.
+/// - **Context**: compile time; any context may read it.
+/// - **Blocking**: n/a — a value.
+/// - **Allocation**: n/a — a value.
+/// - **Errors**: n/a — classification is checked by `claims_are_valid`.
+/// - **Mutates**: n/a — `Gpio` takes the `gpio_pin` encoding, not the HAL's `0xPBB` pin word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeripheralId {
     SystemTimer,
@@ -136,6 +145,15 @@ const fn gpio_class(pin: u8) -> PeripheralClass {
 }
 
 /// One hardware unit a product declares that it drives.
+///
+/// # Contract
+///
+/// - **Owner**: the product declares its claim table; the platform's classification judges it.
+/// - **Context**: compile time (const data).
+/// - **Blocking**: n/a — const data.
+/// - **Allocation**: none; `note` is `&'static str`.
+/// - **Errors**: a reserved or duplicate claim fails the product's `claims_are_valid` assert.
+/// - **Mutates**: n/a — a declaration; it grants no access and enables nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeripheralClaim {
     pub id: PeripheralId,
@@ -182,6 +200,15 @@ const fn id_key(id: PeripheralId) -> u16 {
 /// actually drives the unit it claims — the layering gate's
 /// `reserved-peripheral` rule keeps product code from naming a reserved
 /// driver, and that is the only check on use.
+///
+/// # Contract
+///
+/// - **Owner**: platform; the product calls it in `const _: () = assert!(..)`.
+/// - **Context**: compile time (`const fn`); also callable at run time.
+/// - **Blocking**: n/a — a bounded pairwise loop.
+/// - **Allocation**: none.
+/// - **Errors**: returns `false` for a reserved or duplicated unit, which fails the assert.
+/// - **Mutates**: nothing; it does not check what the product actually drives.
 pub const fn claims_are_valid(claims: &[PeripheralClaim]) -> bool {
     let mut i = 0;
     while i < claims.len() {

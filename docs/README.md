@@ -4,7 +4,7 @@
 Comprehensive guide to building custom firmware for TLSR8266 devices, including the unique process of using Rust with LLVM to generate TC32 compatible bytecode. Covers toolchain setup, build process workflow, and LLVM compilation instructions.
 
 ### [Products](products.md)
-The platform/product contract: implementing `Product`, owning the ABI entry points, identity, radio configuration and OTA boot configuration, adding the package to the gates, and building it with `--package`/`--image-name`. Uses the non-shipping `fixture-product` as the worked example and explains why it is a proof, not a supported appliance.
+The product-author guide: how to create, build, test, gate and flash a new product on `tlsr8266-platform`. Covers the ownership map, a step-by-step new-product checklist, the boot order, the `Product` trait, the mesh/UART/status/GATT ports, events and OTA, identity, flash and peripheral claims, product interrupts, security, the build/stack/HIL gates and a release checklist, and ends with an API index into the platform rustdoc. Its Rust excerpts are quoted verbatim from the non-shipping `fixture-product` — the compile-tested example, linked by `make fixture` and run on silicon by HIL stage 6 — and from the lamp, and `sdk/tests/test_products_doc.py` checks every excerpt, path, command and API name.
 
 ### TC32 LLVM toolchain
 The firmware is built by a forked LLVM rather than Telink's proprietary

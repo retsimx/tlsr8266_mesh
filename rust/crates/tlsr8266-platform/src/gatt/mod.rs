@@ -45,12 +45,34 @@ pub use validate::product_profile_is_valid;
 ///
 /// The platform table occupies handles 1..=28, so a product slice starts here;
 /// the profile validator anchors every product handle on this value.
+///
+/// # Contract
+///
+/// - **Owner**: platform; fixed by the 28-row platform table.
+/// - **Context**: compile time; any context may read it.
+/// - **Blocking**: n/a — a constant.
+/// - **Allocation**: n/a — a constant.
+/// - **Errors**: n/a — a constant; the profile validator anchors every product handle on it.
+/// - **Mutates**: n/a — moving it is a platform-table change, not a product choice.
 pub const PRODUCT_FIRST_HANDLE: u16 = 29;
 
 /// Whether a central must be logged in to touch a product attribute.
 ///
 /// Declared per direction on [`AttrBinding::Product`]. The product callback is
-/// reached from the RF RX interrupt: no flash, no blocking, no logging.
+/// reached from the RF interrupt, after the receive window has closed: no
+/// flash, no blocking, no logging.
+///
+/// # Contract
+///
+/// - **Owner**: platform defines it; the product picks one per direction on each
+///   `AttrBinding::Product` row.
+/// - **Context**: compile time in `Product::PROFILE`; checked per access in the RF interrupt
+///   (receive window closed).
+/// - **Blocking**: n/a — a value.
+/// - **Allocation**: n/a — a value.
+/// - **Errors**: `LoginRequired` without a logged-in session: ATT `0x08` to a Read or Write
+///   Request, a Write Command is dropped, and a by-type lookup skips the row.
+/// - **Mutates**: n/a — the product is not called for a refused access.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Access {
     /// Any central in range may read or write the attribute.
@@ -80,6 +102,17 @@ pub enum PlatformAttrId {
 }
 
 /// Binding carried by a compiled GATT attribute.
+///
+/// # Contract
+///
+/// - **Owner**: platform; a product row may use only `Static`, `ConstValue` and `Product { .. }`.
+/// - **Context**: compile time in `Product::PROFILE`; matched in the RF interrupt (receive
+///   window closed).
+/// - **Blocking**: n/a — a value.
+/// - **Allocation**: none; `ConstValue` borrows `'static` bytes; product values live in
+///   product statics behind `on_gatt_*`.
+/// - **Errors**: a product row bound to `Cccd` or `Platform` fails the build (validator rule 6).
+/// - **Mutates**: n/a — the binding is immutable; the product's callbacks own its value bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttrBinding<Id: Copy + 'static> {
     /// A characteristic declaration: the server synthesises its value.
@@ -94,8 +127,8 @@ pub enum AttrBinding<Id: Copy + 'static> {
     ///
     /// `read` and `write` declare, per direction, whether a central must be
     /// logged in. A refused access is answered with ATT `0x08` and the product
-    /// is not called. The callback runs in the RF RX interrupt: no flash, no
-    /// blocking, no logging.
+    /// is not called. The callback runs in the RF interrupt, after the receive
+    /// window has closed: no flash, no blocking, no logging.
     Product { id: Id, read: Access, write: Access },
 }
 
@@ -402,10 +435,10 @@ static PENDING_NOTIFICATIONS: CriticalSectionMutex<
 ///
 /// # Context and cost
 ///
-/// Callable from task and interrupt context, including the RF RX interrupt
-/// inside [`Product::on_gatt_write`]. It takes one short critical section around
-/// the mailbox push, never blocks, never allocates, and retains nothing beyond
-/// the two mailbox entries. The ATT packet is built later, by
+/// Callable from task and interrupt context, including the RF interrupt
+/// (receive window closed) inside [`Product::on_gatt_write`]. It takes one
+/// short critical section around the mailbox push, never blocks, never
+/// allocates, and retains nothing beyond the two mailbox entries. The ATT packet is built later, by
 /// `take_pending_notification`, outside the lock.
 ///
 /// # Encryption bound
@@ -422,6 +455,18 @@ static PENDING_NOTIFICATIONS: CriticalSectionMutex<
 /// The platform does not check subscriptions. The product keeps its own CCCD (a
 /// [`AttrRole::Descriptor`] row bound to [`AttrBinding::Product`]) and calls
 /// this only when its notify bit (`0x0001`) is set.
+///
+/// # Contract
+///
+/// - **Owner**: platform port; the product notifies one of its own NOTIFY characteristics.
+/// - **Context**: task, main task or interrupt (including `Product::on_gatt_write`).
+/// - **Blocking**: never; one short critical section around the mailbox push.
+/// - **Allocation**: no heap; `value` is copied into the 2-entry mailbox, which a link reset
+///   empties; nothing is borrowed afterwards.
+/// - **Errors**: `TooLong` (> 20 bytes), `NotConnected`, `UnknownAttribute` (no NOTIFY value row
+///   for `id`), `QueueFull` (2 pending).
+/// - **Mutates**: the mailbox only; the product keeps its own CCCD and checks it first; the
+///   notification is not encrypted.
 pub fn notify<P: Product>(id: P::GattId, value: &[u8]) -> Result<(), PlatformError> {
     if value.len() > NOTIFICATION_VALUE_MAX {
         return Err(PlatformError::TooLong);

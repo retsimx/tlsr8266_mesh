@@ -35,11 +35,11 @@ pub async fn main_task(spawner: Spawner) {
         if is_16mhz_xtal() { 16 } else { 12 }
     );
 
-    // The platform publishes these same two bytes into the node table at step 9
-    // of `start`, so the advertised record is truthful from the first
-    // advertisement. The boot must therefore add only the outbound
-    // announcement (the UART `0x81`, the mesh `0x3e` and the GATT notification
-    // when subscribed), never a second node-record write.
+    // The platform publishes these same two bytes into the node table in the
+    // `update_local_status` step of `start`, so the advertised record is
+    // truthful from the first advertisement. The boot must therefore add only
+    // the outbound announcement (the UART `0x81`, the mesh `0x3e` and the GATT
+    // notification when subscribed), never a second node-record write.
     start::<FixtureProduct>(
         &spawner,
         RfPower::Power8dBm,

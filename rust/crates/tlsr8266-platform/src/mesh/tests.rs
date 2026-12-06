@@ -255,3 +255,26 @@ fn send_to_own_group_is_delivered_locally() {
 
     assert_eq!(test_product::mesh_calls(), 1);
 }
+
+/// Regression: `QueueFull` from a send to this node's own group or to the
+/// broadcast means nothing was sent, so no local copy reaches the product.
+#[test]
+fn send_to_own_group_with_tx_full_delivers_nothing() {
+    for dst in [GROUP, 0xffff] {
+        reset();
+        crate::mesh::addressing::set_group_addresses([GROUP, 0, 0, 0, 0, 0, 0, 0]);
+        fill_tx_queue();
+
+        assert_eq!(
+            super::send(PRODUCT_OP, &[1, 2], dst, 0, false),
+            Err(PlatformError::QueueFull),
+            "dst {dst:#06x}"
+        );
+        assert_eq!(
+            queues::MESH_RX_CHANNEL.len(),
+            0,
+            "dst {dst:#06x}: no local copy after QueueFull"
+        );
+        assert_eq!(dropped_mesh_rx(), 0, "dst {dst:#06x}");
+    }
+}

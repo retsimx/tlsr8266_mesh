@@ -20,11 +20,12 @@ use std::process::Command;
 pub(crate) mod rtt;
 pub(crate) mod trap;
 
-use probe_proto::{is_valid_swire_range, Request, Response};
+use probe_proto::{is_valid_swire_range, CpuMode, Request, Response};
 use serde::Serialize;
 
 use super::{
-    expect_len, read_analog_value, read_flash, read_mem, stall_core, sws_activate, unexpected,
+    expect_ack, expect_len, mark_clean_reboot, read_analog_value, read_flash, read_mem, stall_core,
+    sws_activate, unexpected,
 };
 use crate::elf::{symbolize, ElfImage, SymbolRange};
 use crate::output::Output;
@@ -222,6 +223,24 @@ pub(crate) fn inspect_report(
         panic,
         stack_symbols,
     })
+}
+
+/// Soft-reboots the core: the only way out of a stall or a breakpoint hit.
+///
+/// `0x0602 = 0x06` and an armed breakpoint are terminal on this silicon (no
+/// `0x0602` value resumes `PC`), so `trap` and `rtt` hand the target back
+/// through `0x006f = 0x20`, exactly like `reset --soft`.
+fn reboot(transport: &mut dyn ProbeTransport) -> Result<(), CliError> {
+    // This reboot is intentional; without the clean marker the next boot would
+    // report the retained `Running` sentinel as `[WD_RESET]`. A panic sentinel
+    // is preserved so a real panic is still reported.
+    let _ = mark_clean_reboot(transport);
+    expect_ack(
+        transport,
+        Request::CpuCtrl {
+            mode: CpuMode::SoftReboot,
+        },
+    )
 }
 
 /// Decodes the register block's GPRs and `PSR`; the caller checked 128 B.

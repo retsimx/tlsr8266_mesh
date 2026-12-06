@@ -25,9 +25,10 @@ use crate::commands::diag::rtt::DEFAULT_WATCHDOG_MS;
     about = "TLSR8266 SWire probe host CLI",
     after_help = "The probe port is opened before arguments are validated, so a missing probe is\n\
                   reported before a bad argument. `flash` without --reset and `halt` leave the\n\
-                  core stopped; `inspect` and an `rtt` fault leave it stalled. Run `reset` to\n\
-                  restart it (use `reset --soft` after a stall). Exit 2 is both a usage error\n\
-                  and a frozen `rtt` heartbeat; exit 3 is an `rtt` panic line."
+                  core stopped; `inspect`, an `rtt` panic and `rtt --keep-stalled` leave it\n\
+                  stalled (a frozen `rtt` heartbeat otherwise soft-reboots a running core after\n\
+                  the capture). Run `reset` to restart it (use `reset --soft` after a stall).\n\
+                  Exit 2 is both a usage error and a frozen `rtt` heartbeat; exit 3 is an `rtt` panic line."
 )]
 pub struct Cli {
     /// Serial port of the probe; auto-detected when omitted.
@@ -147,8 +148,16 @@ pub enum Command {
         #[arg(long, value_name = "SUBSTR")]
         until: Option<String>,
         /// Fail when `HEARTBEAT` is unchanged for this long; 0 disables it.
+        ///
+        /// After the capture a core that was running is soft-rebooted, as
+        /// `reset --soft` would, so a long intentional block (the 6 s OTA
+        /// success indication) still reaches its reboot.
         #[arg(long, value_name = "MS", default_value_t = DEFAULT_WATCHDOG_MS)]
         watchdog_ms: u64,
+        /// Leave the core stalled after a frozen-heartbeat capture instead of
+        /// soft-rebooting it.
+        #[arg(long)]
+        keep_stalled: bool,
     },
     /// Stall the core and disable the watchdog; only `reset` restarts it.
     Halt,
@@ -169,6 +178,16 @@ pub enum Command {
         )]
         slot: u8,
     },
+    /// Report the probe's own firmware and protocol versions.
+    ///
+    /// The target is not touched, so this tells a dead probe from a dead
+    /// target.
+    Ping,
+    /// Reboot the probe into its USB bootloader for a firmware update.
+    ///
+    /// The Pico re-enumerates as the `RPI-RP2` volume; copy `probe-pico.uf2`
+    /// onto it. Needs probe firmware version 2 or newer.
+    Bootsel,
 }
 
 /// Every failure a command can report, plus its exit code.
@@ -189,6 +208,9 @@ pub enum CliError {
     HeartbeatStalled {
         last: u32,
         watchdog_ms: u64,
+        /// The core was soft-rebooted after the capture; `false` means it is
+        /// still stalled.
+        rebooted: bool,
     },
     /// `rtt` saw a firmware panic marker on the log stream.
     TargetPanic {
@@ -246,7 +268,19 @@ impl fmt::Display for CliError {
             Self::Device(message) => f.write_str(message),
             Self::MissingElf => f.write_str("symbol lookup needs --elf <path>"),
             Self::Timeout(message) => f.write_str(message),
-            Self::HeartbeatStalled { last, watchdog_ms } => write!(
+            Self::HeartbeatStalled {
+                last,
+                watchdog_ms,
+                rebooted: true,
+            } => write!(
+                f,
+                "rtt: heartbeat stuck at 0x{last:08x} for {watchdog_ms} ms; core state captured, target soft-rebooted"
+            ),
+            Self::HeartbeatStalled {
+                last,
+                watchdog_ms,
+                rebooted: false,
+            } => write!(
                 f,
                 "rtt: heartbeat stuck at 0x{last:08x} for {watchdog_ms} ms; target left stalled — run `probe-tlsr reset --soft`"
             ),

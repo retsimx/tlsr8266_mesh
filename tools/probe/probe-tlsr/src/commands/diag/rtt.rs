@@ -9,8 +9,12 @@
 //! A panic line or a frozen heartbeat stalls the core through `inspect`, writes
 //! the full report to stdout *before* the failure object on stderr, and returns
 //! [`CliError::TargetPanic`] (exit 3) or [`CliError::HeartbeatStalled`]
-//! (exit 2). The stall is terminal: the documented recovery is
-//! `probe-tlsr reset --soft`.
+//! (exit 2). The stall is terminal on this silicon. After a panic the core is
+//! left stalled (`probe-tlsr reset --soft` recovers it). After a frozen
+//! heartbeat a core that was running is soft-rebooted unless `--keep-stalled`
+//! asks otherwise. A frozen heartbeat is not always a hang: the firmware masks
+//! interrupts for its 6 s OTA success indication and reboots afterwards to apply
+//! the image. Leaving that core stalled would drop the update.
 
 use std::io::Write;
 use std::path::Path;
@@ -18,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use probe_proto::{ProtoError, Request, Response};
 
-use super::inspect_report;
-use crate::commands::{read_mem, read_word, sws_activate, unexpected};
+use super::{inspect_report, reboot};
+use crate::commands::{read_mem, read_word, sws_activate, unexpected, CPU_STATUS_ADDR};
 use crate::elf::{to_swire, AddrSpec, ElfImage};
 use crate::output::{print_output, Output};
 use crate::transport::ProbeTransport;
@@ -77,6 +81,9 @@ pub(super) struct Config<'a> {
     /// Fail once the heartbeat is unchanged for this many milliseconds; `0`
     /// disables the watchdog.
     pub(super) watchdog_ms: u64,
+    /// Leave the core stalled after a frozen-heartbeat capture instead of
+    /// soft-rebooting it.
+    pub(super) keep_stalled: bool,
     /// Raw `--timeout-ms`; `None` or `0` means no stream deadline.
     pub(super) timeout_ms: Option<u64>,
     /// Emit one JSON object per line instead of the raw text.
@@ -89,8 +96,9 @@ pub(crate) fn run(
     out: &mut dyn Write,
     until: Option<&str>,
     watchdog_ms: u64,
+    keep_stalled: bool,
 ) -> Result<(), CliError> {
-    let config = config(ctx, until, watchdog_ms)?;
+    let config = config(ctx, until, watchdog_ms, keep_stalled)?;
     stream(
         ctx.transport.as_mut(),
         out,
@@ -110,7 +118,12 @@ pub(crate) fn run(
 /// A missing `--elf` names both symbols and the flag: the shared
 /// [`CliError::MissingElf`] text describes a user symbol lookup, which is not
 /// what `rtt` does.
-fn config<'a>(ctx: &Ctx, until: Option<&'a str>, watchdog_ms: u64) -> Result<Config<'a>, CliError> {
+fn config<'a>(
+    ctx: &Ctx,
+    until: Option<&'a str>,
+    watchdog_ms: u64,
+    keep_stalled: bool,
+) -> Result<Config<'a>, CliError> {
     let elf = ctx.elf.as_ref().ok_or_else(|| {
         CliError::Elf(format!(
             "rtt needs --elf <path>: `{RTT_SYMBOL}` and `{HEARTBEAT_SYMBOL}` are resolved from its .symtab"
@@ -121,6 +134,7 @@ fn config<'a>(ctx: &Ctx, until: Option<&'a str>, watchdog_ms: u64) -> Result<Con
         heartbeat: symbol_wire(elf, HEARTBEAT_SYMBOL)?,
         until,
         watchdog_ms,
+        keep_stalled,
         timeout_ms: ctx.timeout_ms,
         json: ctx.json,
     })
@@ -195,7 +209,7 @@ pub(super) fn stream(
                     line.clear();
                 }
                 if !transient_pause(deadline, poll_interval, &mut not_ready_since) {
-                    return Err(error);
+                    return Err(ring_lost(out, config, error));
                 }
                 continue;
             }
@@ -238,11 +252,7 @@ pub(super) fn stream(
             if config.watchdog_ms > 0
                 && beat_at.elapsed() >= Duration::from_millis(config.watchdog_ms)
             {
-                let error = CliError::HeartbeatStalled {
-                    last: beat,
-                    watchdog_ms: config.watchdog_ms,
-                };
-                return Err(fault(transport, out, elf, elf_path, config, error));
+                return Err(heartbeat_fault(transport, out, elf, elf_path, config, beat));
             }
         } else {
             heartbeat = Some(beat);
@@ -310,6 +320,27 @@ fn transient_pause(
     true
 }
 
+/// Ends a drain that stayed transient for the whole grace window.
+///
+/// `InvalidArg` means the probe never found the `_TLSR_RTT` magic again. The
+/// target rebooted into an image with no RTT block (an OTA to a non-`rtt` build
+/// is the usual case) or into one that `--elf` does not describe. One
+/// `[probe]` line says so; the error and its exit code are unchanged.
+pub(super) fn ring_lost(out: &mut dyn Write, config: &Config<'_>, error: CliError) -> CliError {
+    if error != CliError::Protocol(ProtoError::InvalidArg) {
+        return error;
+    }
+    let note = format!(
+        "[probe] no RTT control block at 0x{:04x} for {RTT_READY_GRACE_MS} ms; \
+         the target is running an image without RTT or one that does not match --elf",
+        config.ctrl_addr
+    );
+    match emit(out, config.json, &note) {
+        Ok(()) => error,
+        Err(write_error) => write_error,
+    }
+}
+
 /// Re-arms the heartbeat baseline after a transient run.
 ///
 /// A reboot resets `HEARTBEAT`; comparing a post-reboot value against the
@@ -367,6 +398,45 @@ fn emit(out: &mut dyn Write, json: bool, line: &str) -> Result<(), CliError> {
         line: line.to_owned(),
     };
     print_output(&output, json, out)
+}
+
+/// A frozen heartbeat: capture the core, then hand it back unless
+/// `--keep-stalled` asks otherwise.
+///
+/// The capture has to stall the core, and the stall cannot be resumed, so
+/// "hand it back" means a soft reboot, the same thing `reset --soft` does. Only
+/// a core this stream found running is rebooted. A core that was already
+/// stopped or stalled (for example by `halt`) is left as it was found. A
+/// failed reboot is not hidden: the error then says the target is still
+/// stalled.
+fn heartbeat_fault(
+    transport: &mut dyn ProbeTransport,
+    out: &mut dyn Write,
+    elf: Option<&ElfImage>,
+    elf_path: Option<&Path>,
+    config: &Config<'_>,
+    last: u32,
+) -> CliError {
+    let was_running = match read_mem(transport, CPU_STATUS_ADDR, 1) {
+        Ok(status) => !matches!(status[0], 0x05 | 0x06),
+        Err(error) => return error,
+    };
+    let stalled = CliError::HeartbeatStalled {
+        last,
+        watchdog_ms: config.watchdog_ms,
+        rebooted: false,
+    };
+    let error = fault(transport, out, elf, elf_path, config, stalled);
+    // A failed capture or write is returned as it is; only a completed
+    // report may be followed by the reboot.
+    if !matches!(error, CliError::HeartbeatStalled { .. }) || config.keep_stalled || !was_running {
+        return error;
+    }
+    CliError::HeartbeatStalled {
+        last,
+        watchdog_ms: config.watchdog_ms,
+        rebooted: reboot(transport).is_ok(),
+    }
 }
 
 /// Stalls the core, writes the inspect report, then returns `error`.

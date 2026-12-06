@@ -95,6 +95,17 @@ fn human_memory_reads_are_sixteen_byte_hex_dumps() {
 fn human_control_commands_are_single_lines() {
     assert_eq!(human_output(&Output::Halt), "halted");
     assert_eq!(
+        human_output(&Output::Ping {
+            fw_ver: 2,
+            proto_ver: 1,
+        }),
+        "probe fw_ver=2 proto_ver=1"
+    );
+    assert_eq!(
+        human_output(&Output::Bootsel),
+        "probe rebooting into BOOTSEL (RPI-RP2 volume)"
+    );
+    assert_eq!(
         human_output(&Output::Reset {
             stop: false,
             soft: true,

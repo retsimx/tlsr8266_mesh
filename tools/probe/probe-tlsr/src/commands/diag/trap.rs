@@ -24,10 +24,10 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use probe_proto::{CpuMode, Request};
+use probe_proto::Request;
 
-use super::super::{expect_ack, mark_clean_reboot, read_word, sws_activate};
-use super::inspect_report;
+use super::super::{expect_ack, read_word, sws_activate};
+use super::{inspect_report, reboot};
 use crate::commands::mem::resolve_addr;
 use crate::elf::{AddrSpec, ElfImage};
 use crate::output::{print_output, Output};
@@ -282,18 +282,4 @@ fn poll_hit(transport: &mut dyn ProbeTransport) -> Result<bool, CliError> {
 /// Clears `slot`: the probe's "clear this slot" value is `addr == 0`.
 fn disarm(transport: &mut dyn ProbeTransport, slot: u8) -> Result<(), CliError> {
     expect_ack(transport, Request::SetBreakpoint { slot, addr: 0 })
-}
-
-/// Soft-reboots the core: the only way out of a terminal breakpoint hit.
-fn reboot(transport: &mut dyn ProbeTransport) -> Result<(), CliError> {
-    // This reboot is intentional; without the clean marker the next boot would
-    // report the retained `Running` sentinel as `[WD_RESET]`. A panic sentinel
-    // is preserved so a real panic is still reported.
-    let _ = mark_clean_reboot(transport);
-    expect_ack(
-        transport,
-        Request::CpuCtrl {
-            mode: CpuMode::SoftReboot,
-        },
-    )
 }

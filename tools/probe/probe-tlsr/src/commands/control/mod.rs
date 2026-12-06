@@ -1,8 +1,10 @@
-//! `info`, `halt`, `reset` and the `analog-*` pair.
+//! `info`, `halt`, `reset`, the `analog-*` pair, and the probe's own `ping`
+//! and `bootsel`.
 //!
 //! `info` samples the core before deciding whether to touch MSPI, and only
 //! `halt`/`info --halt` clear the Timer 2 watchdog. The `analog-*` commands
-//! never reset, stop or stall the core.
+//! never reset, stop or stall the core. `ping` and `bootsel` talk to the probe
+//! only and send nothing to the target.
 
 use probe_proto::{CpuMode, Request, Response};
 
@@ -17,6 +19,9 @@ use crate::CliError;
 
 /// SWire address of the core program counter.
 const PC_ADDR: u16 = 0x06bc;
+
+/// First probe firmware version that understands [`Request::Bootsel`].
+const BOOTSEL_MIN_FW_VER: u16 = 2;
 
 /// `info`: PC and CPU status, plus the flash header when the core is not
 /// running (or `--halt` stops it first). A live target gets no MSPI traffic.
@@ -138,6 +143,37 @@ pub(super) fn analog_write(
     expect_ack(transport, Request::WriteAnalog { addr, val: value })?;
 
     Ok(Output::AnalogWrite { addr, value })
+}
+
+/// `ping`: the probe's own firmware and protocol versions.
+pub(super) fn ping(transport: &mut dyn ProbeTransport) -> Result<Output, CliError> {
+    let (fw_ver, proto_ver) = probe_version(transport)?;
+    Ok(Output::Ping { fw_ver, proto_ver })
+}
+
+/// `bootsel`: reboot the probe into its USB bootloader.
+///
+/// Older firmware never answers a request it does not know, so the version is
+/// checked first: the failure is then immediate and says what to do, instead
+/// of a response timeout.
+pub(super) fn bootsel(transport: &mut dyn ProbeTransport) -> Result<Output, CliError> {
+    let (fw_ver, _) = probe_version(transport)?;
+    if fw_ver < BOOTSEL_MIN_FW_VER {
+        return Err(CliError::Device(format!(
+            "bootsel: probe firmware version {fw_ver} has no bootsel command; hold BOOTSEL \
+             while plugging the Pico in to install a newer probe-pico.uf2"
+        )));
+    }
+    expect_ack(transport, Request::Bootsel)?;
+    Ok(Output::Bootsel)
+}
+
+/// Asks the probe for its `(fw_ver, proto_ver)`.
+fn probe_version(transport: &mut dyn ProbeTransport) -> Result<(u16, u8), CliError> {
+    match transport.exchange(&Request::Ping)? {
+        Response::Pong { fw_ver, proto_ver } => Ok((fw_ver, proto_ver)),
+        other => Err(unexpected("Pong", &other)),
+    }
 }
 
 /// Maps the CPU status byte to its documented state name.

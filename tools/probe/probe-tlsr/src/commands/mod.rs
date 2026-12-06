@@ -109,8 +109,12 @@ pub fn run(cmd: Command, ctx: &mut Ctx, out: &mut dyn Write) -> Result<Option<Ou
         }
         Command::Reset { stop, soft } => control::reset(ctx.transport.as_mut(), stop, soft)?,
         Command::Inspect => diag::inspect(ctx)?,
-        Command::Rtt { until, watchdog_ms } => {
-            diag::rtt::run(ctx, out, until.as_deref(), watchdog_ms)?;
+        Command::Rtt {
+            until,
+            watchdog_ms,
+            keep_stalled,
+        } => {
+            diag::rtt::run(ctx, out, until.as_deref(), watchdog_ms, keep_stalled)?;
             return Ok(None);
         }
         Command::Trap {
@@ -121,6 +125,8 @@ pub fn run(cmd: Command, ctx: &mut Ctx, out: &mut dyn Write) -> Result<Option<Ou
             return Ok(None);
         }
         Command::Halt => control::halt(ctx.transport.as_mut())?,
+        Command::Ping => control::ping(ctx.transport.as_mut())?,
+        Command::Bootsel => control::bootsel(ctx.transport.as_mut())?,
     };
     Ok(Some(output))
 }

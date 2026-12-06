@@ -67,9 +67,8 @@ impl ProbeTransport for SerialTransport {
             .clear(ClearBuffer::Input)
             .map_err(|err| CliError::Transport(format!("cannot flush input: {err}")))?;
 
-        let mut wire = [0u8; MAX_WIRE_FRAME];
-        let len = encode_frame(seq, &Message::Request(req.clone()), &mut wire)
-            .map_err(CliError::Protocol)?;
+        let mut wire = [0u8; 1 + MAX_WIRE_FRAME];
+        let len = encode_request(seq, req, &mut wire)?;
         self.port
             .write_all(&wire[..len])
             .map_err(|err| CliError::Transport(format!("write failed: {err}")))?;
@@ -82,6 +81,26 @@ impl ProbeTransport for SerialTransport {
         let got = read_frame(&mut *self.port, &mut frame, deadline)?;
         decode_response(&frame[..got], seq)
     }
+}
+
+/// Encodes `req` behind a leading frame delimiter and returns the wire length.
+///
+/// The delimiter ends whatever the probe has accumulated before this request,
+/// so those bytes cannot corrupt it. After the probe re-enumerates (for example
+/// a USB port reset) the kernel creates the tty with echo on, and a reply still
+/// in flight is echoed back to the probe before this process can switch the
+/// port to raw mode; without the delimiter the first command after every such
+/// reset timed out. The probe drops the garbage as a bad frame and ignores an
+/// empty one.
+fn encode_request(
+    seq: u8,
+    req: &Request,
+    wire: &mut [u8; 1 + MAX_WIRE_FRAME],
+) -> Result<usize, CliError> {
+    wire[0] = 0;
+    let len = encode_frame(seq, &Message::Request(req.clone()), &mut wire[1..])
+        .map_err(CliError::Protocol)?;
+    Ok(1 + len)
 }
 
 /// Returns the USB vendor ID of a port, if it is a USB serial port.
@@ -240,6 +259,26 @@ mod tests {
 
         let expected = [Request::FlashJedecId, Request::ReadAnalog { addr: 0x0c }];
         assert_eq!(mock.requests, expected);
+    }
+
+    #[test]
+    fn request_goes_out_behind_a_leading_delimiter() {
+        let req = Request::FlashRead {
+            addr: 0x7_7000,
+            len: 1024,
+        };
+        let mut wire = [0xaau8; 1 + MAX_WIRE_FRAME];
+
+        let len = encode_request(9, &req, &mut wire).expect("request encodes");
+
+        // The delimiter is its own, empty frame; the request follows intact.
+        assert_eq!(wire[0], 0);
+        assert_eq!(wire[len - 1], 0);
+        assert!(wire[1..len - 1].iter().all(|&byte| byte != 0));
+        assert_eq!(
+            decode_frame(Direction::Request, &wire[1..len]),
+            Ok((9, Message::Request(req)))
+        );
     }
 
     #[test]

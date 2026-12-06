@@ -15,6 +15,7 @@ use crate::commands::diag::rtt::{
     stream, symbol_wire, Config, DEFAULT_WATCHDOG_MS, HEARTBEAT_SYMBOL, RTT_SYMBOL,
 };
 use crate::commands::test_support::*;
+use crate::commands::CPU_STATUS_ADDR;
 use crate::transport::MockTransport;
 use crate::{CliError, Ctx};
 
@@ -25,6 +26,7 @@ fn config<'a>(until: Option<&'a str>) -> Config<'a> {
         heartbeat: HEARTBEAT_WIRE,
         until,
         watchdog_ms: 0,
+        keep_stalled: false,
         timeout_ms: None,
         json: false,
     }
@@ -382,36 +384,90 @@ fn a_panic_line_emits_the_report_then_exits_three() {
     assert_eq!(mock.requests, expected);
 }
 
-#[test]
-fn a_frozen_heartbeat_emits_the_report_then_exits_two() {
-    let elf = rtt_image();
-
-    // Two passes: the second heartbeat read is at least a 2 ms sleep after the
-    // baseline one, so the 1 ms watchdog trips there deterministically.
-    let mut responses = vec![
+/// The replies up to a frozen heartbeat: two passes with the same value, then
+/// the `0x0602` sample that says whether the core was running.
+///
+/// The second heartbeat read is at least a 2 ms sleep after the baseline one,
+/// so the 1 ms watchdog trips there deterministically.
+fn frozen_heartbeat_replies(cpu_status: u8) -> Vec<Response> {
+    vec![
         Response::Ack,
         data([0x00, 0x00]),
         data(Vec::new()),
         data(0x2a_u32.to_le_bytes()),
         data(Vec::new()),
         data(0x2a_u32.to_le_bytes()),
-    ];
-    responses.extend(inspect_replies());
-    let mut mock = MockTransport::new(responses);
-    let mut out = Vec::new();
+        data([cpu_status]),
+    ]
+}
 
+/// The requests matching [`frozen_heartbeat_replies`].
+fn frozen_heartbeat_requests() -> Vec<Request> {
+    let poll = Request::RttPoll {
+        ctrl_addr: RTT_WIRE,
+    };
+    vec![
+        sws_activate_req(),
+        read_mem_req(RTT_WIRE + 14, 2),
+        poll.clone(),
+        read_mem_req(HEARTBEAT_WIRE, 4),
+        poll,
+        read_mem_req(HEARTBEAT_WIRE, 4),
+        read_mem_req(CPU_STATUS_ADDR, 1),
+    ]
+}
+
+/// The clean-sentinel marker and the soft reboot, as `reset --soft` sends them.
+fn soft_reboot_requests() -> Vec<Request> {
+    vec![
+        sws_activate_req(),
+        Request::ReadAnalog { addr: 0x3b },
+        Request::WriteAnalog {
+            addr: 0x3b,
+            val: 0x00,
+        },
+        Request::CpuCtrl {
+            mode: CpuMode::SoftReboot,
+        },
+    ]
+}
+
+/// Runs a frozen-heartbeat stream with a 1 ms watchdog.
+fn frozen_stream(mock: &mut MockTransport, keep_stalled: bool) -> (CliError, Vec<u8>) {
+    let elf = rtt_image();
+    let mut out = Vec::new();
     let err = stream(
-        &mut mock,
+        mock,
         &mut out,
         Some(&elf),
         None,
         &Config {
             watchdog_ms: 1,
+            keep_stalled,
             ..config(None)
         },
         Duration::from_millis(2),
     )
     .expect_err("a frozen heartbeat is a fault");
+    (err, out)
+}
+
+#[test]
+fn a_frozen_heartbeat_captures_the_core_then_soft_reboots_it() {
+    // Regression for #126: the stall the capture needs cannot be resumed, and
+    // a stalled core never reaches the reboot that applies an OTA image. The
+    // default hands the target back through a soft reboot after the report.
+    let mut responses = frozen_heartbeat_replies(0x08);
+    responses.extend(inspect_replies());
+    responses.extend([
+        Response::Ack,        // mark the next boot clean: activate
+        Response::Byte(0xa5), // the retained `Running` sentinel
+        Response::Ack,        // write the clean sentinel
+        Response::Ack,        // soft reboot
+    ]);
+    let mut mock = MockTransport::new(responses);
+
+    let (err, out) = frozen_stream(&mut mock, false);
 
     assert_eq!(err.exit_code(), 2, "{err:?}");
     assert_eq!(
@@ -419,27 +475,165 @@ fn a_frozen_heartbeat_emits_the_report_then_exits_two() {
         CliError::HeartbeatStalled {
             last: 0x2a,
             watchdog_ms: 1,
+            rebooted: true,
         }
     );
+    assert!(err.to_string().ends_with("target soft-rebooted"), "{err}");
     assert!(!out.is_empty(), "the report is written before the error");
 
-    let stall = mock
-        .requests
-        .iter()
-        .position(|request| {
-            matches!(
-                request,
-                Request::CpuCtrl {
-                    mode: CpuMode::Stall
-                }
-            )
-        })
-        .expect("the fault stalls the core");
+    let mut expected = frozen_heartbeat_requests();
+    expected.extend(inspect_requests());
+    expected.extend(soft_reboot_requests());
     assert_eq!(
-        &mock.requests[stall..],
-        &inspect_requests()[2..],
-        "the inspect sequence must follow the stall"
+        mock.requests, expected,
+        "status sample, full inspect capture, then the soft reboot"
     );
+}
+
+#[test]
+fn keep_stalled_leaves_the_core_stalled_after_the_capture() {
+    let mut responses = frozen_heartbeat_replies(0x08);
+    responses.extend(inspect_replies());
+    let mut mock = MockTransport::new(responses);
+
+    let (err, out) = frozen_stream(&mut mock, true);
+
+    assert_eq!(err.exit_code(), 2, "{err:?}");
+    assert_eq!(
+        err,
+        CliError::HeartbeatStalled {
+            last: 0x2a,
+            watchdog_ms: 1,
+            rebooted: false,
+        }
+    );
+    assert!(err.to_string().contains("target left stalled"), "{err}");
+    assert!(!out.is_empty(), "the report is written before the error");
+
+    let mut expected = frozen_heartbeat_requests();
+    expected.extend(inspect_requests());
+    assert_eq!(mock.requests, expected, "nothing follows the capture");
+}
+
+#[test]
+fn a_core_that_was_already_halted_is_not_rebooted() {
+    // `halt` then `rtt` is the documented way to exercise this path; the
+    // stream must hand the core back as it found it, stalled.
+    let mut responses = frozen_heartbeat_replies(0x06);
+    responses.extend([
+        Response::Ack, // inspect: activate
+        data([0x06]),  // already stalled: no second stall
+        data([0xb5]),  // watchdog control
+        Response::Ack, // watchdog held
+        regs_data(regs(0x0080_bfc0, 0, 0), 0, shadow()),
+        words_data(&[0u32; 16]),
+    ]);
+    responses.extend(tail(0x00, 0x00));
+    let mut mock = MockTransport::new(responses);
+
+    let (err, _) = frozen_stream(&mut mock, false);
+
+    assert!(
+        matches!(
+            err,
+            CliError::HeartbeatStalled {
+                rebooted: false,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(
+        !mock
+            .requests
+            .iter()
+            .any(|request| matches!(request, Request::CpuCtrl { .. })),
+        "neither a stall nor a reboot: {:?}",
+        mock.requests
+    );
+}
+
+#[test]
+fn a_failed_reboot_reports_the_core_as_still_stalled() {
+    let mut responses = frozen_heartbeat_replies(0x08);
+    responses.extend(inspect_replies());
+    responses.extend([
+        Response::Ack,
+        Response::Byte(0xa5),
+        Response::Ack,
+        Response::Error(probe_proto::ProtoError::SwsTimeout), // the reboot fails
+    ]);
+    let mut mock = MockTransport::new(responses);
+
+    let (err, _) = frozen_stream(&mut mock, false);
+
+    assert_eq!(err.exit_code(), 2, "{err:?}");
+    assert!(
+        matches!(
+            err,
+            CliError::HeartbeatStalled {
+                rebooted: false,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(
+        err.to_string().contains("run `probe-tlsr reset --soft`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_failed_capture_is_returned_without_a_reboot() {
+    let mut responses = frozen_heartbeat_replies(0x08);
+    responses.push(Response::Error(probe_proto::ProtoError::SwsTimeout)); // inspect: activate
+    let mut mock = MockTransport::new(responses);
+
+    let (err, out) = frozen_stream(&mut mock, false);
+
+    assert_eq!(err, CliError::Protocol(probe_proto::ProtoError::SwsTimeout));
+    assert!(out.is_empty());
+    assert!(
+        !mock
+            .requests
+            .iter()
+            .any(|request| matches!(request, Request::CpuCtrl { .. })),
+        "{:?}",
+        mock.requests
+    );
+}
+
+#[test]
+fn a_lost_rtt_block_is_explained_before_the_unchanged_error() {
+    use super::super::rtt::ring_lost;
+
+    // An OTA into a build without RTT leaves the magic missing for good; the
+    // probe answers `InvalidArg` until the grace window gives up.
+    let mut out = Vec::new();
+    let err = ring_lost(
+        &mut out,
+        &config(None),
+        CliError::Protocol(probe_proto::ProtoError::InvalidArg),
+    );
+    assert_eq!(err, CliError::Protocol(probe_proto::ProtoError::InvalidArg));
+    assert_eq!(err.exit_code(), 1);
+    let text = String::from_utf8(out).expect("output is utf-8");
+    assert!(
+        text.starts_with(&format!("[probe] no RTT control block at 0x{RTT_WIRE:04x}")),
+        "{text}"
+    );
+    assert!(text.contains("without RTT"), "{text}");
+
+    // Any other give-up error is passed through with nothing printed.
+    let mut out = Vec::new();
+    let err = ring_lost(
+        &mut out,
+        &config(None),
+        CliError::Transport("timeout".to_owned()),
+    );
+    assert_eq!(err, CliError::Transport("timeout".to_owned()));
+    assert!(out.is_empty());
 }
 
 #[test]
@@ -539,7 +733,7 @@ fn missing_elf_is_rejected_before_any_request() {
     };
     let mut out = Vec::new();
 
-    let err = crate::commands::diag::rtt::run(&mut ctx, &mut out, None, DEFAULT_WATCHDOG_MS)
+    let err = crate::commands::diag::rtt::run(&mut ctx, &mut out, None, DEFAULT_WATCHDOG_MS, false)
         .expect_err("rtt needs --elf");
 
     // `read`/`write` still report `MissingElf` for a bare symbol; `rtt` names
@@ -649,6 +843,7 @@ fn the_dispatch_streams_and_returns_no_output() {
         crate::Command::Rtt {
             until: Some("boot".to_owned()),
             watchdog_ms: 0,
+            keep_stalled: false,
         },
         &mut ctx,
         &mut out,

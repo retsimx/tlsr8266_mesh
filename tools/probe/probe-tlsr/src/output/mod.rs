@@ -84,6 +84,11 @@ pub enum Output {
     },
     #[serde(rename = "halt")]
     Halt,
+    /// The probe's own versions, from its `Pong`.
+    #[serde(rename = "ping")]
+    Ping { fw_ver: u16, proto_ver: u8 },
+    #[serde(rename = "bootsel")]
+    Bootsel,
 }
 
 /// Firmware header decoded from the first flash sector.

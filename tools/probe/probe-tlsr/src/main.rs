@@ -37,7 +37,9 @@
 //! (a failed erase/page write) also leaves it stopped; run `probe-tlsr reset`
 //! to start it again. The raw flash commands leave the core stopped too. `trap`
 //! soft-reboots the core after a hit, and clears the armed slot before failing
-//! on its wait deadline.
+//! on its wait deadline. A frozen `rtt` heartbeat soft-reboots a core it found
+//! running once the capture is written, unless `--keep-stalled` is given; an
+//! `rtt` panic line leaves the core stalled.
 //!
 //! # Exit codes
 //! - `0` — success, including an `rtt --until` match and a `trap` hit.

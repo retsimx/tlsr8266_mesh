@@ -144,7 +144,7 @@ mod tests {
         Vec::from_slice(&bytes[..len]).expect("payload fits")
     }
 
-    fn request_samples() -> [Request; 15] {
+    fn request_samples() -> [Request; 16] {
         [
             Request::Ping,
             Request::Reset {
@@ -184,6 +184,7 @@ mod tests {
                 addr: 0x0080_0000,
             },
             Request::RttPoll { ctrl_addr: 0xbef0 },
+            Request::Bootsel,
         ]
     }
 

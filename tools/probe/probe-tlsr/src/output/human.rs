@@ -86,6 +86,10 @@ pub(super) fn human_output(output: &Output) -> String {
         ),
         Output::RttLine { line } => line.clone(),
         Output::Halt => "halted".to_owned(),
+        Output::Ping { fw_ver, proto_ver } => {
+            format!("probe fw_ver={fw_ver} proto_ver={proto_ver}")
+        }
+        Output::Bootsel => "probe rebooting into BOOTSEL (RPI-RP2 volume)".to_owned(),
     }
 }
 

@@ -18,7 +18,7 @@ fn serialized(output: &Output) -> Value {
 /// One representative value per `Output` variant and key combination, plus
 /// the exact JSON it must serialize to. Equality with this map pins the
 /// literal `command` tag, the key set and every value.
-fn output_cases() -> [(Output, Value); 18] {
+fn output_cases() -> [(Output, Value); 20] {
     [
         (
             Output::Info {
@@ -208,6 +208,14 @@ fn output_cases() -> [(Output, Value); 18] {
         ),
         (Output::Halt, json!({"command": "halt"})),
         (
+            Output::Ping {
+                fw_ver: 2,
+                proto_ver: 1,
+            },
+            json!({"command": "ping", "fw_ver": 2, "proto_ver": 1}),
+        ),
+        (Output::Bootsel, json!({"command": "bootsel"})),
+        (
             Output::RttLine {
                 line: "boot ok".to_owned(),
             },
@@ -289,6 +297,7 @@ fn every_output_variant_has_a_literal_tag() {
     let expected = strings(&[
         "analog-read",
         "analog-write",
+        "bootsel",
         "flash",
         "flash-erase",
         "flash-read",
@@ -296,6 +305,7 @@ fn every_output_variant_has_a_literal_tag() {
         "halt",
         "info",
         "inspect",
+        "ping",
         "read",
         "reset",
         "write",

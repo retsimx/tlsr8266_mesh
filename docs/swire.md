@@ -41,8 +41,28 @@ Verify that the probe enumerates and answers:
 ```bash
 lsusb | grep 2e8a
 # Bus 001 Device 005: ID 2e8a:000a ... tlsr8266_mesh probe-pico
-probe-tlsr info
+probe-tlsr ping    # the probe alone: probe fw_ver=2 proto_ver=1
+probe-tlsr info    # the probe and the target
 ```
+
+### Updating the Probe Firmware
+
+`probe-tlsr ping` reports the firmware version of the Pico (`fw_ver`). From version 2 the Pico can be put into BOOTSEL mode over USB, so an update needs nobody at the bench:
+
+```bash
+tools/probe/build-pico.sh
+probe-tlsr bootsel                       # the Pico re-enumerates as the RPI-RP2 volume
+sudo mount /dev/disk/by-label/RPI-RP2 /mnt
+sudo cp tools/probe/target/thumbv6m-none-eabi/release/probe-pico.uf2 /mnt/ && sync
+sudo umount /mnt                         # releases the mount point; may report it is already gone
+probe-tlsr ping
+```
+
+There is no step that restarts the Pico: the bootloader reboots into the new firmware by itself once the whole `.uf2` has been written, and the `RPI-RP2` volume disappears, possibly before `umount` runs.
+
+If you ran `bootsel` by mistake, the Pico stays an `RPI-RP2` volume, other `probe-tlsr` commands cannot use it, and the firmware in its flash is untouched. Either unplug it and plug it back in without holding **BOOTSEL**, which boots the existing firmware (the bootloader request does not survive a power cycle), or, with nobody at the bench, copy a `probe-pico.uf2` onto the volume as above.
+
+Version 1 firmware has no such command: `bootsel` says so and exits 1, and the update needs the BOOTSEL button once more, as in the install above. Version 1 also has the USB lock-up described under [Troubleshooting](#troubleshooting), so update it.
 
 ## Hardware Connections
 
@@ -87,16 +107,19 @@ To confirm what a board carries, read the boot banner from an RTT build: `Bootin
 | `reset` | Resets the target core; `--soft` reboots through SWire | `--soft`, `--stop` | Only with `--stop` |
 | `halt` | Stalls the core and disables the watchdog | none | Yes |
 | `inspect` | Stalls the core and dumps registers, stacks, reset cause and the panic body | none | Yes |
-| `rtt` | Streams the target's RTT log; fails on a panic line or a frozen heartbeat | requires `--elf`; `--until <SUBSTR>`, `--watchdog-ms <MS>` | Only on a fault |
+| `rtt` | Streams the target's RTT log; fails on a panic line or a frozen heartbeat | requires `--elf`; `--until <SUBSTR>`, `--watchdog-ms <MS>`, `--keep-stalled` | After a panic line, or a frozen heartbeat with `--keep-stalled` (otherwise a frozen heartbeat soft-reboots the core) |
 | `trap` | Arms a hardware breakpoint, waits for it, reports and soft-reboots | `<ADDR_OR_SYMBOL>`, `--slot <0..3>` | No (a hit reboots the core) |
+| `ping` | Reports the probe's own firmware and protocol versions; sends nothing to the target | none | No |
+| `bootsel` | Reboots the probe into its USB bootloader (`RPI-RP2` volume) for a firmware update; needs probe firmware version 2 or newer | none | No |
 
 Field notes:
 
 - `info` on a running target deliberately sends no MSPI traffic, so it has no JEDEC id or build version. Use `probe-tlsr info --halt` to read the header; that stall is terminal, so finish with `probe-tlsr reset --soft`. The reported `pc` and `cpu_status` are sampled just before the halt, so `cpu_state` can read `running` even though the core is stalled by the time the header is read.
 - `cpu_state` names only the documented status bytes (`0x00`/`0x04`/`0x08` running, `0x05` stopped, `0x06` stalled) and prints `unknown` otherwise. Treat `cpu_status` as a raw hardware byte, not a reliable run/stop indicator.
 - A hard `reset` clears the retained analog sentinel in hardware; `reset --soft` and a `trap` hit write `0x00` first (a pending panic `0xE1` is preserved), so the next boot does not log a false `[WD_RESET]`. A real watchdog reset still does.
-- `rtt` retries poll errors for a 2 s grace period while a panic or watchdog reset reboots the target, so the `[PANIC]` line from the next boot is not lost. The window restarts after any successful poll. If the target's 256-byte ring overflowed before the stream attached, `rtt` prints a `[probe] target RTT ring overflowed …` line first.
+- `rtt` retries poll errors for a 2 s grace period while a panic or watchdog reset reboots the target, so the `[PANIC]` line from the next boot is not lost. The window restarts after any successful poll. If the target's 256-byte ring overflowed before the stream attached, `rtt` prints a `[probe] target RTT ring overflowed …` line first. If the RTT control block is still missing when the grace period ends, the target is now running an image with no RTT ring (for example after an OTA to a default build) or one that `--elf` does not describe. `rtt` then prints `[probe] no RTT control block at 0x… for 2000 ms; …` and exits 1 with the unchanged `probe error: InvalidArg`.
 - `flash` (without `--reset`), `flash-read`, `flash-erase` and `flash-write` leave the core stopped and disarm the Timer 2 watchdog before touching MSPI, so a multi-second erase/program/read cannot be interrupted by a watchdog reset.
+- Before every sector erase and page program, the probe firmware releases the MSPI chip select and waits for the flash WIP bit to clear. A core stopped just after a hard `reset` can still have a boot-time flash write in flight, and a busy chip silently drops the erase (issue #126). `flash-erase` then reads each erased sector back in full (about 0.3 s per 4 KiB sector). If any byte is not `0xff`, it erases that sector once more. If the sector is still not blank, it fails with exit code `1` (`"error":"Device"`, `flash-erase: sector 0x… is not blank after two erases …`). A successful run prints the same output as before. `flash` and `flash-write` already catch this case through the per-page CRC read-back.
 - `read` and `write` accept a symbol name with `--elf`, or an address in a SWire window: `0x0..=0xfff`, `0x8000..=0xbfff`, `0x800000..=0x800fff` or `0x808000..=0x80bfff`. Without `--elf` only numeric addresses work. `read` defaults to the symbol size, else 4 bytes.
 
 Global flags:
@@ -151,7 +174,20 @@ probe-tlsr --elf _build/lightblemesh rtt --until "Booting FW version"
 probe-tlsr --elf _build/lightblemesh rtt --watchdog-ms 1000
 ```
 
-`rtt` reads `HEARTBEAT` after every poll. If it does not change for `--watchdog-ms` (default 1000), the main loop is assumed stopped: the command writes the stall message and an `inspect` block to stdout, exits 2, and leaves the core stalled. Recover with `probe-tlsr reset --soft`. To exercise the path deliberately, run `probe-tlsr halt` first and then start `rtt`; `halt` disables the watchdog, so the stall persists.
+`rtt` reads `HEARTBEAT` after every poll. If it does not change for `--watchdog-ms` (default 1000), the main loop is assumed stopped. The command stalls the core, writes an `inspect` block to stdout and exits 2 (`"error":"HeartbeatStalled"`).
+
+What happens to the core next depends on what `rtt` found:
+
+- **Default, core running:** after the report is written, `rtt` soft-reboots the target, the same as `reset --soft` (clean sentinel, then `0x006f = 0x20`). The message reads `rtt: heartbeat stuck at 0x… for N ms; core state captured, target soft-rebooted`. The capture needs a stall, and a stall cannot be resumed on this silicon, so a reboot is the only way to hand the target back.
+- **`--keep-stalled`:** the core stays stalled for further `read`/`inspect` work, and the message ends `target left stalled — run probe-tlsr reset --soft`.
+- **Core already stopped or stalled when the fault fired:** the core is left as it was found. This is the case for `probe-tlsr halt` before `rtt`, which is a way to exercise the path deliberately; `halt` disables the watchdog, so the stall persists.
+- **Reboot request fails:** the message says the target was left stalled.
+
+The exit code is 2 in every case.
+
+A frozen heartbeat is not always a hang. A product's OTA success indication runs with interrupts masked for about 6 s, so the main loop, and `HEARTBEAT`, stop until the firmware reboots to apply the new image. Older `probe-tlsr` builds left the core stalled at that point (issue #126), so the reboot never came and the device kept the old image until someone ran `reset --soft`. The reboot after the capture fixes that: the ready flag is armed before the indication starts, so the soft reboot still runs the boot copier. The stream still ends with exit 2 and a report. To stream through an OTA without that, pass `--watchdog-ms 0`, or a window longer than the indication (for example `--watchdog-ms 8000`).
+
+A panic line (exit 3) always leaves the core stalled; recover with `probe-tlsr reset --soft`.
 
 ### Crash Triage
 
@@ -275,9 +311,10 @@ its wake source.
 |---|---|---|
 | `transport: no probe found (no USB VID 0x2e8a port and /dev/ttyACM0 missing); pass --port <path>` | No probe firmware, a charge-only cable, or BOOTSEL mode (mounts as `RPI-RP2`, not a serial port) | Reflash `probe-pico.uf2`, use a data cable, or pass `--port /dev/ttyACM0` |
 | `transport: cannot open /dev/ttyACM0: Permission denied` | User not in `dialout`, no udev rule | Add the group or the rule from Prerequisites |
-| `transport: timed out waiting for a probe response` | Wiring, missing ground, unpowered target, missing 1 kΩ resistor | Check GP14/GP15/GP17, ground and target power, then retry `probe-tlsr info` |
+| `probe error: SwsTimeout` | The probe answered but the target did not: wiring, missing ground, unpowered target, missing 1 kΩ resistor | Check GP14/GP15/GP17, ground and target power, then retry `probe-tlsr info` |
+| `transport: timed out waiting for a probe response`, on every command including `ping`, while `lsusb` still lists the probe | The Pico's USB controller has locked up (RP2040 erratum E15). Behind the USB hub of a Raspberry Pi 4 or 400, a bulk IN packet longer than 50 bytes can collide with the next start-of-frame, and the controller then answers nothing until the bus is reset. Version 1 probe firmware sent 64-byte packets and hit this on about one 1 KiB read reply in 250; version 2 sends at most 32 bytes per packet | Reset the Pico's USB port with `sudo usbreset 2e8a:000a`, then check with `probe-tlsr ping`. No replug or power cycle is needed. A `probe-tlsr` older than this fix fails its first command after the reset, so run it twice. Then update the probe firmware to version 2 (`probe-tlsr ping` shows `fw_ver`) |
 | `probe error: ...` | The probe rejected the request, e.g. a span outside the requested window | Re-read the argument forms in the command reference |
-| Core stuck after a crash command | `halt`, `inspect`, `info --halt`, a faulted `rtt` or `flash` without `--reset` left it stopped | `probe-tlsr reset --soft` for a stall, `probe-tlsr reset` for a hard reset |
+| Core stuck after a crash command | `halt`, `inspect`, `info --halt`, an `rtt` panic line, `rtt --keep-stalled` or `flash` without `--reset` left it stopped | `probe-tlsr reset --soft` for a stall, `probe-tlsr reset` for a hard reset |
 | Exit 2 from `rtt` | Frozen heartbeat, or a clap usage error | Triage as in Hang triage; check flags on a usage error |
 | Exit 3 | Panic line on the log | Use `inspect` for the panic body |
 

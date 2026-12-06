@@ -74,6 +74,22 @@ impl<'d> SwireBus<'d> {
         polled.and(restored)
     }
 
+    /// Wait for a flash operation the target started to finish before issuing
+    /// our own.
+    ///
+    /// The host stops the core before touching flash, but right after a reset
+    /// the target's boot code can be stopped mid MSPI transaction (CSN still
+    /// low) or with a program/erase in flight (WIP set). A busy chip ignores
+    /// WREN and the command after it, so an erase issued then is silently
+    /// dropped while the post-command WIP poll still reports success (issue
+    /// #126). Releasing CSN first ends any half-sent target command so the
+    /// status read below is not glued onto it.
+    fn wait_idle(&mut self) -> Result<(), ProtoError> {
+        self.restore_flash()?;
+        // A target-started sector erase is the longest operation it can own.
+        self.wait_wip(ERASE_TIMEOUT)
+    }
+
     /// Read the flash JEDEC ID (`0x9f`) through the MSPI FIFO.
     pub fn flash_jedec_id(&mut self) -> Result<[u8; 3], ProtoError> {
         let id = (|| {
@@ -109,6 +125,7 @@ impl<'d> SwireBus<'d> {
 
     /// Erase the 4 KiB sector containing `addr` (`0x20` + 24-bit address).
     pub fn flash_erase_sector(&mut self, addr: u32) -> Result<(), ProtoError> {
+        self.wait_idle()?;
         let issued = (|| {
             // Write enable; it is consumed by the next command.
             self.write_mem(0x000d, &[0x00])?;
@@ -133,6 +150,7 @@ impl<'d> SwireBus<'d> {
             if data.len() > MAX_WRITE_PAYLOAD {
                 return Err(ProtoError::InvalidArg);
             }
+            self.wait_idle()?;
 
             // Write enable; it is consumed by the next command.
             self.write_mem(0x000d, &[0x00])?;

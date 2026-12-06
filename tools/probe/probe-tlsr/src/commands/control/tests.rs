@@ -478,6 +478,53 @@ fn invalid_analog_arguments_are_rejected_before_any_request() {
     assert!(mock.requests.is_empty());
 }
 
+fn pong(fw_ver: u16) -> Response {
+    Response::Pong {
+        fw_ver,
+        proto_ver: probe_proto::PROTOCOL_VERSION,
+    }
+}
+
+#[test]
+fn ping_reports_the_probe_versions_without_touching_the_target() {
+    let mut mock = crate::transport::MockTransport::new([pong(2)]);
+
+    let output = ping(&mut mock).expect("ping succeeds");
+
+    assert_eq!(
+        output,
+        Output::Ping {
+            fw_ver: 2,
+            proto_ver: probe_proto::PROTOCOL_VERSION,
+        }
+    );
+    assert_eq!(mock.requests, [Request::Ping]);
+}
+
+#[test]
+fn bootsel_checks_the_firmware_version_then_reboots_the_probe() {
+    let mut mock = crate::transport::MockTransport::new([pong(2), Response::Ack]);
+
+    assert_eq!(bootsel(&mut mock), Ok(Output::Bootsel));
+    assert_eq!(mock.requests, [Request::Ping, Request::Bootsel]);
+}
+
+#[test]
+fn bootsel_on_old_firmware_fails_before_sending_the_unknown_request() {
+    // Version 1 firmware never answers `Bootsel`; the command must not wait
+    // for the response timeout to say so.
+    let mut mock = crate::transport::MockTransport::new([pong(1)]);
+
+    let err = bootsel(&mut mock).expect_err("version 1 has no bootsel");
+
+    let CliError::Device(message) = err else {
+        panic!("expected a device error, got {err:?}");
+    };
+    assert!(message.contains("firmware version 1"), "{message}");
+    assert!(message.contains("hold BOOTSEL"), "{message}");
+    assert_eq!(mock.requests, [Request::Ping]);
+}
+
 #[test]
 fn run_dispatches_to_the_control_handlers() {
     let mut ctx = test_ctx([Response::Ack]);

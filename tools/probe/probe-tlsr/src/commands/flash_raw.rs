@@ -92,12 +92,51 @@ pub(super) fn flash_erase(
     let mut sectors = 0;
     let mut cursor = start;
     while cursor < end {
-        expect_ack(transport, Request::FlashEraseSector { addr: cursor })?;
+        erase_sector_verified(transport, cursor)?;
         cursor += FLASH_SECTOR_SIZE;
         sectors += 1;
     }
 
     Ok(Output::FlashErase { addr, len, sectors })
+}
+
+/// Erases one sector, reads it back and erases it once more if any byte is not
+/// `0xff`.
+///
+/// The probe acks an erase the flash chip silently dropped (issue #126: an
+/// erase issued while the target's own boot-time flash write was in flight).
+/// A dropped erase leaves the old data anywhere in the sector, so the whole
+/// sector is read back; that is 4 x 1 KiB reads, roughly 0.3 s per sector.
+fn erase_sector_verified(transport: &mut dyn ProbeTransport, sector: u32) -> Result<(), CliError> {
+    expect_ack(transport, Request::FlashEraseSector { addr: sector })?;
+    if first_non_blank(transport, sector)?.is_none() {
+        return Ok(());
+    }
+
+    expect_ack(transport, Request::FlashEraseSector { addr: sector })?;
+    match first_non_blank(transport, sector)? {
+        None => Ok(()),
+        Some(at) => Err(CliError::Device(format!(
+            "flash-erase: sector 0x{sector:06x} is not blank after two erases \
+             (first non-0xff byte at 0x{at:06x})"
+        ))),
+    }
+}
+
+/// Address of the first byte in `sector` that is not `0xff`, if any.
+fn first_non_blank(
+    transport: &mut dyn ProbeTransport,
+    sector: u32,
+) -> Result<Option<u32>, CliError> {
+    let mut cursor = sector;
+    while cursor < sector + FLASH_SECTOR_SIZE {
+        let chunk = read_flash(transport, cursor, MAX_DATA_PAYLOAD as u16)?;
+        if let Some(offset) = chunk.iter().position(|&byte| byte != 0xff) {
+            return Ok(Some(cursor + offset as u32));
+        }
+        cursor += MAX_DATA_PAYLOAD as u32;
+    }
+    Ok(None)
 }
 
 /// `flash-write`: program a file at a flash address.
@@ -361,17 +400,54 @@ mod tests {
         );
     }
 
+    /// The `ensure_stopped` replies for a core that is already stopped.
+    fn stopped_preamble() -> Vec<Response> {
+        vec![Response::Ack, stopped(0x05), data([0x80]), Response::Ack]
+    }
+
+    fn stopped_preamble_reqs() -> Vec<Request> {
+        vec![
+            sws_activate_req(),
+            read_mem_req(CPU_STATUS_ADDR, 1),
+            read_mem_req(0x0622, 1),
+            write_mem_req(0x0622, &[0x00]),
+        ]
+    }
+
+    /// Erase ack plus the sector read-back the probe returns: all `0xff`, or
+    /// with `dirty` (offset, value) set, in which case the read-back stops at
+    /// the chunk holding it.
+    fn erase_replies(dirty: Option<(usize, u8)>) -> Vec<Response> {
+        let mut sector = vec![0xff_u8; FLASH_SECTOR_SIZE as usize];
+        let mut chunks = sector.len() / MAX_DATA_PAYLOAD;
+        if let Some((offset, value)) = dirty {
+            sector[offset] = value;
+            chunks = offset / MAX_DATA_PAYLOAD + 1;
+        }
+        let mut replies = vec![Response::Ack];
+        replies.extend(
+            sector
+                .chunks(MAX_DATA_PAYLOAD)
+                .take(chunks)
+                .map(|c| data(c.to_vec())),
+        );
+        replies
+    }
+
+    /// The requests for an erase whose read-back covers `chunks` 1 KiB reads.
+    fn erase_reqs(sector: u32, chunks: u32) -> Vec<Request> {
+        let mut reqs = vec![erase_req(sector)];
+        reqs.extend((0..chunks).map(|i| read_flash_req(sector + i * 1024, 1024)));
+        reqs
+    }
+
     #[test]
     fn flash_erase_aligns_to_sectors_within_flash() {
-        let mut mock = MockTransport::new([
-            Response::Ack,
-            stopped(0x05),
-            data([0x80]),
-            Response::Ack,
-            Response::Ack,
-            Response::Ack,
-            Response::Ack,
-        ]);
+        let mut replies = stopped_preamble();
+        for _ in 0..3 {
+            replies.extend(erase_replies(None));
+        }
+        let mut mock = MockTransport::new(replies);
 
         let output = flash_erase(&mut mock, "0x812", "0x2000").expect("flash-erase succeeds");
 
@@ -383,27 +459,16 @@ mod tests {
                 sectors: 3,
             }
         );
-        assert_eq!(
-            mock.requests,
-            [
-                sws_activate_req(),
-                read_mem_req(CPU_STATUS_ADDR, 1),
-                read_mem_req(0x0622, 1),
-                write_mem_req(0x0622, &[0x00]),
-                erase_req(0x0000),
-                erase_req(0x1000),
-                erase_req(0x2000),
-            ]
-        );
+        let mut expected = stopped_preamble_reqs();
+        for sector in [0x0000, 0x1000, 0x2000] {
+            expected.extend(erase_reqs(sector, 4));
+        }
+        assert_eq!(mock.requests, expected);
 
         // A span ending unaligned at FLASH_SIZE still erases only its sector.
-        let mut mock = MockTransport::new([
-            Response::Ack,
-            stopped(0x05),
-            data([0x80]),
-            Response::Ack,
-            Response::Ack,
-        ]);
+        let mut replies = stopped_preamble();
+        replies.extend(erase_replies(None));
+        let mut mock = MockTransport::new(replies);
         let output = flash_erase(&mut mock, "0x7f812", "0x7ee").expect("tail erase succeeds");
         assert_eq!(
             output,
@@ -413,16 +478,77 @@ mod tests {
                 sectors: 1
             }
         );
+        let mut expected = stopped_preamble_reqs();
+        expected.extend(erase_reqs(0x7f000, 4));
+        assert_eq!(mock.requests, expected);
+    }
+
+    #[test]
+    fn flash_erase_retries_a_sector_the_chip_dropped() {
+        // Issue #126: the first erase of 0x77000 is acked but the old record is
+        // still there; a second erase lands. The neighbour erases first time.
+        let mut replies = stopped_preamble();
+        replies.extend(erase_replies(Some((0, 0xfa))));
+        replies.extend(erase_replies(None));
+        replies.extend(erase_replies(None));
+        let mut mock = MockTransport::new(replies);
+
+        let output = flash_erase(&mut mock, "0x77000", "8192").expect("retry recovers");
+
         assert_eq!(
-            mock.requests,
-            [
-                sws_activate_req(),
-                read_mem_req(CPU_STATUS_ADDR, 1),
-                read_mem_req(0x0622, 1),
-                write_mem_req(0x0622, &[0x00]),
-                erase_req(0x7f000),
-            ]
+            output,
+            Output::FlashErase {
+                addr: 0x77000,
+                len: 8192,
+                sectors: 2,
+            }
         );
+        let mut expected = stopped_preamble_reqs();
+        // The dirty head ends the first read-back after one chunk.
+        expected.extend(erase_reqs(0x77000, 1));
+        expected.extend(erase_reqs(0x77000, 4));
+        expected.extend(erase_reqs(0x78000, 4));
+        assert_eq!(mock.requests, expected);
+    }
+
+    #[test]
+    fn flash_erase_checks_the_whole_sector_not_just_its_head() {
+        let mut replies = stopped_preamble();
+        replies.extend(erase_replies(Some((4095, 0x00))));
+        replies.extend(erase_replies(None));
+        let mut mock = MockTransport::new(replies);
+
+        flash_erase(&mut mock, "0x1000", "1").expect("retry recovers");
+
+        let mut expected = stopped_preamble_reqs();
+        expected.extend(erase_reqs(0x1000, 4));
+        expected.extend(erase_reqs(0x1000, 4));
+        assert_eq!(mock.requests, expected);
+    }
+
+    #[test]
+    fn flash_erase_fails_when_the_retry_is_dropped_too() {
+        let mut replies = stopped_preamble();
+        replies.extend(erase_replies(Some((0x812, 0x5a))));
+        replies.extend(erase_replies(Some((0x812, 0x5a))));
+        let mut mock = MockTransport::new(replies);
+
+        let err = flash_erase(&mut mock, "0x3000", "4096").expect_err("two dropped erases fail");
+
+        assert_eq!(
+            err,
+            CliError::Device(
+                "flash-erase: sector 0x003000 is not blank after two erases \
+                 (first non-0xff byte at 0x003812)"
+                    .to_owned()
+            )
+        );
+        assert_eq!(err.exit_code(), 1);
+        // Exactly one retry, and the read-back ran to the dirty chunk each time.
+        let mut expected = stopped_preamble_reqs();
+        expected.extend(erase_reqs(0x3000, 3));
+        expected.extend(erase_reqs(0x3000, 3));
+        assert_eq!(mock.requests, expected);
     }
 
     #[test]

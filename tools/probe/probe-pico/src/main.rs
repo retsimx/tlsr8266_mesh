@@ -8,6 +8,7 @@ use embassy_executor::Spawner;
 use embassy_rp::bind_interrupts;
 use embassy_rp::peripherals::{PIO0, PIO1, USB};
 use embassy_rp::pio::InterruptHandler;
+use embassy_time::Timer;
 use embassy_usb::Builder;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State as CdcAcmState};
 use embassy_usb::driver::EndpointError;
@@ -32,6 +33,27 @@ static CONFIG_DESCRIPTOR: StaticCell<[u8; 256]> = StaticCell::new();
 static BOS_DESCRIPTOR: StaticCell<[u8; 256]> = StaticCell::new();
 static CONTROL_BUFFER: StaticCell<[u8; 64]> = StaticCell::new();
 static CDC_STATE: StaticCell<CdcAcmState<'static>> = StaticCell::new();
+
+/// Firmware version reported in `Pong.fw_ver`.
+///
+/// Version 2 added the [`IN_PACKET_MAX`] limit and `Request::Bootsel`.
+const FW_VERSION: u16 = 2;
+
+/// Largest bulk IN packet the probe sends, in bytes.
+///
+/// RP2040-E15: behind the VL805 USB hub of a Raspberry Pi 4 or 400, the hub
+/// can issue an IN token too late in a full-speed frame for a bulk IN packet
+/// of more than 50 bytes. The packet's handshake then collides with the next
+/// start-of-frame, and the RP2040 device controller locks up: it answers
+/// nothing, not even SETUP, until the host resets the bus, and every later
+/// `probe-tlsr` command times out. On the HIL bench about one 1 KiB read reply
+/// in 250 hit that when sent as 64-byte packets (48 of about 12 000), and none
+/// of 204 800 replies sent as one 38-byte packet did.
+///
+/// A packet this short always fits the frame time the hub allows for. It is
+/// also shorter than the 64-byte endpoint, so every packet ends its own
+/// transfer and a frame never needs a closing zero-length packet.
+const IN_PACKET_MAX: usize = 32;
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
@@ -113,9 +135,13 @@ async fn main(spawner: Spawner) {
                         if let Ok((seq, Message::Request(req))) =
                             decode_frame(Direction::Request, &acc[..acc_len])
                         {
+                            let bootsel = matches!(req, Request::Bootsel);
                             let response = execute(&mut bus, req).await;
                             if send_response(&mut class, seq, response).await.is_err() {
                                 continue 'session;
+                            }
+                            if bootsel {
+                                reboot_to_bootsel().await;
                             }
                         }
                     }
@@ -143,15 +169,21 @@ async fn send_response(class: &mut Cdc, seq: u8, response: Response) -> Result<(
         Err(_) => return Ok(()),
     };
 
-    for chunk in out[..len].chunks(64) {
+    for chunk in out[..len].chunks(IN_PACKET_MAX) {
         class.write_packet(chunk).await?;
     }
-    // Bulk transfers end with a short packet; when the frame length is a
-    // multiple of 64 that has to be an explicit zero-length packet.
-    if len % 64 == 0 {
-        class.write_packet(&[]).await?;
-    }
     Ok(())
+}
+
+/// Reboot into the ROM USB bootloader, as holding BOOTSEL at power-up would.
+async fn reboot_to_bootsel() -> ! {
+    // `write_packet` returns once the `Ack` is queued, not once the host has
+    // collected it.
+    Timer::after_millis(100).await;
+    embassy_rp::rom_data::reset_to_usb_boot(0, 0);
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 /// `Data` from a buffer that is always within `MAX_DATA_PAYLOAD`.
@@ -167,7 +199,7 @@ fn data_response(buf: &[u8]) -> Response {
 async fn execute(bus: &mut SwireBus<'_>, req: Request) -> Response {
     match req {
         Request::Ping => Response::Pong {
-            fw_ver: 1,
+            fw_ver: FW_VERSION,
             proto_ver: probe_proto::PROTOCOL_VERSION,
         },
         Request::Reset { hold_ms, stop_cpu } => match bus.reset(hold_ms, stop_cpu).await {
@@ -238,5 +270,11 @@ async fn execute(bus: &mut SwireBus<'_>, req: Request) -> Response {
                 Err(err) => Response::Error(err),
             }
         }
+        // The main loop reboots once this `Ack` has been sent.
+        Request::Bootsel => Response::Ack,
     }
 }
+
+// RP2040-E15 caps the packet at 50 bytes; staying below the 64-byte endpoint is
+// what lets `send_response` skip the closing zero-length packet.
+const _: () = assert!(IN_PACKET_MAX <= 50 && IN_PACKET_MAX < 64);

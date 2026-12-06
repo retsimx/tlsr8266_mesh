@@ -53,7 +53,7 @@ fn assert_round_trip(direction: Direction, seq: u8, msg: &Message) {
     );
 }
 
-fn request_samples() -> [Request; 15] {
+fn request_samples() -> [Request; 16] {
     [
         Request::Ping,
         Request::Reset {
@@ -94,6 +94,7 @@ fn request_samples() -> [Request; 15] {
             addr: 0x00ff_ffff,
         },
         Request::RttPoll { ctrl_addr: 0xbef0 },
+        Request::Bootsel,
     ]
 }
 

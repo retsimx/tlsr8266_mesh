@@ -15,7 +15,7 @@ fn data_payload(len: usize) -> Vec<u8, MAX_DATA_PAYLOAD> {
     data
 }
 
-fn request_samples() -> [Request; 15] {
+fn request_samples() -> [Request; 16] {
     [
         Request::Ping,
         Request::Reset {
@@ -52,6 +52,7 @@ fn request_samples() -> [Request; 15] {
         Request::ReadRegs,
         Request::SetBreakpoint { slot: 2, addr: 0 },
         Request::RttPoll { ctrl_addr: 0xbef0 },
+        Request::Bootsel,
     ]
 }
 
@@ -75,8 +76,9 @@ fn assert_response_roundtrip(response: &Response) {
 
 #[test]
 fn request_tags_match_the_table() {
-    let expected: [u8; 15] = [
+    let expected: [u8; 16] = [
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10,
     ];
     let mut mask = 0u32;
     for (sample, tag) in request_samples().iter().zip(expected) {
@@ -84,8 +86,8 @@ fn request_tags_match_the_table() {
         assert_eq!(mask & (1 << tag), 0, "duplicate request tag");
         mask |= 1 << tag;
     }
-    // Tags 0x01..=0x0f exactly.
-    assert_eq!(mask, 0xfffe);
+    // Tags 0x01..=0x10 exactly.
+    assert_eq!(mask, 0x1_fffe);
 }
 
 #[test]
@@ -347,7 +349,7 @@ fn body_lengths_are_strict() {
     );
 
     // Empty bodies reject any payload.
-    for tag in [0x01u8, 0x08, 0x0d] {
+    for tag in [0x01u8, 0x08, 0x0d, 0x10] {
         assert_eq!(
             Request::decode_body(tag, &[0]),
             Err(ProtoError::InvalidFrame)
@@ -365,7 +367,7 @@ fn body_lengths_are_strict() {
     );
     // Unknown request tags.
     assert_eq!(
-        Request::decode_body(0x10, &[]),
+        Request::decode_body(0x11, &[]),
         Err(ProtoError::InvalidFrame)
     );
     assert_eq!(

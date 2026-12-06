@@ -1,4 +1,4 @@
-//! Host-to-probe requests, tags `0x01..=0x0f`.
+//! Host-to-probe requests, tags `0x01..=0x10`.
 
 use heapless::Vec;
 
@@ -8,7 +8,7 @@ use crate::helpers::{
 };
 use crate::FLASH_SIZE;
 
-/// Host-to-probe requests, tags `0x01..=0x0f`.
+/// Host-to-probe requests, tags `0x01..=0x10`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     /// Tag `0x01`: liveness check, empty body.
@@ -91,6 +91,11 @@ pub enum Request {
         /// RTT control block address.
         ctrl_addr: u16,
     },
+    /// Tag `0x10`: reboot the probe itself into its USB bootloader (the
+    /// `RPI-RP2` volume), as holding BOOTSEL while plugging it in would. The
+    /// probe acks first. Probe firmware older than version 2 does not know the
+    /// tag and never answers.
+    Bootsel,
 }
 
 impl Request {
@@ -112,13 +117,14 @@ impl Request {
             Self::ReadRegs => 0x0d,
             Self::SetBreakpoint { .. } => 0x0e,
             Self::RttPoll { .. } => 0x0f,
+            Self::Bootsel => 0x10,
         }
     }
 
     /// Encoded body length of this request, tag and CRC excluded.
     fn body_len(&self) -> usize {
         match self {
-            Self::Ping | Self::FlashJedecId | Self::ReadRegs => 0,
+            Self::Ping | Self::FlashJedecId | Self::ReadRegs | Self::Bootsel => 0,
             Self::Reset { .. } => 3,
             Self::SwsActivate { .. } => 1,
             Self::ReadMem { .. } => 4,
@@ -145,7 +151,7 @@ impl Request {
             return Err(ProtoError::InvalidArg);
         }
         match self {
-            Self::Ping | Self::FlashJedecId | Self::ReadRegs => {}
+            Self::Ping | Self::FlashJedecId | Self::ReadRegs | Self::Bootsel => {}
             Self::Reset { hold_ms, stop_cpu } => {
                 out[..2].copy_from_slice(&hold_ms.to_le_bytes());
                 out[2] = u8::from(*stop_cpu);
@@ -191,7 +197,7 @@ impl Request {
         let request = match tag {
             0x01..=0x07 => decode_swire_body(tag, body)?,
             0x08..=0x0b => decode_flash_body(tag, body)?,
-            0x0c..=0x0f => decode_control_body(tag, body)?,
+            0x0c..=0x10 => decode_control_body(tag, body)?,
             _ => return Err(ProtoError::InvalidFrame),
         };
         validate_request(&request)?;
@@ -261,7 +267,7 @@ fn decode_flash_body(tag: u8, body: &[u8]) -> Result<Request, ProtoError> {
     Ok(request)
 }
 
-/// Decodes tags `0x0c..=0x0f`, the core, register and RTT requests.
+/// Decodes tags `0x0c..=0x10`, the core, register, RTT and probe requests.
 fn decode_control_body(tag: u8, body: &[u8]) -> Result<Request, ProtoError> {
     let request = match tag {
         0x0c => {
@@ -286,6 +292,10 @@ fn decode_control_body(tag: u8, body: &[u8]) -> Result<Request, ProtoError> {
             Request::RttPoll {
                 ctrl_addr: u16::from_le_bytes([body[0], body[1]]),
             }
+        }
+        0x10 => {
+            expect_len(body, 0)?;
+            Request::Bootsel
         }
         _ => return Err(ProtoError::InvalidFrame),
     };
@@ -344,6 +354,7 @@ fn validate_request(request: &Request) -> Result<(), ProtoError> {
         | Request::WriteAnalog { .. }
         | Request::FlashJedecId
         | Request::ReadRegs
+        | Request::Bootsel
         | Request::CpuCtrl { .. } => Ok(()),
         Request::Reset { hold_ms, .. } => {
             if *hold_ms == 0 {

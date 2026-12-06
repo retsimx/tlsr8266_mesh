@@ -33,6 +33,7 @@ fn error_cases() -> Vec<(CliError, &'static str, u8)> {
             CliError::HeartbeatStalled {
                 last: 0x2a,
                 watchdog_ms: 1000,
+                rebooted: true,
             },
             "HeartbeatStalled",
             2,
@@ -101,9 +102,20 @@ fn error_kinds_are_stable_and_codes_survive_the_mapping() {
 
 #[test]
 fn fault_messages_name_the_observation_and_the_recovery() {
+    let rebooted = CliError::HeartbeatStalled {
+        last: 0x2a,
+        watchdog_ms: 1000,
+        rebooted: true,
+    };
+    assert_eq!(
+        rebooted.to_string(),
+        "rtt: heartbeat stuck at 0x0000002a for 1000 ms; core state captured, target soft-rebooted"
+    );
+
     let stalled = CliError::HeartbeatStalled {
         last: 0x2a,
         watchdog_ms: 1000,
+        rebooted: false,
     };
     assert_eq!(
         stalled.to_string(),
@@ -229,13 +241,22 @@ fn flash_takes_a_path_and_an_optional_reset() {
 fn rtt_defaults_and_flags_parse() {
     let cli = Cli::try_parse_from(["probe-tlsr", "rtt", "--elf", "app.elf"])
         .expect("rtt parses without its options");
-    let Command::Rtt { until, watchdog_ms } = cli.command else {
+    let Command::Rtt {
+        until,
+        watchdog_ms,
+        keep_stalled,
+    } = cli.command
+    else {
         panic!("expected rtt, got {:?}", cli.command);
     };
     assert_eq!(until, None);
     assert_eq!(
         watchdog_ms, DEFAULT_WATCHDOG_MS,
         "--watchdog-ms defaults to the documented 1000 ms"
+    );
+    assert!(
+        !keep_stalled,
+        "a frozen heartbeat reboots the core by default"
     );
 
     let cli = Cli::try_parse_from([
@@ -245,13 +266,20 @@ fn rtt_defaults_and_flags_parse() {
         "boot ok",
         "--watchdog-ms",
         "0",
+        "--keep-stalled",
     ])
     .expect("rtt options parse");
-    let Command::Rtt { until, watchdog_ms } = cli.command else {
+    let Command::Rtt {
+        until,
+        watchdog_ms,
+        keep_stalled,
+    } = cli.command
+    else {
         panic!("expected rtt, got {:?}", cli.command);
     };
     assert_eq!(until.as_deref(), Some("boot ok"));
     assert_eq!(watchdog_ms, 0, "0 disables the watchdog");
+    assert!(keep_stalled);
 }
 
 #[test]
@@ -320,7 +348,11 @@ fn rtt_help_says_the_elf_is_required() {
 fn help_names_every_command_that_leaves_the_core_stopped() {
     let top = help(&["probe-tlsr", "--help"]);
     assert!(
-        top.contains("`inspect` and an `rtt` fault leave it stalled"),
+        top.contains("`inspect`, an `rtt` panic and `rtt --keep-stalled` leave it"),
+        "{top}"
+    );
+    assert!(
+        top.contains("a frozen `rtt` heartbeat otherwise soft-reboots a running core"),
         "{top}"
     );
     assert!(top.contains("`reset --soft` after a stall"), "{top}");

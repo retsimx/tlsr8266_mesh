@@ -27,4 +27,5 @@ else
 fi
 
 echo "UF2: $PWD/$UF2"
-echo "Flash: hold BOOTSEL, plug the Pico in, then copy the .uf2 onto the RPI-RP2 volume."
+echo "Flash: run 'probe-tlsr bootsel' (probe firmware version 2 or newer), or hold BOOTSEL and"
+echo "plug the Pico in; then copy the .uf2 onto the RPI-RP2 volume."

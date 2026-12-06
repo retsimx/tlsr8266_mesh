@@ -47,10 +47,10 @@ pub const MESH_PRODUCT_PARAM_MAX: usize = 10;
 /// policy when it envelopes the frame for transmission.
 ///
 /// Returns the 3-byte sequence number stamped on the queued frame. `QueueFull`
-/// means the frame did not go where it was addressed: the mesh transmit queue
-/// was full whenever the frame is transmitted, or the local receive queue was
-/// full for a device-addressed frame, which is delivered locally and never
-/// transmitted.
+/// means nothing was transmitted and nothing was delivered locally: the mesh
+/// transmit queue was full whenever the frame is transmitted, or the local
+/// receive queue was full for a device-addressed frame, which is delivered
+/// locally and never transmitted.
 ///
 /// # Self-delivery
 ///
@@ -58,6 +58,24 @@ pub const MESH_PRODUCT_PARAM_MAX: usize = 10;
 /// is also handed to this node's own [`crate::api::Product::on_mesh`] through
 /// the router, exactly like a received frame. A product broadcasting to a group
 /// it belongs to therefore receives its own command.
+///
+/// For a group or `0xffff`, the local copy is submitted only after the frame is
+/// queued for transmission, so a send that returns `QueueFull` never reaches
+/// `on_mesh`. A successful send's local copy can still be dropped if the local
+/// receive queue is full; that drop is counted, not reported, and the send
+/// stays `Ok` because the frame was transmitted.
+///
+/// # Contract
+///
+/// - **Owner**: platform port; the product calls it with its own opcodes.
+/// - **Context**: task, main task or interrupt: one short critical section per queue push.
+/// - **Blocking**: never; the frame is queued, not transmitted, before it returns.
+/// - **Allocation**: no heap; `op` and `params` are copied into one packet in the 8-slot mesh TX
+///   queue and/or the 8-slot local RX channel; nothing is borrowed afterwards.
+/// - **Errors**: `ReservedOpcode` (`op > 0x3f` or reserved), `TooLong` (> 10 params), `QueueFull`;
+///   on any error nothing was transmitted or delivered locally.
+/// - **Mutates**: the mesh queues only; the platform stamps marker, vendor id, sequence, retry
+///   and ACK policy.
 pub fn send(
     op: u8,
     params: &[u8],

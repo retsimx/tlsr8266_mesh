@@ -171,8 +171,13 @@ pub fn reset_for_test() {
 /// The result reports the queue that carries the frame off this node: the
 /// transmit queue whenever the frame is transmitted, and the local receive queue
 /// only for a device-addressed frame, which is delivered locally and never
-/// transmitted. A refused local copy of a transmitted group or broadcast frame
-/// does not change the result; it is already counted by
+/// transmitted.
+///
+/// `QueueFull` means nothing happened: the frame was neither queued for
+/// transmission nor delivered locally. For a group or broadcast frame this node
+/// matches, the transmit queue is tried first and the local copy is submitted
+/// only once the frame is queued for transmission. A refused local copy of a
+/// transmitted frame does not change the result; it is counted by
 /// [`dropped_mesh_rx`].
 pub fn queue_mesh_packet(pkt: &Packet) -> Result<(), PlatformError> {
     let send_count = pkt.mesh().internal_par1[INTERNAL_PAR_RETRANSMIT_COUNT];
@@ -194,17 +199,23 @@ pub fn queue_mesh_packet(pkt: &Packet) -> Result<(), PlatformError> {
         };
     }
 
+    // Transmit first: a full TX queue must leave nothing behind, so the local
+    // copy of a group or broadcast frame is submitted only after the frame is
+    // queued. This function is sync and never yields, and the mesh TX task
+    // runs on the one thread-mode executor, so the frame cannot be transmitted
+    // (or heard echoed back) before the local copy is submitted. An interrupt
+    // may still fill the RX channel in between; that is the counted refusal.
+    if !enqueue_mesh_tx(pkt, 0, send_count) {
+        return Err(PlatformError::QueueFull);
+    }
+
     if group_match {
         // A refused local copy is counted by the RX drop counter and does not
         // change the result: the transmit queue still carries the frame.
         let _ = submit_frame(frame);
     }
 
-    if enqueue_mesh_tx(pkt, 0, send_count) {
-        Ok(())
-    } else {
-        Err(PlatformError::QueueFull)
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -422,7 +433,7 @@ mod tests {
     }
 
     /// A full transmit queue is reported for every transmitted packet, including
-    /// a group frame whose local copy was refused too.
+    /// a group frame this node matches.
     #[test]
     fn test_queue_mesh_packet_reports_the_transmit_queue() {
         reset_all();
@@ -435,6 +446,88 @@ mod tests {
 
         let pkt = test_packet(0x10, 0x8001, 2);
         assert_eq!(queue_mesh_packet(&pkt), Err(PlatformError::QueueFull));
+    }
+
+    /// The destinations this node matches through the group table: a group it
+    /// belongs to and the global broadcast.
+    const MATCHED_GROUP_DSTS: [u16; 2] = [0x8001, 0xffff];
+
+    /// Reset everything and join group `0x8001` as device `0x1234`.
+    fn reset_as_group_member() {
+        reset_all();
+        crate::mesh::addressing::reset_for_test();
+        crate::mesh::addressing::set_device_address(0x1234);
+        crate::mesh::addressing::set_group_addresses([0x8001, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// Regression: a matched group or broadcast packet refused by a full
+    /// transmit queue returns `QueueFull` and delivers nothing locally, so the
+    /// product never runs a command whose sender was told nothing was sent.
+    #[test]
+    fn test_queue_mesh_packet_group_tx_full_delivers_nothing_locally() {
+        for dst in MATCHED_GROUP_DSTS {
+            reset_as_group_member();
+            let filler = test_packet(0x10, 0x0100, 1);
+            for _ in 0..MESH_TX_QUEUE_CAPACITY {
+                assert!(enqueue_mesh_tx(&filler, 0, 0));
+            }
+
+            let pkt = test_packet(0x10, dst, 2);
+            assert_eq!(
+                queue_mesh_packet(&pkt),
+                Err(PlatformError::QueueFull),
+                "dst {dst:#06x}"
+            );
+            assert_eq!(
+                MESH_RX_CHANNEL.len(),
+                0,
+                "dst {dst:#06x}: no local copy after QueueFull"
+            );
+            assert_eq!(dropped_mesh_rx(), 0, "dst {dst:#06x}: no local copy tried");
+            assert_eq!(tx_len_for_test(), MESH_TX_QUEUE_CAPACITY);
+            assert_eq!(dropped_mesh_tx(), 1, "dst {dst:#06x}");
+        }
+    }
+
+    /// A matched group or broadcast packet with transmit room is both
+    /// transmitted and delivered locally, as the same frame.
+    #[test]
+    fn test_queue_mesh_packet_group_tx_room_transmits_and_delivers_locally() {
+        for dst in MATCHED_GROUP_DSTS {
+            reset_as_group_member();
+
+            let pkt = test_packet(0x10, dst, 3);
+            assert_eq!(queue_mesh_packet(&pkt), Ok(()), "dst {dst:#06x}");
+
+            assert_eq!(tx_len_for_test(), 1, "dst {dst:#06x}: transmitted");
+            let local = MESH_RX_CHANNEL
+                .try_receive()
+                .expect("the local copy was submitted");
+            assert!(matches!(local.tag, FrameIngressTag::RfValidatedAux));
+            let local_dst = local.packet.ll_app().value.dst;
+            let local_sno = local.packet.ll_app().value.sno;
+            assert_eq!(local_dst, dst);
+            assert_eq!(local_sno, [3, 0, 0]);
+            assert_eq!(MESH_RX_CHANNEL.len(), 0, "exactly one local copy");
+        }
+    }
+
+    /// A matched group packet whose local copy the full receive queue refuses is
+    /// still a success: it was transmitted, and the refusal is counted.
+    #[test]
+    fn test_queue_mesh_packet_group_rx_full_still_transmits() {
+        for dst in MATCHED_GROUP_DSTS {
+            reset_as_group_member();
+            let frame = test_frame(0x10, 0x1234, 1);
+            for _ in 0..rx_capacity() {
+                assert!(submit_frame(frame));
+            }
+
+            let pkt = test_packet(0x10, dst, 2);
+            assert_eq!(queue_mesh_packet(&pkt), Ok(()), "dst {dst:#06x}");
+            assert_eq!(tx_len_for_test(), 1, "dst {dst:#06x}");
+            assert_eq!(dropped_mesh_rx(), 1, "dst {dst:#06x}: refusal counted");
+        }
     }
 
     /// A device-addressed packet that the local receive queue refuses is

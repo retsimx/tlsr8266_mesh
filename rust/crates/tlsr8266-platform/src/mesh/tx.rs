@@ -55,8 +55,9 @@ pub fn queue_mesh_packet(pkt: &Packet) -> Result<(), PlatformError> {
 /// Build and queue one 13-byte command frame.
 ///
 /// This is the one entry point every host/boot producer uses (UART host
-/// command, power-on, panic report): the frame layout, vendor stamp and
-/// delivery rule stay identical to the historical path.
+/// command, power-on, panic report): the frame layout and vendor stamp stay
+/// identical to the historical path, and the delivery rule is the queues' one
+/// rule (transmit first, then the local copy).
 ///
 /// Returns the sequence number stamped on the queued frame, so the host ACK can
 /// carry the sequence number of the command it asked for. `QueueFull` means the

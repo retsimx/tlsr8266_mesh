@@ -180,6 +180,15 @@ async def main():
             # Send first packet
             await client.write_gatt_char(ota_characteristic_uuid, parser.get_next_packet())
 
+            # The first packet makes the device start its OTA session inside the
+            # radio interrupt. Firmware before issue 126 takes longer than one
+            # BLE packet time to do that: packets sent straight behind the
+            # first are acknowledged by the radio and then lost, and the device
+            # aborts the upload (about one upload in three). A read is a full
+            # round trip, so the session is running before the second packet
+            # is sent.
+            await client.read_gatt_char(ota_characteristic_uuid)
+
             # Track and display progress
             completion = int(parser.index / parser.total * 100)
             while parser.has_next_packet():

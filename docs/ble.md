@@ -65,7 +65,7 @@ During the update, the script will:
 1. Connect to the specified device
 2. Authenticate using the provided mesh credentials
 3. Check firmware compatibility (version number)
-4. Transfer firmware data in encrypted chunks
+4. Transfer firmware data in encrypted chunks. After the first chunk the script reads the OTA characteristic once before it sends the second: devices running firmware from before issue 126 lose chunks that arrive straight behind the first and then abort the upload
 5. Display progress as a percentage
 6. Verify successful installation
 
